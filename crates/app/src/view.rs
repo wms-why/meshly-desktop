@@ -24,11 +24,13 @@
 //! * **Theme switching goes through Rune.** `Tx::set_color_scheme` is what repaints native window
 //!   chrome; the three-state preference is resolved with `meshly_theme::resolve`.
 
-use rune::{Align, Cx, El, Icon, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{Align, Color, Cx, El, Icon, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
-use rune_kit::{Badge, BadgeVariant, Callout, Card, ControlSize, Kit, SegmentedControl};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Card, ControlSize, Kit, SegmentedControl,
+};
 
-use meshly_engine::Phase;
+use meshly_engine::{ControlPhase, Phase};
 use meshly_store::Theme;
 use meshly_theme::{icons, tokens};
 
@@ -125,16 +127,10 @@ fn nav_row(s: &State, tab: Tab, k: &Kit) -> El {
         .key(tab.nav_key())
 }
 
-/// The engine's phase, phrased for a human, in the sidebar footer. M0 always says "Not connected":
-/// that is the engine stub's honest answer, not a placeholder string.
+/// The engine's phase, phrased for a human, in the sidebar footer and the toolbar badge. M1's
+/// engine has no control plane (sign-in is M4), so "running" alone does not mean "connected":
+/// the control plane's own state decides that word.
 fn engine_footer(s: &State, k: &Kit) -> El {
-    let tok = tokens(k.dark);
-    let colour = match s.engine.phase() {
-        Phase::Stopped => k.c.text_faint,
-        Phase::Starting => k.c.warning.icon,
-        Phase::Running { .. } => tok.success,
-        Phase::Failed(_) => tok.destructive,
-    };
     row()
         .key("engine-footer")
         .w_full()
@@ -142,7 +138,7 @@ fn engine_footer(s: &State, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .px(2.0)
-        .child(el().size(7.0, 7.0).radius(3.5).fill(colour).a11y_hidden())
+        .child(el().size(7.0, 7.0).radius(3.5).fill(engine_tint(s, k)).a11y_hidden())
         .child(
             text(engine_status(s))
                 .font(k.ty.caption())
@@ -151,21 +147,52 @@ fn engine_footer(s: &State, k: &Kit) -> El {
         )
 }
 
+/// The dot beside the phase: connected is green, working is amber, a failure is red, and an
+/// engine with nothing to dial stays neutral rather than pretending to be up.
+fn engine_tint(s: &State, k: &Kit) -> Color {
+    match s.engine.phase() {
+        Phase::Stopped => k.c.text_faint,
+        Phase::Starting | Phase::Stopping => k.c.warning.icon,
+        Phase::Failed(_) => tokens(k.dark).destructive,
+        Phase::Running { .. } => match s.engine.status().control.phase {
+            ControlPhase::Registered => tokens(k.dark).success,
+            ControlPhase::NotConfigured => k.c.text_faint,
+            ControlPhase::Unregistered | ControlPhase::Registering | ControlPhase::Reconnecting => {
+                k.c.warning.icon
+            }
+        },
+    }
+}
+
 fn engine_status(s: &State) -> String {
     match s.engine.phase() {
-        Phase::Stopped => t!("status.engine.stopped").to_owned(),
-        Phase::Starting => t!("status.engine.starting").to_owned(),
-        Phase::Running { node_id } => node_id.to_string(),
-        Phase::Failed(_) => t!("status.engine.failed").to_owned(),
+        Phase::Stopped => t!("status.engine.stopped"),
+        Phase::Starting => t!("status.engine.starting"),
+        Phase::Stopping => t!("status.engine.stopping"),
+        Phase::Failed(_) => t!("status.engine.failed"),
+        Phase::Running { .. } => match s.engine.status().control.phase {
+            ControlPhase::NotConfigured => t!("status.engine.ready"),
+            ControlPhase::Unregistered => t!("status.engine.unregistered"),
+            ControlPhase::Registering => t!("status.engine.registering"),
+            ControlPhase::Registered => t!("status.engine.connected"),
+            ControlPhase::Reconnecting => t!("status.engine.reconnecting"),
+        },
     }
+    .to_owned()
 }
 
 fn engine_badge(s: &State) -> BadgeVariant {
     match s.engine.phase() {
-        Phase::Running { .. } => BadgeVariant::Success,
-        Phase::Failed(_) => BadgeVariant::Danger,
-        Phase::Starting => BadgeVariant::Warning,
         Phase::Stopped => BadgeVariant::Neutral,
+        Phase::Starting | Phase::Stopping => BadgeVariant::Warning,
+        Phase::Failed(_) => BadgeVariant::Danger,
+        Phase::Running { .. } => match s.engine.status().control.phase {
+            ControlPhase::Registered => BadgeVariant::Success,
+            ControlPhase::NotConfigured => BadgeVariant::Subtle,
+            ControlPhase::Unregistered | ControlPhase::Registering | ControlPhase::Reconnecting => {
+                BadgeVariant::Warning
+            }
+        },
     }
 }
 
@@ -192,8 +219,9 @@ fn tab_icon(tab: Tab) -> &'static Icon {
 // --- Pages ------------------------------------------------------------------------------------
 
 fn overview(s: &State, k: &Kit) -> El {
-    // The value the engine will report in M1. Until then the card says so instead of showing a
-    // fake hash: a placeholder NodeID would be indistinguishable from a real one in a screenshot.
+    // The NodeID the engine read from `identity.key` through meshly-core. Before the engine has
+    // started there is none, and the card says so instead of showing a fake hash: a placeholder
+    // would be indistinguishable from a real NodeID in a screenshot.
     let node = match s.engine.node_id() {
         Some(id) => text(id.to_string())
             .key("node-id")
@@ -206,30 +234,46 @@ fn overview(s: &State, k: &Kit) -> El {
             .color(k.c.text_faint),
     };
 
-    let identity = surface(
-        vec![
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(icon(&icons::KEY, 15.0).color(k.c.icon_muted))
-                .child(
-                    text(t!("overview.identity.title"))
-                        .font(meshly_theme::SECTION_TITLE)
-                        .color(k.c.text_base),
-                )
-                .child(el().grow(1.0).a11y_hidden())
-                .child(Badge::new(engine_status(s)).variant(engine_badge(s)).build(k).key("identity-badge")),
-            node,
-            text(t!("overview.identity.help"))
+    let mut body = vec![
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(icon(&icons::KEY, 15.0).color(k.c.icon_muted))
+            .child(
+                text(t!("overview.identity.title"))
+                    .font(meshly_theme::SECTION_TITLE)
+                    .color(k.c.text_base),
+            )
+            .child(el().grow(1.0).a11y_hidden())
+            .child(Badge::new(engine_status(s)).variant(engine_badge(s)).build(k).key("identity-badge")),
+        node,
+        text(t!("overview.identity.help"))
+            .font(k.ty.caption())
+            .color(k.c.text_faint)
+            .wrap()
+            .w_full(),
+        el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden(),
+        engine_control(s, k),
+        text(t!("overview.engine.help"))
+            .font(k.ty.caption())
+            .color(k.c.text_faint)
+            .wrap()
+            .w_full(),
+    ];
+    // A start that failed says why, in the engine's own words: the badge can only say "failed".
+    if let Phase::Failed(message) = s.engine.phase() {
+        body.push(
+            text(message.clone())
+                .key("engine-error")
                 .font(k.ty.caption())
-                .color(k.c.text_faint)
+                .color(tokens(k.dark).destructive)
                 .wrap()
                 .w_full(),
-        ],
-        k,
-    )
-    .key("overview-identity");
+        );
+    }
+
+    let identity = surface(body, k).key("overview-identity");
 
     page(
         Tab::Overview,
@@ -256,13 +300,15 @@ fn overview(s: &State, k: &Kit) -> El {
     )
 }
 
-fn services(_s: &State, k: &Kit) -> El {
+fn services(s: &State, k: &Kit) -> El {
+    // The engine's status is the source: M2's rows are built from these, so the count already is.
+    let consumers = s.engine.status().consumers.len() as u64;
     page(
         Tab::Services,
         vec![
             page_intro(t!("services.subtitle"), k),
             // Plural through the catalog: zh has one form, en has two.
-            text(tn!("services.count", 0))
+            text(tn!("services.count", consumers))
                 .font(k.ty.caption())
                 .color(k.c.text_faint),
             section(
@@ -426,6 +472,56 @@ fn preferences(s: &State, k: &Kit) -> El {
 }
 
 // --- Building blocks --------------------------------------------------------------------------
+
+/// The engine's Start/Stop button and the control plane's state, in the identity card.
+///
+/// The button sends a typed command; the engine thread does the work and the next `poll` brings
+/// the result back, so nothing here awaits or blocks.
+fn engine_control(s: &State, k: &Kit) -> El {
+    let running = s.engine.is_running();
+    let label = if running { t!("overview.engine.stop") } else { t!("overview.engine.start") };
+    let button = Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .disabled(matches!(s.engine.phase(), Phase::Stopping))
+        .on_press(|s: &mut State| {
+            if s.engine.is_running() {
+                s.engine.stop();
+            } else {
+                s.engine.start();
+            }
+        })
+        .build(k)
+        .key("engine-toggle");
+
+    row()
+        .key("engine-control")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(button)
+        .child(el().grow(1.0).a11y_hidden())
+        .child(
+            text(control_state(s))
+                .key("control-state")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+}
+
+/// "Control plane: registered" — the session state the engine reports, composed in the catalog so
+/// a translator sees the whole sentence.
+fn control_state(s: &State) -> String {
+    let state = match s.engine.status().control.phase {
+        ControlPhase::NotConfigured => t!("overview.engine.control.not_configured"),
+        ControlPhase::Unregistered => t!("overview.engine.control.unregistered"),
+        ControlPhase::Registering => t!("overview.engine.control.registering"),
+        ControlPhase::Registered => t!("overview.engine.control.registered"),
+        ControlPhase::Reconnecting => t!("overview.engine.control.reconnecting"),
+    };
+    tf!("overview.engine.control", "state" => state)
+}
 
 /// A page: a scroll viewport (the main pane bounds its height) holding padded content.
 ///

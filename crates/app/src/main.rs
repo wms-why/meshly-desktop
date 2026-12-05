@@ -46,13 +46,26 @@ fn main() {
 
 /// The app, unfrozen: `main` runs it, and the headless tests attach a virtual display instead.
 ///
-/// One place for the window's identity, chrome and lifecycle, so a test cannot assert against a
-/// differently-configured app than the one users get.
+/// One place for the window's identity, chrome, lifecycle and hooks, so a test cannot assert
+/// against a differently-configured app than the one users get.
 pub fn app() -> App<State> {
+    app_with(state::init)
+}
+
+/// The same app with a different state constructor.
+///
+/// `AppSpec::init` is a plain `fn`, so a caller that needs a differently configured `State` (a test
+/// with its identity in a temp directory) passes its own while keeping the window, the chrome, the
+/// scenes, the setup/poll hooks and the view exactly as a user runs them.
+pub fn app_with(init: fn() -> State) -> App<State> {
     let spec = AppSpec::<State> {
         scenes: state::SCENES,
         min_size: Some(view::MIN_WINDOW),
-        ..AppSpec::new("meshly", view::WINDOW, state::init, view::view)
+        // The engine thread is attached here, so an event can ask for a frame; `poll` moves
+        // those events into `State` before the frame is built.
+        setup: Some(state::setup),
+        poll: Some(state::poll),
+        ..AppSpec::new("meshly", view::WINDOW, init, view::view)
     };
     App::new(spec)
         // "Follow system" is the default preference, so the app starts by following it.

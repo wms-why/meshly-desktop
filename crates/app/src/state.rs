@@ -7,18 +7,21 @@
 //!   rule, not a convenience (see `docs/parity-checklist.md`, "Shell").
 //! * [`State::sidebar`] — the leading pane's own state (`PaneState` owns width, collapse and the
 //!   drag maths; the view hands it to `SplitView` by `&mut`).
-//! * [`State::engine`] — the typed engine handle. M0: a stub that always reports "stopped", so the
-//!   identity card honestly says "not connected yet". M1 makes its events real; the view does not
-//!   change.
+//! * [`State::engine`] — the typed engine handle. It owns the only channel to the engine thread;
+//!   `poll` below drains what that thread produced, so the tabs read cached values and nothing
+//!   else. M1 loads the identity through it (the NodeID is real); the tunnel side has no control
+//!   plane to join until sign-in arrives with M4.
 //! * [`State::net`] — the meshly-web client. M0: constructed, never called.
 //! * [`State::store`] — the persisted document (theme, locale, worker URL, and later the service
 //!   tables). The UI reads the theme and locale from here so there is exactly one source of truth.
 //!
-//! Threading: everything in here is touched on the UI thread only. `Engine` will hold a `Send`
-//! handle whose worker thread lives in `rune::task::serve`; the values it hands back arrive through
-//! `poll`, on this thread, between frames.
+//! Threading: everything in here is touched on the UI thread only. `Engine` holds a `Send` handle
+//! whose worker thread lives in `rune::task::serve`; the values it hands back arrive through
+//! [`poll`], on this thread, between frames.
 
-use rune::ColorScheme;
+use std::time::Duration;
+
+use rune::{ColorScheme, Tx, Waker};
 use rune_kit::shell::PaneState;
 
 use meshly_engine::Engine;
@@ -26,6 +29,10 @@ use meshly_net::{Client, Endpoint};
 use meshly_store::{Store, Theme};
 
 use crate::i18n;
+
+/// How long the `overview` scene waits for the engine to load the identity. `--snap` and `--tree`
+/// capture frame 0, where the read would still be in flight; a scene is startup code, not a frame.
+const ENGINE_SETTLE: Duration = Duration::from_secs(5);
 
 /// The shell's four tabs, in sidebar order.
 ///
@@ -157,6 +164,23 @@ pub fn init() -> State {
     State::new()
 }
 
+/// `AppSpec::setup` — hands the engine the waker that asks for a frame when it has news.
+///
+/// Runs once before the first frame, and again after a live edit under `rune dev`; attaching twice
+/// only replaces the waker, so the same engine thread keeps running.
+pub fn setup(state: &mut State, waker: Waker) {
+    state.engine.attach(waker);
+}
+
+/// `AppSpec::poll` — moves the engine's events into `State` once per frame and says whether
+/// anything changed.
+///
+/// Never blocks: the engine thread has already built every value this reads, and the drain is a
+/// `Vec` swap plus a handful of assignments.
+pub fn poll(state: &mut State, _seconds: f64, _tx: &mut Tx) -> bool {
+    state.engine.poll()
+}
+
 // --- Scenes -----------------------------------------------------------------------------------
 //
 // One per tab (the M0 acceptance criterion: `--snap` can reach every screen), plus the
@@ -165,6 +189,11 @@ pub fn init() -> State {
 
 fn overview(s: &mut State) {
     s.tab = Tab::Overview;
+    // The engine loads this host's identity in process; M1 has no control plane yet, so nothing
+    // dials and the card's content is the NodeID. The wait is what makes a snapshot of this scene
+    // deterministic: `--snap`/`--tree` capture frame 0, before an async read could land.
+    s.engine.start();
+    s.engine.wait_settled(ENGINE_SETTLE);
 }
 
 fn services(s: &mut State) {
