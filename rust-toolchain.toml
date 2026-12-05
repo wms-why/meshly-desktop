@@ -1,0 +1,6 @@
+[toolchain]
+# Matches Rune at the pinned rev (`rust-toolchain.toml` in anomalyco/rune). The wasm32
+# target Rune lists is for its web examples and is deliberately left out here: this is a
+# desktop app and installing it would only slow a fresh setup.
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

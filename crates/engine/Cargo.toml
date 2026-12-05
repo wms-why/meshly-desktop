@@ -1,0 +1,8 @@
+[package]
+name = "meshly-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Typed command/event surface between the meshly desktop UI and meshly-core (M0: contract only)."
+
+[dependencies]

@@ -1,0 +1,32 @@
+[package]
+name = "meshly-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "meshly's Rune desktop client: the binary, its state and its views."
+
+[[bin]]
+name = "meshly"
+path = "src/main.rs"
+
+[features]
+# `rune dev` hot-patches function bodies in `rune.toml`'s `[dev] patch` list with Dioxus CLI 0.7.10.
+# Without this feature it silently degrades to watch-and-restart (Rune's `rune new` sets it too).
+hot = ["rune/hot"]
+
+[build-dependencies]
+# `codegen` turns locales/*.json into a Rust catalog at build time (compile-time-checked keys).
+rune-i18n = { workspace = true, features = ["codegen"] }
+
+[dev-dependencies]
+# Only the headless tests read the accessibility snapshot the way `--tree` writes it.
+serde_json = "1"
+
+[dependencies]
+meshly-engine = { workspace = true }
+meshly-net = { workspace = true }
+meshly-store = { workspace = true }
+meshly-theme = { workspace = true }
+rune = { workspace = true }
+rune-i18n = { workspace = true }
+rune-kit = { workspace = true }

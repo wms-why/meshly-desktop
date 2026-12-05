@@ -1,0 +1,67 @@
+//! meshly's desktop client, built on [Rune](https://github.com/anomalyco/rune).
+//!
+//! The binary is deliberately thin: `main` builds the [`App`], [`state`] owns the one `State`,
+//! [`view`] draws it, [`i18n`] supplies every string. There is no window plumbing, no IPC layer and
+//! no sidecar channel in this file — the engine will be driven in process (M1) and meshly-web will
+//! be reached through `meshly-net` (M4), both by typed commands rather than by files and sockets.
+//!
+//! Debug builds (so: `cargo run`, and `cargo build` by default) include Rune's headless tooling:
+//!
+//! ```sh
+//! cargo run -- --list-scenes
+//! cargo run -- --snap /tmp/overview.png --scene overview --size 1000x680 --scale 2
+//! cargo run -- --tree /tmp/tree.json --scene services
+//! ```
+//!
+//! The same flags work on the built binary (`target/debug/meshly --snap …`). Release builds drop
+//! them unless the `tooling` feature is enabled, which is Rune's own rule.
+
+#![forbid(unsafe_code)]
+
+mod i18n;
+mod state;
+mod view;
+
+#[cfg(test)]
+mod tests;
+
+use rune::{App, AppSpec, Chrome, ColorScheme};
+
+use crate::state::State;
+
+/// The binary's version, from `Cargo.toml` (the Preferences About block shows it).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The Rune revision this build is pinned to — the same `rev` as every dependency and
+/// `[patch.crates-io]` entry in the workspace `Cargo.toml`, shortened to 10 characters so it fits
+/// an About row. `scripts/check_rune_pins.py` is what keeps it honest.
+pub const RUNE_REV: &str = "af7e2ae2b4";
+
+fn main() {
+    // Start the GPU/shader work before the event loop builds the first window (macOS: the
+    // precompiled Metal shaders). A no-op elsewhere.
+    rune::prewarm_gpu();
+    app().run();
+}
+
+/// The app, unfrozen: `main` runs it, and the headless tests attach a virtual display instead.
+///
+/// One place for the window's identity, chrome and lifecycle, so a test cannot assert against a
+/// differently-configured app than the one users get.
+pub fn app() -> App<State> {
+    let spec = AppSpec::<State> {
+        scenes: state::SCENES,
+        min_size: Some(view::MIN_WINDOW),
+        ..AppSpec::new("meshly", view::WINDOW, state::init, view::view)
+    };
+    App::new(spec)
+        // "Follow system" is the default preference, so the app starts by following it.
+        .color_scheme(ColorScheme::System)
+        .chrome(Chrome {
+            // Rune draws the whole window under a transparent titlebar, as AppKit apps with a
+            // unified toolbar do; the traffic lights sit centred in our 48 pt toolbar band.
+            full_size_content: true,
+            traffic_lights: Some((16.0, 17.0)),
+            drag_regions: true,
+        })
+}

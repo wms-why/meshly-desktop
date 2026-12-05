@@ -1,0 +1,10 @@
+[package]
+name = "meshly-theme"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "meshly's design language as a Rune kit theme: the meshly-web ember tokens in light and dark."
+
+[dependencies]
+rune = { workspace = true }
+rune-kit = { workspace = true }

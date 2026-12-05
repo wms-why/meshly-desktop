@@ -1,0 +1,7 @@
+{
+  "layers": ["app"],
+  "locales": [
+    { "id": "en", "tag": "en", "label": "English" },
+    { "id": "zh", "tag": "zh-Hans", "label": "简体中文" }
+  ]
+}

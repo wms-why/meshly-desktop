@@ -1,0 +1,83 @@
+# meshly-desktop — Rust-native desktop client for meshly, built on Rune.
+#
+# RUNE PIN: af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6  (branch `dev`, 2026-12-05)
+#
+# Cargo does NOT inherit `[patch.crates-io]` from a git dependency, so every patch
+# Rune's root `Cargo.toml` lists at the pinned rev is copied verbatim below with the
+# same `git` URL and `rev`. If a single line drifts, Cargo either builds two copies of
+# Rune or silently drops a patch (`Patch ... was not used in the crate graph`).
+# Bump procedure: AGENTS.md ("Bumping the Rune pin"); verify with
+# `python3 scripts/check_rune_pins.py`.
+
+[workspace]
+resolver = "3"
+members = ["crates/app", "crates/engine", "crates/net", "crates/store", "crates/theme"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+# Internal application, never published to crates.io.
+publish = false
+
+[workspace.dependencies]
+# --- Rune, pinned to one dev revision (see the RUNE PIN note above) -------------
+rune = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6", default-features = true }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6", default-features = false }
+rune-i18n = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+
+# --- meshly-desktop workspace crates -------------------------------------------
+meshly-app = { path = "crates/app" }
+meshly-engine = { path = "crates/engine" }
+meshly-net = { path = "crates/net" }
+meshly-store = { path = "crates/store" }
+meshly-theme = { path = "crates/theme" }
+
+# --- Copied from Rune's root Cargo.toml at the pinned rev ----------------------
+# Rune's own workspace patches `path = "vendor/<crate>"`; a consumer must patch the
+# same crate list from the same git rev instead.
+#
+# wgpu-hal: published + Rune's `vendor/wgpu-hal.patch` (DX12 adapter exposure, present
+#           rects, system-DLL loading, drain markers, Vulkan direct-driver loading).
+# naga:     published + `vendor/naga.patch` (pipeline-constants `Emit` range remap).
+# winit:    published + `vendor/winit.patch` (taskbar, born-at-scale, system DLLs,
+#           Wayland content corner radius, early system reads).
+# sctk-adwaita: published + `vendor/sctk-adwaita.patch` (rounded client-side frame,
+#           `AdwaitaFrame::content_corner_radius`, early system reads). Patch together
+#           with winit: Rune's winit calls `AdwaitaFrame::content_corner_radius`.
+# parley_engine: published + `vendor/parley_engine.patch` (UAX #9 L1, cached segmenters).
+# accesskit_windows / accesskit_macos / accesskit_atspi_common / accesskit_unix:
+#           published + Rune's vendor patches (headings/landmarks, TableCell, long text,
+#           custom actions). atspi_common and unix are patched together on Linux so
+#           AT-SPI advertises and serves TableCell.
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+
+# Line tables only: full debug info makes a wgpu/parley build balloon to tens of GB of
+# RAM (Rune's own note). Our crates keep file:line in backtraces; dependencies carry none.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# `rune dev` hot patching builds here (Rune's `rune new` writes the same block): dev codegen with no
+# debug info and incremental on, so a patched function body links in seconds. `png`/`fdeflate` stay
+# optimised so snapshot-heavy loops are not 20x slower.
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3

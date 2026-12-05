@@ -1,0 +1,6 @@
+# Keeps `Cargo.lock` identical across machines when behind a mirror or a restricted
+# network: the git CLI performs the fetch, so a global
+# `url.<mirror>.insteadOf https://github.com/anomalyco/rune` applies without editing
+# any manifest. See Rune's crates/rune/README.md ("From a mirror or without network").
+[net]
+git-fetch-with-cli = true

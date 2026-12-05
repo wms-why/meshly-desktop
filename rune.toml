@@ -1,0 +1,8 @@
+# `rune dev` / `rune check` configuration (see crates/rune-cli/README.md).
+#
+# Function bodies in these files hot-patch live under `rune dev` (dx 0.7.10); anything else —
+# a new struct field, a signature, a dependency — rebuilds and relaunches from `AppSpec::init`.
+[dev]
+patch = ["crates/app/src/view.rs"]
+features = []
+bin = "meshly"
