@@ -8,8 +8,8 @@ matches `../docs/meshly-client-rune-plan.md`.
 - [ ] not started
 - [~] stub exists (typed API, no behaviour) — never shipped to a user
 
-**M0 scope reminder:** nothing dsh-related is in scope, ever (fixed decision). Camera QR scanning is
-replaced by paste / file picker / drag-and-drop / clipboard image, and is not part of M0 either.
+**Scope reminder:** nothing dsh-related is in scope, ever (fixed decision). Camera QR scanning is
+replaced by paste / file picker / drag-and-drop / clipboard image, and is not part of any milestone.
 
 ## Shell
 
@@ -25,11 +25,11 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 
 | | Feature | Rune client | M |
 |---|---|---|---|
-| [~] | Engine runs `meshly-core` in process | `meshly-engine` contract (`Command`/`EngineEvent`/`Phase`); no dependency yet | M1 |
-| [~] | NodeID shown on Overview | card renders; the engine stub reports `Stopped`, so it says "not connected yet" | M1 |
-| [ ] | Identity at `~/.config/meshly-core/identity.key` | `load_or_generate_at` in process, no status file | M1 |
-| [ ] | NodeID matches `meshly-core-client id` | assertion against the CLI | M1 |
-| [ ] | Consumer status: idle / dialing / live / failed, direct vs relay, bound port | events replace the Tauri client's 2 s `status.json` poll | M1–M2 |
+| [x] | Engine runs `meshly-core` in process | `meshly-engine` owns a `rune::task::serve` thread plus its own tokio runtime; Start/Stop drive `meshly_core_client::run` and join it. The configured-control-plane path is covered by the engine crate's own test | M1 |
+| [x] | NodeID shown on Overview | the identity card shows what `meshly_engine::node_id` returns for this host's identity file; the headless test compares the card's accessibility text with that string | M1 |
+| [x] | Identity at `<config_dir>/meshly-core/identity.key` | loaded through `meshly_core_client::node_id` on the engine thread (which generates and persists it); the UI never reads the file | M1 |
+| [x] | NodeID matches `meshly-core-client id` | the same library call the CLI makes, and upstream pins lib == CLI (`crates/client/tests/cli_id.rs`); our tests never shell out | M1 |
+| [~] | Consumer status: idle / dialing / live / failed, direct vs relay, bound port | `EngineStatus::consumers` carries phase, transport, bound port, last error and stream count from the engine's snapshots, once per actual change; the Services rows that draw it are M2 | M1 state / M2 rows |
 | [ ] | Core stdout/stderr in a log pane | `EngineEvent::Log` is declared | M5 |
 
 ## Services

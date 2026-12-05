@@ -1,7 +1,8 @@
 # Architecture
 
-M0 is the skeleton: a real shell over stub backends. This file records the shape the milestones
-grow into, so M1–M6 add code instead of re-deciding structure.
+M1 is the shell plus a real engine: `meshly-core` runs in process, the Overview shows this host's
+NodeID, and the status plumbing that M2's service rows read is already live. This file records the
+shape the milestones grow into, so M2–M6 add code instead of re-deciding structure.
 
 ## Crates
 
@@ -16,13 +17,13 @@ grow into, so M1–M6 add code instead of re-deciding structure.
         └──────────────┘ └──────────────┘ └──────────────┘ └────────────┘
 ```
 
-| crate | owns | M0 |
+| crate | owns | now |
 |---|---|---|
 | `app` (`meshly` binary) | `State`, `view`, scenes, i18n catalogs, window chrome | real |
 | `theme` | meshly's kit tokens for light/dark, the app's line icons | real |
-| `engine` | the **only** crate that will touch `meshly-core` | typed contract, no dependency |
-| `net` | `reqwest` + cookie jar, the loopback sign-in handoff | typed contract, no dependency |
-| `store` | one JSON document + keychain secrets | key schema, no I/O |
+| `engine` | the **only** crate that names `meshly-core`: the engine thread, identity, typed commands and events | real (M1) |
+| `net` | `reqwest` + cookie jar, the loopback sign-in handoff | typed contract, no dependency (M4) |
+| `store` | one JSON document + keychain secrets | key schema, no I/O (M2) |
 
 Rules:
 
@@ -32,8 +33,12 @@ Rules:
   sides, plus a polled `status.json`).
 - **`theme` is the only place a colour, radius or type size is written.** A view that needs a colour
   the kit has no slot for reads `meshly_theme::tokens(dark)`, never a literal `#rrggbb`.
-- Stub crates carry the API they will implement, with doc comments naming the milestone. They have
-  **no dependencies** in M0, so `cargo build` does not pay for what is not used yet.
+- Stub crates (`net`, `store`) carry the API they will implement, with doc comments naming the
+  milestone, and still have **no dependencies**: `cargo build` pays only for what runs.
+- `engine` depends on `meshly-core` by pinned `rev` (`419f3cd…`, see `README.md`) and on `rune` for
+  `task::serve`/`Waker`. It takes no dependency on the UI beyond those types: `app` cannot name
+  `meshly_core_client`, and a test that compares the card's text with the identity file calls
+  `meshly_engine::node_id`, not `meshly_core_client::node_id`.
 
 ## State
 
@@ -45,7 +50,7 @@ pub struct State {
     tab: Tab,                 // shell tab; never gated on sign-in
     locale: usize,            // resolved index into the i18n catalog
     sidebar: PaneState,       // the leading pane's width / collapsed flag (owned by rune-kit)
-    engine: Engine,           // meshly-core handle (M0: always Stopped)
+    engine: Engine,           // the meshly-core handle: phase, NodeID, control + consumer status
     net: Client,              // meshly.link client (M0: never called)
     store: Store,             // persisted document; theme + locale live here
 }
@@ -59,20 +64,58 @@ pub struct State {
   handler that changes the preference.
 - Text lives in the catalog (`crates/app/locales`), never in a view.
 
-### How the UI will talk to `engine` / `net` / `store`
+### How the UI talks to `engine` / `net` / `store`
 
 ```text
 view            reads cached values only; never blocks, never awaits
   │
-handler (.on_press/.on_pick) → engine.send(Command) / store.save() / net.set_endpoint(..)
+handler (.on_press/.on_pick) → engine.start() / engine.stop() / engine.send(Command) / store.save()
   │
 poll(s, t, tx) → drains engine events into State, returns true when something changed
   │
 next frame      view again
 ```
 
-M0 has no `poll` yet: `Engine::apply` is the seam it will use, and `Engine`'s phase is what the
-identity card and the status badge read. `docs/parity-checklist.md` tracks what is still missing.
+`AppSpec::setup` hands the engine the Rune waker; `AppSpec::poll` is one line —
+`state.engine.poll()` — and returns whether anything changed. Starting the engine is a typed
+`Command` pushed onto a channel, never a call that waits: the Overview button changes the phase to
+`Starting`, and the frame after the engine answers shows the NodeID.
+
+## The engine (M1)
+
+```text
+UI thread ── Job::Start(config) ──▶ rune::task::serve thread `meshly-engine`
+                                       │  meshly_core_client::node_id(identity_path)   (blocking file read)
+                                       │  meshly_core_client::run(config, cancel, events)  (own tokio)
+                                       ▼
+                              tokio runtime threads `meshly-engine-io`
+                                       │  try_send(ClientEvent)
+                                       ▼
+                              translate → inbox ──▶ Rune waker ──▶ poll → State
+```
+
+- **One thread, one runtime, both long-lived.** `rune::task::serve` owns the thread and its
+  `std::sync::mpsc` receiver; the tokio runtime is built lazily on the serve thread the first time a
+  control plane is configured. Nothing in `run` ever runs on the frame thread.
+- **Commands are values.** `Job::Start(EngineConfig)` / `Job::Stop` are `Send`, carry no references
+  and are answered by events, never by a return value.
+- **Events are batched.** The tokio pump translates `ClientEvent` into `EngineEvent` and appends to
+  an inbox behind a `Mutex`; the UI's `poll` swaps the whole vector out. One wake per event, one
+  frame per batch.
+- **Status is authoritative.** Every `Status` snapshot replaces the previous one (control plane +
+  one row per consumer); `Phase` is a lifecycle transition that is never replayed, so the channel is
+  sized generously (`CLIENT_EVENT_BUFFER = 256`) as upstream asks.
+- **Stopping joins.** `cancel` reaches `run`, which aborts and joins its tasks and closes the
+  endpoint before returning; the serve thread blocks on that join, then reports `Stopped`. Dropping
+  the app drops the job sender, and the serve thread's `Drop` performs the same join — a quit
+  without Stop does not leave an endpoint behind.
+- **Identity crosses as a string.** `node_id()` is meshly-core's call, so `identity.key` is read,
+  generated and formatted in one place; the UI renders whatever it is given and never touches the
+  file.
+
+What is still missing by design: no control plane is configured (sign-in, M4), so
+`EngineConfig::control` is `None` and the control phase is `NotConfigured`; no consumer tables exist
+until M2, so `EngineStatus::consumers` is empty — never filled with placeholders.
 
 ## Threading
 
@@ -128,11 +171,10 @@ one).
 Rune's own component labels (a dialog's Close, a field's Clear …) are English unless the app names
 them: `i18n::install_labels` maps the ones this UI can produce and leaves the rest to Rune.
 
-## What M1 changes
+## What M2 changes
 
-- `meshly-core`'s client crate grows a `[lib]` target with
-  `run(config, cancel, events) -> Result<()>`. That is a separate task in `meshly-core`, not here.
-- `meshly-engine` gains a `rune::task::serve` thread, a command channel, and an event channel woken
-  through the setup `Waker`; `Engine::phase` becomes real and the Overview card shows the NodeID from
-  `load_or_generate_at(<config_dir>/meshly-core/identity.key)`.
-- `app` gains an `AppSpec::poll` that drains `EngineEvent`s. No view changes.
+- `engine` gains the service tables: `Apply` builds the engine's own `RootConfig` sections from the
+  stored rows (`expose` / `static` / `ssh` / `consume` / `ssh_forward`) and `SetConsumer` drives one
+  row; `EngineEvent::Consumer` and `Traffic` stop being no-ops.
+- `app` gains the Services rows, reading `EngineStatus::consumers` and the `ServiceKey` merge.
+- `store` starts writing `settings.json`; `shared_secret` moves to `rune::credentials`.

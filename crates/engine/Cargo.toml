@@ -3,6 +3,19 @@ name = "meshly-engine"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Typed command/event surface between the meshly desktop UI and meshly-core (M0: contract only)."
+description = "Runs meshly-core in process and exposes it to the desktop UI as typed commands and events."
 
+# The only crate in this workspace that may name meshly-core (AGENTS.md). `app` sees
+# `meshly-engine`'s own types and nothing else.
+#
+# meshly-core is pinned by `rev`, not by branch: a client build must not drift with the engine's
+# history. Bump it the way the Rune pin is bumped — deliberately, in its own commit, with
+# `cargo build && cargo test` afterwards.
 [dependencies]
+meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "419f3cd611299ba7f0884552c36b67f5d8cbc28d" }
+meshly-core-common = { git = "https://github.com/wms-why/meshly-core", rev = "419f3cd611299ba7f0884552c36b67f5d8cbc28d" }
+# `rune::task::serve` (the long-lived engine thread) and `rune::Waker` (the frame wake-up).
+rune = { workspace = true }
+# The engine's own runtime: `meshly_core_client::run` runs on the caller's tokio, and never on the
+# frame thread. Version/features are unified with meshly-core's own tokio.
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time"] }

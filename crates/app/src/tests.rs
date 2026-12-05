@@ -10,16 +10,54 @@
 //! * the sidebar and its four tabs exist, are named, and keep stable keys,
 //! * switching tabs really swaps the page (the M0 acceptance criterion),
 //! * the Preferences controls are wired to real state (theme → `ColorScheme`, language → catalog),
-//! * every named scene builds, so `--snap --scene <name>` cannot rot.
+//! * every named scene builds, so `--snap --scene <name>` cannot rot,
+//! * starting and stopping the engine from the UI is real: the identity is read on the engine
+//!   thread, the Overview card shows the NodeID meshly-core reports for that file, and Stop joins
+//!   the thread (M1's acceptance criterion).
+//!
+//! The engine here always uses an identity in `std::env::temp_dir()` (`identity_path` below), so a
+//! test run never creates or reads the developer's own `meshly-core/identity.key`.
 
 use serde_json::Value;
 use rune::{Env, Runtime};
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use meshly_engine::{EngineConfig, Phase};
 
 use crate::i18n::{self, lock_locale, t};
 use crate::state::{State, Tab};
 use crate::view;
 
 const SIZE: (f32, f32) = (1000.0, 680.0);
+
+/// The identity the tests' engine uses. A `cargo test` run must never read or create the
+/// developer's own `~/Library/Application Support/meshly-core/identity.key`.
+///
+/// Created once, under the `OnceLock`: two tests generating a first-run key at the same moment
+/// would race on the rename and disagree about the NodeID.
+fn identity_path() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("meshly-desktop-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp identity directory");
+        let path = dir.join("identity.key");
+        meshly_engine::node_id(Some(&path)).expect("a test identity");
+        path
+    })
+}
+
+/// `AppSpec::init` for tests: the real app, with the engine's identity in a temp directory.
+fn engine_state() -> State {
+    let mut state = State::new();
+    state.engine.configure(EngineConfig {
+        identity_path: Some(identity_path().to_path_buf()),
+        ..EngineConfig::default()
+    });
+    state
+}
 
 /// One accessibility node, flattened out of the snapshot: role, accessible name, retained key.
 #[derive(Debug)]
@@ -30,7 +68,7 @@ struct Node {
 }
 
 fn app_runtime() -> Runtime<State> {
-    let mut rt = crate::app().headless_runtime(SIZE, Env::new(true, 1.0));
+    let mut rt = crate::app_with(engine_state).headless_runtime(SIZE, Env::new(true, 1.0));
     // `State::new` follows the OS language; these assertions read the English catalog.
     rt.update(|s, _| {
         if let Some(en) = i18n::index_of("en") {
@@ -39,6 +77,20 @@ fn app_runtime() -> Runtime<State> {
     });
     rt.frame(0.0);
     rt
+}
+
+/// Runs frames until the state satisfies `done`, the way the window would: a woken app is polled
+/// at the start of the next frame. Fails rather than hanging if the engine never answers.
+fn wait_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
+    let start = Instant::now();
+    loop {
+        rt.frame(1.0 / 60.0);
+        if done(&rt.state) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn nodes(rt: &mut Runtime<State>) -> Vec<Node> {
@@ -243,7 +295,7 @@ fn the_language_control_switches_the_catalog() {
 fn every_named_scene_builds_its_page() {
     let _guard = lock_locale();
     for (name, apply) in crate::state::SCENES {
-        let mut rt = crate::app().headless_runtime(SIZE, Env::new(true, 1.0));
+        let mut rt = crate::app_with(engine_state).headless_runtime(SIZE, Env::new(true, 1.0));
         let apply = *apply;
         rt.update(move |s, _| apply(s));
         rt.frame(0.0);
@@ -275,5 +327,72 @@ fn the_identity_card_says_it_is_not_connected_yet() {
         node(&nodes, "identity-badge").and_then(|n| n.label.as_deref()),
         Some("Not connected"),
         "the card's badge repeats the engine phase, so nobody reads a fake NodeID"
+    );
+}
+
+/// M1's acceptance test: the engine starts in process, and the Overview card shows the NodeID
+/// meshly-core reports for this identity file — the same string `meshly-core-client id` prints,
+/// because it is the same call. Nothing is faked to get there.
+#[test]
+fn starting_the_engine_shows_the_real_node_id_on_overview() {
+    let _guard = lock_locale();
+    let expected = meshly_engine::node_id(Some(identity_path())).expect("the identity's NodeID");
+    let mut rt = app_runtime();
+
+    // Nothing is read until the user starts the engine.
+    assert!(rt.state.engine.node_id().is_none());
+    let tree = nodes(&mut rt);
+    assert_eq!(node(&tree, "node-id").and_then(|n| n.label.as_deref()), Some("Not connected yet"));
+    assert_eq!(
+        node(&tree, "engine-toggle").and_then(|n| n.label.as_deref()),
+        Some("Start engine")
+    );
+    assert_eq!(
+        node(&tree, "control-state").and_then(|n| n.label.as_deref()),
+        Some("Control plane: not configured yet"),
+        "M1 has no control plane until sign-in (M4)"
+    );
+
+    let (x, y) = rt.find("engine-toggle").expect("the Start engine button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    wait_for(&mut rt, "the engine to load the identity", |s| s.engine.node_id().is_some());
+
+    assert!(rt.state.engine.is_running(), "the engine is up: {:?}", rt.state.engine.phase());
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "node-id").and_then(|n| n.label.as_deref()),
+        Some(expected.as_str()),
+        "the card shows the NodeID meshly-core reports for identity.key"
+    );
+    assert_eq!(
+        node(&tree, "identity-badge").and_then(|n| n.label.as_deref()),
+        Some("Identity ready"),
+        "running with no control plane says so, rather than claiming a connection"
+    );
+    assert_eq!(
+        node(&tree, "engine-badge").and_then(|n| n.label.as_deref()),
+        Some("Identity ready")
+    );
+    assert_eq!(
+        node(&tree, "engine-toggle").and_then(|n| n.label.as_deref()),
+        Some("Stop engine"),
+        "the same button now offers the other direction"
+    );
+
+    // Stop joins the engine thread; the card keeps the identity it read from disk.
+    let (x, y) = rt.find("engine-toggle").expect("the Stop engine button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    wait_for(&mut rt, "the engine to stop", |s| s.engine.phase() == &Phase::Stopped);
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "engine-badge").and_then(|n| n.label.as_deref()),
+        Some("Not connected")
+    );
+    assert_eq!(
+        node(&tree, "node-id").and_then(|n| n.label.as_deref()),
+        Some(expected.as_str()),
+        "identity.key is still on disk, so the card still names this host"
     );
 }
