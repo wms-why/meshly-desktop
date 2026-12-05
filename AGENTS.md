@@ -1,0 +1,98 @@
+# AGENTS.md — meshly-desktop
+
+meshly's Rust-native desktop client. Rune UI, `meshly-core` in process, no WebView.
+Read [`README.md`](README.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before changing
+anything structural; [`docs/parity-checklist.md`](docs/parity-checklist.md) says what is real and
+what is still a stub.
+
+## Commands
+
+```sh
+cargo build && cargo test          # both must pass before you hand anything over
+cargo run -- --scene services       # 1000x680 window on one tab
+cargo run -- --snap /tmp/x.png --scene services --size 1000x680 --scale 2
+cargo run -- --tree /tmp/t.json --scene services
+python3.12 scripts/check_rune_pins.py --rune-manifest /tmp/rune-Cargo.toml
+```
+
+The pins script needs Python 3.11+ (`tomllib`); macOS's `/usr/bin/python3` is older, so use
+`/opt/homebrew/bin/python3.12`. On this machine, prefix shell commands with `rtk` when it has a
+filter (see the umbrella `CLAUDE.md`) — it is a wrapper, never a change in behaviour.
+
+## The Rune pin
+
+Rune is pre-release. **Every** Rune line — each dependency and each `[patch.crates-io]` entry in
+`Cargo.toml` — must carry the same `git` URL and the same `rev`. Cargo does not inherit
+`[patch.crates-io]` from a git dependency: one line behind means two copies of Rune in the graph, or
+a patch that is silently not applied (`Patch ... was not used in the crate graph` — treat that
+warning as an error).
+
+Bumping:
+
+1. Pick a `dev` commit. `git -C <rune-clone> log --oneline origin/dev | head`.
+2. `git -C <rune-clone> show <rev>:Cargo.toml > /tmp/rune-Cargo.toml`.
+3. Update **all** Rune lines in `Cargo.toml` to the new `rev`: `rune`, `rune-kit`, `rune-i18n` and
+   the nine `[patch.crates-io]` entries. Copy the patch *list* from the new manifest — a crate Rune
+   stops patching must be removed from ours, or Cargo warns and the build drifts.
+4. Update the `RUNE_PIN` comment at the top of `Cargo.toml`, the **Pinned rev** row in `README.md`
+   and `RUNE_REV` in `crates/app/src/main.rs` (10 characters; the About block shows it).
+5. `python3.12 scripts/check_rune_pins.py --rune-manifest /tmp/rune-Cargo.toml` → must print
+   `Rune pins agree`.
+6. `cargo update -p rune` then `cargo build && cargo test`, then re-snap every scene
+   (`--snap --scene overview|services|devices|preferences|light|dark|zh`) and eyeball the light and
+   dark ones: Rune's kit changes between revs, and a silent layout change is the usual regression.
+7. If the new Rune rev changes `rust-toolchain.toml`'s channel, match it and say so in the commit.
+
+## Fixed decisions — do not relitigate
+
+- **No dsh.** No discovery, no launch token, no session window, no dsh branch in a pairing payload.
+  A payload that carries dsh host info is *ignored* (counted, not offered).
+- **No camera.** Pairing is paste / file picker / drag-and-drop / clipboard image, plus payload text.
+- **The shell is never gated behind sign-in.** No tab, sidebar or page may be hidden because nobody
+  is signed in. Devices may *say* its list needs an account; it still draws.
+- **`shared_secret` lives in the system keychain** (`rune::credentials`), never in the JSON document.
+  A copy button for it is not optional — it is the only way a user gets the secret to another device.
+- **`{id}/{service}` is the service key.** Cloud rows and direct rows merge by it; do not invent a
+  second identity.
+
+## Threading
+
+The UI thread runs one frame at a time and must never block: no `.await`, no socket, no keychain
+call, no directory walk inside `view`, a handler or `poll`. Anything slow goes to
+`rune::task::serve` (long-lived: the engine) or `rune::task::spawn` (one-off), each with its own
+tokio runtime, and comes back as `Send` events plus a wake. `Live<T>` is for per-frame values only.
+
+## Text, colours, icons
+
+- **No string literals in a view.** Add the key to *both* `crates/app/locales/app/en.json` and
+  `zh.json`, then `t!` / `tf!` / `tn!`. Keys are checked at compile time; the
+  `every_source_key_has_a_distinct_chinese_message` test catches a missing or untranslated `zh`.
+- **No colour, radius or type size literals in a view.** They live in `crates/theme`. If the kit has
+  no slot, add a field to `meshly_theme::Tokens` and document which `app.css` token it mirrors.
+- **`meshly-web/src/styles/app.css` is the source of truth** for the palette. Changing a token there
+  means changing `crates/theme/src/lib.rs` in the same change, and vice versa; say which direction in
+  the commit message.
+- **Never hand-edit generated files.** `$OUT_DIR/i18n.rs` and the locale blobs are build output —
+  edit the JSON under `crates/app/locales`. Rendered brand PNGs live in the umbrella and
+  `meshly-web/public`; `meshly-web/scripts/regen-brand-pngs.mjs` embeds its own copy of the icon SVG,
+  so change the script and the SVGs together.
+- Icons are hand-drawn `rune::Icon` statics in `crates/theme/src/icons.rs`; there is no icon
+  pipeline yet. Keep them `currentColor` strokes so they take the token colour of whatever they sit
+  on.
+
+## Tests
+
+`cargo test` is the gate, and the shell tests must stay meaningful:
+
+- `App::headless_runtime` — no window, virtual clock, real layout and accessibility tree.
+- Assert on the accessibility snapshot (`accessibility_json`, the same JSON `--tree` writes), not on
+  pixel colours; a snapshot answers "is the row there and is it named" and survives a theme tweak.
+- New tab, new scene: extend the scene table in `crates/app/src/state.rs` (`--snap` uses it) and the
+  per-tab test. A scene that does not build is a broken screenshot for whoever reviews next.
+- Anything that reads or changes the process-wide locale must hold `i18n::lock_locale()`.
+
+## Git
+
+This directory is its own repository, and a submodule of the meshly umbrella. Commit here, then bump
+the pointer in the umbrella (`cd .. && git add meshly-desktop && git commit`). Never commit
+`target/`, snapshots, `.DS_Store` or anything under `/tmp`.

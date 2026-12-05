@@ -1,0 +1,8 @@
+[package]
+name = "meshly-store"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Local persistence for the meshly desktop app (M0: key schema only)."
+
+[dependencies]

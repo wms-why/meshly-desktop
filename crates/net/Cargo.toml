@@ -1,0 +1,8 @@
+[package]
+name = "meshly-net"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "meshly-web HTTP client for the desktop app: reqwest + cookie jar (M0: contract only)."
+
+[dependencies]

@@ -1,2 +1,7 @@
-target/
+/target
 .DS_Store
+
+# Headless snapshots and trees are evidence, not sources.
+/snaps
+*.png.tmp
+/rune-Cargo.toml
