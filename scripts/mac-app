@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Build meshly into a signed `meshly.app`.
+#
+#   scripts/mac-app                          # release build, target/meshly.app
+#   scripts/mac-app --debug                  # debug build (keeps Rune's --snap/--tree flags)
+#   scripts/mac-app --install                # …and put it in ~/Applications, then open it
+#   scripts/mac-app --sign "Developer ID Application: …" --notarize meshly
+#
+# By default the bundle is signed ad hoc: it runs on the machine that built it, and Gatekeeper will
+# not vouch for a copy that travels. A release meant for other people needs a Developer ID
+# signature and a notarisation ticket (`--sign … --notarize <profile>`; create the profile once
+# with `xcrun notarytool store-credentials <profile> --apple-id … --team-id …`).
+#
+# The bundle identifier is the Tauri client's (`link.meshly.client`), so an upgrade keeps the login
+# item and the notification identity macOS keeps per app.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+name=meshly
+id=link.meshly.client
+# Rune's floor: the platform crates it builds on need 13.
+minimum=13.0
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+build=1
+release=1
+out=$root/target/$name.app
+bin=
+sign=${MAC_APP_SIGN:--}
+notarize=
+install_to=
+open_after=
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --debug) release=0 ;;
+    --release) release=1 ;;
+    --bin) bin=${2:?--bin needs a path}; shift ;;
+    --out) out=${2:?--out needs a path}; shift ;;
+    --version) version=${2:?--version needs a value}; shift ;;
+    --build) build=${2:?--build needs a value}; shift ;;
+    --sign) sign=${2:?--sign needs an identity}; shift ;;
+    --notarize) notarize=${2:?--notarize needs a keychain profile}; shift ;;
+    --install)
+      install_to=$HOME/Applications
+      open_after=1
+      # `--install DIR` is accepted too, but a bare `--install` must not eat the next flag.
+      case "${2:-}" in /*|~/*) install_to=$2; shift ;; esac ;;
+    --open) open_after=1 ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed 's/^# \{0,1\}//;$d'; exit 0 ;;
+    *) echo "mac-app: unknown argument: $1 (--help)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+# 1. The binary.
+if [ -z "$bin" ]; then
+  echo "mac-app: building $([ $release = 1 ] && echo release || echo debug)"
+  cargo build $([ $release = 1 ] && echo --release) --bin meshly
+  bin=${CARGO_TARGET_DIR:-$root/target}/$([ $release = 1 ] && echo release || echo debug)/meshly
+fi
+[ -x "$bin" ] || { echo "mac-app: no executable at $bin" >&2; exit 1; }
+
+icon=$root/crates/app/assets/AppIcon.icns
+[ -f "$icon" ] || { echo "mac-app: $icon is missing (scripts/make-icon)" >&2; exit 1; }
+
+# 2. The bundle. Staged beside its destination and moved into place in one rename, so a build that
+# fails halfway never leaves a half-written app where LaunchServices looks.
+stage=$out.stage
+rm -rf "$stage" "$out"
+mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources"
+cp "$bin" "$stage/Contents/MacOS/meshly"
+cp "$icon" "$stage/Contents/Resources/AppIcon.icns"
+
+cat > "$stage/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$name</string>
+  <key>CFBundleDisplayName</key><string>$name</string>
+  <key>CFBundleIdentifier</key><string>$id</string>
+  <key>CFBundleExecutable</key><string>meshly</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$build</string>
+  <key>LSMinimumSystemVersion</key><string>$minimum</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <!-- No App Transport Security exemption: every request leaves over TLS through a Rust HTTP
+       client, and the tunnels to 127.0.0.1 are raw TCP, so nothing here goes through NSURLSession. -->
+</dict>
+</plist>
+PLIST
+
+plutil -lint "$stage/Contents/Info.plist" >/dev/null
+mv "$stage" "$out"
+echo "mac-app: $out  ($version ($build), $([ $release = 1 ] && echo release || echo debug))"
+
+# 3. Signature. `--options runtime` (the hardened runtime) is what a Developer ID build must carry;
+# ad hoc has nothing to harden and no timestamp to fetch. No entitlements: the app reads no camera
+# or microphone and ships no JS runtime, so the hardened runtime takes nothing away from it.
+if [ "$sign" = "-" ]; then
+  codesign --force --sign - "$out" 2>/dev/null
+  signed="ad hoc"
+else
+  codesign --force --options runtime --timestamp --sign "$sign" "$out"
+  signed=$(codesign -dv "$out" 2>&1 | sed -n 's/^Authority=//p' | paste -sd ',' - | sed 's/,/, /g')
+fi
+codesign --verify --strict "$out"
+echo "mac-app: signed: $signed"
+
+# 4. Notarisation, for a bundle meant to leave this machine.
+if [ -n "$notarize" ]; then
+  [ "$sign" != "-" ] || { echo "mac-app: --notarize needs --sign \"Developer ID Application: …\"" >&2; exit 1; }
+  zip=$out.notarize.zip
+  rm -f "$zip"
+  ditto -c -k --keepParent "$out" "$zip"
+  echo "mac-app: notarising (profile $notarize)…"
+  xcrun notarytool submit "$zip" --keychain-profile "$notarize" --wait
+  xcrun stapler staple "$out"
+  rm -f "$zip"
+  # The ticket is now inside the bundle; the same strict check Gatekeeper makes on another Mac.
+  spctl --assess --type execute --verbose=2 "$out"
+fi
+
+# 5. Where a person launches it from.
+if [ -n "$install_to" ]; then
+  dest=$install_to/$name.app
+  mkdir -p "$install_to"
+  # A running copy holds the login item and the single-instance name: quit it before swapping.
+  if pgrep -f "$dest/Contents/MacOS/meshly" >/dev/null 2>&1; then
+    echo "mac-app: quitting the running $dest"
+    osascript -e "quit app id \"$id\"" >/dev/null 2>&1 || true
+    for _ in $(seq 1 50); do pgrep -f "$dest/Contents/MacOS/meshly" >/dev/null 2>&1 || break; sleep 0.1; done
+  fi
+  rm -rf "$dest"
+  ditto "$out" "$dest"
+  echo "mac-app: installed $dest"
+  open_after=1
+  out=$dest
+fi
+
+if [ -n "$open_after" ]; then
+  # `open` is asynchronous: the command returns before the window exists.
+  open "$out"
+  echo "mac-app: opened $out"
+fi

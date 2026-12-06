@@ -33,3 +33,6 @@ rune-kit = { workspace = true }
 # System notifications (a failed tunnel). Same repo and rev as Rune itself, so the workspace keeps
 # one copy of its platform crates.
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+# macOS window-frame autosave: `main` opens where the last launch left the window, `poll` files the
+# frame. No-ops off macOS.
+rune-mac = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }

@@ -277,12 +277,49 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   macOS stays the field's "back one character".
 - **`crates/app/src/system.rs` is everything outside the window.** Launch at login (`rune::login_item`
   on a `task::spawn`, answer through an inbox + wake, the OS's answer is what the switch shows), the
-  tray (`Tray` created in `setup`, on the main thread; its handler queues a `TrayAction` that `poll`
-  applies, so the tray drives `Engine::start`/`stop` rather than a second copy of them), and
-  notifications (`rune-notify`, posted off-thread, skipped while the app is focused, withdrawn when a
-  tunnel recovers). None of the three runs headless, which is why `cargo test` and `--snap` never
-  touch the desktop.
-- **One process per app.** `rune::single_instance(com.meshly.desktop)` is the first thing `main` does
+  tray (created on the main thread, one frame after the window frame is filed — see M6; its handler
+  queues a `TrayAction` that `poll` applies, so the tray drives `Engine::start`/`stop` rather than a
+  second copy of them), and notifications (`rune-notify`, posted off-thread, skipped while the app is
+  focused, withdrawn when a tunnel recovers). None of the three runs headless, which is why
+  `cargo test` and `--snap` never touch the desktop.
+- **One process per app.** `rune::single_instance(link.meshly.client)` is the first thing `main` does
   outside a headless run, so a second launch raises the running window instead of starting a second
-  engine. macOS does this per bundle itself once M6 ships one; the socket this claims is what covers
-  a `target/debug` binary in the meantime.
+  engine — `open meshly.app` while it runs included (measured: one process, the second `open`
+  returns).
+- **The window reopens where it was.** `main` asks `rune_mac::saved_size` for the frame AppKit
+  autosaved last launch and opens there (headless runs keep the fixed size, so a capture never
+  depends on what a previous real launch did).
+
+## What M6 added
+
+- **The bundle is a script, not a project file.** `scripts/mac-app` builds the binary, stages
+  `meshly.app` beside its destination, writes `Contents/Info.plist`, copies
+  `crates/app/assets/AppIcon.icns`, signs, verifies, and moves the bundle into place in one rename so
+  a failed build never leaves a half-written app where LaunchServices looks. `--install` puts it in
+  `~/Applications` (quitting a running copy first) and opens it; `--debug` keeps Rune's
+  `--snap`/`--tree` flags in the bundled binary.
+- **The identifier is the Tauri client's, `link.meshly.client`.** macOS keeps a login item
+  (`SMAppService`) and a notification identity per bundle id, so an upgrade adopts what the person
+  already granted instead of leaving a stale registration behind and asking again. The same string is
+  `system::APP_ID`, the single-instance name and the tray's Linux name.
+- **Ad hoc by default, Developer ID by request.** An unsigned-identity bundle runs where it was built;
+  Gatekeeper does not vouch for a copy that travels. `--sign "Developer ID Application: …"` signs with
+  `--options runtime --timestamp` (the hardened runtime, which a notarised build must carry), and
+  `--notarize <profile>` submits with `notarytool --wait`, staples the ticket and runs the same
+  `spctl --assess` another Mac would. No entitlements: the app opens no camera or microphone, ships no
+  JS runtime (no JIT exception), and reaches the network through Rust HTTP and raw TCP, so there is
+  no ATS dictionary either.
+- **Unsandboxed on purpose.** It listens on a loopback port for the sign-in handoff and tunnels TCP,
+  which the sandbox is designed to prevent; a Mac App Store build is not a goal, so the bundle is a
+  Developer ID one.
+- **The icon is generated from a committed master.** `crates/app/assets/icon.svg` (the ember squircle,
+  copied from the Tauri shell's `icon-source.svg` — change one, change both) is rendered by
+  `scripts/make-icon` into ten sizes with a headless Chromium and packed with `iconutil`. Each size is
+  drawn from the vector: `sips` cannot rasterise SVG, and downsampling one bitmap leaves the 16 px
+  representation grey. The `.icns` is committed, so a build never needs a browser.
+- **The window frame is filed before the tray exists.** `rune_mac::remember_frame` gives the autosave
+  name to *every* `NSWindow` and the last one wins the defaults key; the tray's status-bar window is
+  one of them, and the first attempt saved its 38×33 frame instead of the window's 1000×680. So
+  `System::poll` names the window on its first frame (when the app's own window is the only one) and
+  installs the tray one frame later, retrying once and then choosing the tray over the nicety.
+  Measured both ways: 38×33 with the tray first, 1000×680 after.

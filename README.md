@@ -5,21 +5,25 @@ GPU-rendered, retained-mode, single-threaded-frame UI framework — and driving 
 **in process** for P2P tunnelling: no sidecar, no `status.json` polling, no hand-mirrored engine
 config.
 
-This is **M4: the meshly.link account.** The shell, its four tabs, the theme and the i18n catalogs are
-real; the engine runs `meshly-core` on its own thread, loads this host's identity through it and
-shows the real NodeID; the Services tab publishes, consumes and draws the engine's live status; a
-pairing code becomes a consumer row; and signing in through the browser adds this account's devices
-and the services other people shared with it. No dsh feature, no camera capture — both are fixed
-product decisions, see the umbrella plan.
+This is **M6: the app bundle.** The shell, its four tabs, the theme and the i18n catalogs are real;
+the engine runs `meshly-core` on its own thread, loads this host's identity through it and shows the
+real NodeID; the Services tab publishes, consumes and draws the engine's live status; a pairing code
+becomes a consumer row; signing in through the browser adds this account's devices and the services
+other people shared with it; Preferences owns launch-at-login, the Worker URL, the log and the About
+block; the tray, notifications and the single-instance guard are in; and `scripts/mac-app` builds,
+signs and notarises `meshly.app`. No dsh feature, no camera capture — both are fixed product
+decisions, see the umbrella plan.
+
+M5–M6 added what surrounds it: the login item, the tray, notifications and the single-instance guard
+(`crates/app/src/system.rs`), the log pane fed by the engine's own `tracing` lines, and a signed
+bundle with an icon. [`docs/parity-checklist.md`](docs/parity-checklist.md) is the row-by-row
+account of what is real.
 
 M4 adds the account: `crates/net` is a real client for meshly-web — one `reqwest` cookie jar, the
 loopback sign-in handoff, and the four calls the UI needs. Signing in happens in the system browser;
 what comes back is a session cookie, which is filed in the keychain like any other secret so the next
 launch restores the session without a browser round-trip. The Devices tab lists and registers hosts,
 and cloud grants fold into the one consume list.
-
-Still typed stubs, with their milestones: the `.app` bundle with signing (M6).
-[`docs/parity-checklist.md`](docs/parity-checklist.md) says exactly which is which.
 
 ## The engine
 
@@ -213,6 +217,26 @@ counter in the engine, so there is no fabricated one here.
 
 Status of every feature the Tauri client has: [`docs/parity-checklist.md`](docs/parity-checklist.md).
 
+## Packaging
+
+```sh
+scripts/mac-app                       # release build -> target/meshly.app, ad hoc signed
+scripts/mac-app --debug               # debug binary (keeps --snap/--tree in the bundle)
+scripts/mac-app --install             # …and put it in ~/Applications, then open it
+scripts/mac-app --sign "Developer ID Application: …" --notarize meshly
+scripts/make-icon                     # re-render AppIcon.icns from assets/icon.svg
+```
+
+The bundle carries the Tauri client's identifier (`link.meshly.client`), so upgrading keeps the
+login item and the notification identity macOS stores per app. Ad hoc signing runs the app on the
+Mac that built it; a copy that travels needs a Developer ID signature and a notarisation ticket —
+create the `notarytool` profile once with `xcrun notarytool store-credentials meshly --apple-id … …
+--team-id …`, then pass its name to `--notarize`. `scripts/mac-app --help` lists the rest
+(`--version`, `--build`, `--bin`, `--out`).
+
+Not sandboxed, and not Mac App Store: the app listens for the sign-in handoff and tunnels TCP by
+design, and the bundle is signed for Developer ID distribution.
+
 ## Rune pin
 
 | | |
@@ -224,7 +248,9 @@ Status of every feature the Tauri client has: [`docs/parity-checklist.md`](docs/
 
 Every Rune dependency **and every `[patch.crates-io]` entry** in `Cargo.toml` carries that same
 `rev`. Cargo does not inherit patches from a git dependency: one line drifting means two copies of
-Rune, or a patch silently not applied. Verify with `scripts/check_rune_pins.py` (bump procedure:
+Rune, or a patch silently not applied. Verify with `scripts/check_rune_pins.py
+scripts/mac-app        the bundle: build, Info.plist, icon, sign, notarise, install
+scripts/make-icon      assets/icon.svg -> assets/AppIcon.icns (headless Chromium + iconutil)` (bump procedure:
 [`AGENTS.md`](AGENTS.md)).
 
 ## Build
@@ -316,7 +342,8 @@ rust-toolchain.toml    1.99.1, matching Rune
 rune.toml              `rune dev` config (hot-patch regions, bin name)
 scripts/check_rune_pins.py
 crates/
-  app/                 the binary `meshly`: State, view, scenes, i18n catalogs (locales/)
+  app/                 the binary `meshly`: State, view, scenes, i18n catalogs (locales/),
+                       assets/ (AppIcon.icns + the icon master)
   theme/               meshly's design language as a Rune kit theme (light + dark)
   engine/              the only crate that names meshly-core: engine thread + typed events
   net/                 meshly-web client: reqwest + cookie jar, browser handoff (M4: real)
@@ -325,9 +352,9 @@ docs/ARCHITECTURE.md   crate layout, state model, threading
 docs/parity-checklist.md
 ```
 
-## Not in this repo (yet)
+## Not in this repo
 
-Packaging/signing and the `.app` bundle (M6), and anything dsh-related. Each has a milestone and an
+Auto-update, the Mac App Store (see above), and anything dsh-related. Each has a milestone and an
 owner in the umbrella plan, `../docs/meshly-client-rune-plan.md`.
 
 ## The meshly-core pin

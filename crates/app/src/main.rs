@@ -56,7 +56,15 @@ fn main() {
 /// One place for the window's identity, chrome, lifecycle and hooks, so a test cannot assert
 /// against a differently-configured app than the one users get.
 pub fn app() -> App<State> {
-    app_with(state::init)
+    // Where the last launch left the window: AppKit saved it under `view::FRAME_NAME`, and opening
+    // at that size means the layout doesn't animate to it. Headless runs keep the fixed size so a
+    // capture never depends on what a previous real launch did.
+    let size = if rune::is_headless() {
+        view::WINDOW
+    } else {
+        rune_mac::saved_size(view::FRAME_NAME).unwrap_or(view::WINDOW)
+    };
+    app_sized(state::init, size)
 }
 
 /// The same app with a different state constructor.
@@ -65,6 +73,12 @@ pub fn app() -> App<State> {
 /// with its identity in a temp directory) passes its own while keeping the window, the chrome, the
 /// scenes, the setup/poll hooks and the view exactly as a user runs them.
 pub fn app_with(init: fn() -> State) -> App<State> {
+    app_sized(init, view::WINDOW)
+}
+
+/// `app_with`, with the window's opening size chosen by the caller (the binary reads the saved
+/// one; tests keep [`view::WINDOW`] so a snapshot cannot depend on the machine).
+fn app_sized(init: fn() -> State, size: (f32, f32)) -> App<State> {
     let spec = AppSpec::<State> {
         scenes: state::SCENES,
         min_size: Some(view::MIN_WINDOW),
@@ -72,7 +86,7 @@ pub fn app_with(init: fn() -> State) -> App<State> {
         // those events into `State` before the frame is built.
         setup: Some(state::setup),
         poll: Some(state::poll),
-        ..AppSpec::new("meshly", view::WINDOW, init, view::view)
+        ..AppSpec::new("meshly", size, init, view::view)
     };
     App::new(spec)
         // "Follow system" is the default preference, so the app starts by following it.

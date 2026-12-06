@@ -14,6 +14,9 @@ cargo run -- --scene services       # 1000x680 window on one tab
 cargo run -- --snap /tmp/x.png --scene services --size 1000x680 --scale 2
 cargo run -- --tree /tmp/t.json --scene services
 python3.12 scripts/check_rune_pins.py --rune-manifest /tmp/rune-Cargo.toml
+scripts/mac-app                       # target/meshly.app, ad hoc signed
+scripts/mac-app --install             # ~/Applications + open
+scripts/make-icon                     # AppIcon.icns from assets/icon.svg (needs a browser)
 ```
 
 The pins script needs Python 3.11+ (`tomllib`); macOS's `/usr/bin/python3` is older, so use
@@ -64,6 +67,23 @@ Bumping:
   not put an icon in the menu bar, register a login item, post a notification or claim the
   single-instance name: gate every one of them on `rune::is_headless()` (see `system::attach`), and
   let `rune::login_item`'s own in-memory backend stand in for the OS in tests.
+
+## Packaging
+
+`scripts/mac-app` is the only way a bundle is made — do not assemble one by hand. It writes
+`Contents/Info.plist`, copies `crates/app/assets/AppIcon.icns`, signs (ad hoc unless `--sign`), and
+moves the bundle in with one rename. The bundle identifier `link.meshly.client` is the Tauri client's
+and must stay equal to `system::APP_ID`: macOS keeps the login item and the notification identity per
+bundle id, so changing it throws away what a person already granted.
+
+`crates/app/assets/icon.svg` is a copy of `meshly-client/src-tauri/icons/icon-source.svg`. Change one,
+change both — and re-run `scripts/make-icon`, whose `.icns` is committed so a build needs no browser.
+The same trap as the umbrella's `brand/icon.svg`: the copy is the input, not the original.
+
+**The window frame is filed before the tray exists.** `rune_mac::remember_frame` names *every*
+`NSWindow` and the last one wins; a tray's status-bar window is one of them (it saved 38×33 instead
+of the window's 1000×680). That is why `System::poll` gives AppKit the name on its first frame and
+installs the tray one frame later — keep that order.
 
 ## Threading
 

@@ -139,7 +139,7 @@
   "preferences.about.title": "About",
   "preferences.about.version": "Version {{version}}",
   "preferences.about.rune": "Rune {{rev}}",
-  "preferences.about.license": "Internal build. Not for redistribution.",
+  "preferences.about.id": "App ID",
   "services.apply.button": "Apply & Start",
   "services.apply.dirty": "Configuration changed — press Apply & Start to restart the engine.",
   "services.apply.clean": "The engine is running the configuration shown here.",

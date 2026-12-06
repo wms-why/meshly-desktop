@@ -52,6 +52,9 @@ const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
 pub const WINDOW: (f32, f32) = (1000.0, 680.0);
 /// Below this the sidebar collapses rather than squeezing the pages.
 pub const MIN_WINDOW: (f32, f32) = (720.0, 520.0);
+/// The name AppKit files the window's frame under: `main` opens the next launch at the size saved
+/// here, and `System::poll` has AppKit start saving it.
+pub const FRAME_NAME: &str = "meshly-main";
 
 /// The view. Rune calls it whenever a handler changed state and once per input-driven commit.
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -1652,11 +1655,9 @@ fn preferences(s: &State, k: &Kit) -> El {
                 &tf!("preferences.about.rune", "rev" => crate::RUNE_REV),
                 k,
             ),
-            text(t!("preferences.about.license"))
-                .font(k.ty.caption())
-                .color(k.c.text_faint)
-                .wrap()
-                .w_full(),
+            // The identifier the bundle carries (`scripts/mac-app`, `Info.plist`): what a support
+            // conversation needs to tell two installs apart.
+            about_row(t!("preferences.about.id"), crate::system::APP_ID, k),
         ],
         k,
     )

@@ -3249,7 +3249,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-app"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "meshly-engine",
  "meshly-net",
@@ -3258,6 +3258,7 @@ dependencies = [
  "rune",
  "rune-i18n",
  "rune-kit",
+ "rune-mac",
  "rune-notify",
  "serde_json",
 ]
@@ -3313,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-engine"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "image",
  "meshly-core-client",
@@ -3326,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-net"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "reqwest",
  "rune",
@@ -3337,7 +3338,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rune",
  "serde",
@@ -3346,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-theme"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rune",
  "rune-kit",
@@ -4342,7 +4343,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.101.0",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -5439,6 +5440,15 @@ dependencies = [
  "rune",
  "rune-motion",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "rune-mac"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6#af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6"
+dependencies = [
+ "objc2 0.6.5",
+ "rune-notify",
 ]
 
 [[package]]
@@ -7565,7 +7575,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

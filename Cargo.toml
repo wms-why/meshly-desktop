@@ -14,7 +14,7 @@ resolver = "3"
 members = ["crates/app", "crates/engine", "crates/net", "crates/store", "crates/theme"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 # Internal application, never published to crates.io.
 publish = false
