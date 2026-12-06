@@ -1,0 +1,406 @@
+//! The desktop's own integration: launch at login, the menu-bar tray, and notifications.
+//!
+//! Everything in here is *outside* the window and therefore outside a frame: the login item is an OS
+//! registration, the tray is a status item with a native menu, and a notification is posted by the
+//! system's own service. None of them may block the frame thread, so each one is a short task on
+//! `rune::task::spawn` whose answer lands in [`System`]'s inbox and wakes the app, exactly like the
+//! engine's and the network's events.
+//!
+//! # Headless runs never touch the desktop
+//!
+//! `--snap`, `--tree`, `--script` and `cargo test` all run headless. `rune::is_headless()` is what
+//! keeps a capture from parking an icon in the developer's menu bar, and `rune::login_item` has its
+//! own in-memory backend for the same runs, so a test can toggle "launch at login" without writing
+//! an autostart entry. Notifications are skipped outright: a test that fails a tunnel must not buzz
+//! the person running `cargo test`.
+//!
+//! # The tray menu is rebuilt only when it changes
+//!
+//! A native menu is not a view: `Tray::set_menu` is a call into the OS. `State::poll` hands the
+//! current phase, the live tunnel count and the locale to [`System::sync_menu`], which rebuilds the
+//! items only when one of those changed — and, for the same reason, the labels follow the catalog
+//! when the language is switched.
+
+use std::sync::{Arc, Mutex};
+
+use rune::login_item::{self, LoginItemStatus};
+use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Waker};
+
+use crate::i18n::{t, tf, tn};
+
+/// The app's reverse-DNS id: the tray's name on Linux, the login item's file name off macOS, and
+/// the notification identity on Windows. The same string the M6 bundle will carry.
+pub const APP_ID: &str = "com.meshly.desktop";
+
+/// What the tray asks the app to do. The tray's own thread only queues these; `State::poll` applies
+/// them on the frame thread, which is the only place that may call into `Tx` or the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayAction {
+    /// Bring the window forward.
+    Open,
+    Start,
+    Stop,
+    Quit,
+}
+
+/// Where the launch-at-login registration stands.
+///
+/// `muted` is the honest state before the first answer: the row shows a disabled switch and a
+/// "checking" line rather than guessing "off" and flipping a moment later.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoginItem {
+    pub status: Option<LoginItemStatus>,
+    pub error: Option<String>,
+    /// A read or a write is in flight.
+    pub busy: bool,
+    /// What the user asked for while it is in flight, so the switch shows the intent.
+    pub wanted: Option<bool>,
+}
+
+impl LoginItem {
+    /// Whether the app is registered — including "registered but the person has to approve it in
+    /// System Settings", which is still a registration.
+    pub fn is_on(&self) -> bool {
+        match self.wanted {
+            Some(on) => on,
+            None => matches!(self.status, Some(LoginItemStatus::Enabled | LoginItemStatus::RequiresApproval)),
+        }
+    }
+
+    /// The sentence under the switch.
+    pub fn summary(&self) -> String {
+        if let Some(error) = self.error.as_deref() {
+            return tf!("system.login.error", "message" => error);
+        }
+        match self.status {
+            None => t!("system.login.checking").to_owned(),
+            Some(LoginItemStatus::Enabled) => t!("system.login.enabled").to_owned(),
+            Some(LoginItemStatus::Disabled) => t!("system.login.disabled").to_owned(),
+            Some(LoginItemStatus::RequiresApproval) => t!("system.login.approval").to_owned(),
+            Some(LoginItemStatus::NotFound) => t!("system.login.not_found").to_owned(),
+            Some(LoginItemStatus::Unsupported) => t!("system.login.unsupported").to_owned(),
+        }
+    }
+
+    /// Whether the OS has a settings pane the person can be sent to (approval, or a missing entry).
+    pub fn can_open_settings(&self) -> bool {
+        matches!(self.status, Some(LoginItemStatus::RequiresApproval))
+    }
+}
+
+/// What a task thread reports back.
+enum Message {
+    Login(Result<LoginItemStatus, String>),
+}
+
+/// The app's handle to everything outside the window.
+pub struct System {
+    pub login: LoginItem,
+    inbox: Arc<Mutex<Vec<Message>>>,
+    /// The tray's picked items, waiting for `poll`.
+    actions: Arc<Mutex<Vec<TrayAction>>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    /// The tray, while this run has one. Dropping it takes the icon away.
+    tray: Option<Tray>,
+    /// The menu as last handed to the OS, so an unchanged menu is not re-sent every frame.
+    menu: Vec<TrayItem>,
+    /// Whether notifications are worth posting: false in a headless run, and false when the
+    /// platform has no backend (an unsigned, unbundled macOS build cannot post).
+    notify: bool,
+}
+
+impl Default for System {
+    fn default() -> Self {
+        System::new()
+    }
+}
+
+impl System {
+    /// A system with nothing started: no tray, no thread, no OS call.
+    pub fn new() -> System {
+        System {
+            login: LoginItem::default(),
+            inbox: Arc::new(Mutex::new(Vec::new())),
+            actions: Arc::new(Mutex::new(Vec::new())),
+            waker: Arc::new(Mutex::new(None)),
+            tray: None,
+            menu: Vec::new(),
+            notify: false,
+        }
+    }
+
+    /// `AppSpec::setup`: takes the waker, puts the tray up (once), and asks the OS where the login
+    /// item stands.
+    ///
+    /// Runs on the frame thread before the first frame — the place macOS wants `Tray::new` — and
+    /// again after a `rune dev` live edit, which must not install a second icon.
+    pub fn attach(&mut self, waker: Waker) {
+        if let Ok(mut slot) = self.waker.lock() {
+            *slot = Some(waker);
+        }
+        if rune::is_headless() {
+            // A capture or a test: no icon in the menu bar, no autostart entry, no notification.
+            return;
+        }
+        self.notify = true;
+        if self.tray.is_none() {
+            self.tray = install_tray(Arc::clone(&self.actions), Arc::clone(&self.waker));
+        }
+        if self.login.status.is_none() && !self.login.busy {
+            self.read_login();
+        }
+    }
+
+    /// Queues a read of the OS registration.
+    pub fn read_login(&mut self) {
+        self.login.busy = true;
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker);
+        let spawned = rune::task::spawn("meshly-login-item", move || {
+            report(&inbox, &waker, Message::Login(Ok(login_item::login_item_status())));
+        });
+        if let Err(error) = spawned {
+            self.finish_login(Err(format!("{error}")));
+        }
+    }
+
+    /// Registers or unregisters the app to launch at login. The OS is the source of truth: the
+    /// answer it hands back is what the switch shows, not what was asked for.
+    pub fn set_login(&mut self, on: bool) {
+        self.login.error = None;
+        self.login.wanted = Some(on);
+        self.login.busy = true;
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker);
+        let spawned = rune::task::spawn("meshly-login-item", move || {
+            let result = login_item::set_login_item(on).map_err(|error| error.to_string());
+            report(&inbox, &waker, Message::Login(result));
+        });
+        if let Err(error) = spawned {
+            self.finish_login(Err(format!("{error}")));
+        }
+    }
+
+    /// Opens the Login Items pane so the person can approve a registration the OS is holding.
+    pub fn open_login_settings(&mut self) {
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker);
+        let spawned = rune::task::spawn("meshly-login-item", move || {
+            if let Err(error) = login_item::open_settings() {
+                report(&inbox, &waker, Message::Login(Err(error.to_string())));
+            }
+        });
+        if let Err(error) = spawned {
+            self.login.error = Some(error.to_string());
+        }
+    }
+
+    fn finish_login(&mut self, result: Result<LoginItemStatus, String>) {
+        self.login.busy = false;
+        self.login.wanted = None;
+        match result {
+            Ok(status) => {
+                self.login.status = Some(status);
+                self.login.error = None;
+            }
+            Err(error) => self.login.error = Some(error),
+        }
+    }
+
+    /// Moves the task threads' answers and the tray's picks into this handle. Called from
+    /// `State::poll`; never blocks.
+    pub fn poll(&mut self) -> bool {
+        let answers = match self.inbox.lock() {
+            Ok(mut queued) => std::mem::take(&mut *queued),
+            Err(_) => Vec::new(),
+        };
+        let had_answers = !answers.is_empty();
+        for message in answers {
+            match message {
+                Message::Login(result) => self.finish_login(result),
+            }
+        }
+        had_answers
+    }
+
+    /// Queues an action as if the tray had picked it. A seam for tests and previews: the tray's
+    /// own handler feeds this same queue, and `State::poll` cannot tell the two apart.
+    pub fn inject_action(&mut self, action: TrayAction) {
+        if let Ok(mut queued) = self.actions.lock() {
+            queued.push(action);
+        }
+    }
+
+    /// Whether this run put an icon in the menu bar (never in a headless run, and never when the
+    /// platform has no tray).
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    /// The menu picks since the previous call, oldest first.
+    pub fn take_actions(&mut self) -> Vec<TrayAction> {
+        match self.actions.lock() {
+            Ok(mut queued) => std::mem::take(&mut *queued),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Rebuilds the tray menu when its content would differ: the phase sentence, the live tunnel
+    /// count, the language. A no-op without a tray, and a no-op when nothing changed.
+    ///
+    /// Takes the two values instead of `&State` so `State::poll` can hold its own borrow of the
+    /// engine while it asks for a new menu.
+    pub fn sync_menu(&mut self, status: &str, running: bool, live: usize) {
+        let Some(tray) = self.tray.as_ref() else { return };
+        let menu = menu_items(status, running, live);
+        if menu == self.menu {
+            return;
+        }
+        tray.set_menu(menu.clone());
+        tray.set_tooltip(format!("meshly — {status}"));
+        self.menu = menu;
+    }
+
+    /// Posts a notification, unless this run has no business doing so: headless, or the person is
+    /// already looking at the app.
+    ///
+    /// Called on the frame thread — `app_focused` asks AppKit on the UI thread — and posted on a
+    /// task thread, because on Linux the first call connects to the notification service and can
+    /// wait a couple of seconds.
+    pub fn notify(&self, id: &str, title: &str, body: &str) {
+        if !self.notify || rune::is_headless() {
+            return;
+        }
+        // A toast over the window the person is reading is noise, not a notification.
+        if rune_notify::app_focused() {
+            return;
+        }
+        let notification = rune_notify::Notification::new(id, title).body(body);
+        let _ = rune::task::spawn("meshly-notify", move || {
+            if !rune_notify::available() {
+                return;
+            }
+            rune_notify::register(&rune_notify::Identity::new(APP_ID, "meshly")).ok();
+            rune_notify::post(&notification);
+        });
+    }
+
+    /// Takes back the notification for `id`: the tunnel it complained about is live again, so the
+    /// toast in Notification Center would be stale.
+    pub fn clear_notification(&self, id: String) {
+        if !self.notify || rune::is_headless() {
+            return;
+        }
+        let _ = rune::task::spawn("meshly-notify", move || rune_notify::remove(&[id.as_str()]));
+    }
+}
+
+/// Queues one answer and asks for a frame. The waker is cloned out before it is called: it belongs
+/// to the app, and calling into foreign code with our own lock held is how a deadlock starts.
+fn report(inbox: &Mutex<Vec<Message>>, waker: &Mutex<Option<Waker>>, message: Message) {
+    if let Ok(mut queued) = inbox.lock() {
+        queued.push(message);
+    }
+    let wake = waker.lock().ok().and_then(|slot| slot.clone());
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+/// The tray's menu for the current state.
+///
+/// Three things and a status line: the engine's phase, the one switch a tray is for (start / stop),
+/// the window, and quit. Everything else lives in the window — a tray that mirrors the app is a
+/// second app to keep in sync.
+fn menu_items(status: &str, running: bool, live: usize) -> Vec<TrayItem> {
+    let mut items = vec![
+        TrayItem::action("status", status).enabled(false),
+        TrayItem::action("tunnels", tn!("services.count", live as u64)).enabled(false),
+        TrayItem::Separator,
+        TrayItem::action("open", t!("tray.open")),
+        TrayItem::Separator,
+    ];
+    items.push(if running {
+        TrayItem::action("stop", t!("tray.stop"))
+    } else {
+        TrayItem::action("start", t!("tray.start"))
+    });
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::action("quit", t!("tray.quit")));
+    items
+}
+
+/// Puts the icon up. `None` when the platform has no tray or the icon cannot be drawn — the app
+/// carries on without one, which is a smaller failure than a window that never opens.
+fn install_tray(actions: Arc<Mutex<Vec<TrayAction>>>, waker: Arc<Mutex<Option<Waker>>>) -> Option<Tray> {
+    // The app's own icon, the same PNG the bundle will use (`meshly-client`'s canonical
+    // `128x128.png`, copied here because the tray needs bytes at compile time).
+    let icon = TrayIcon::from_png_resized(include_bytes!("../assets/tray.png"), 22).ok()?;
+    let handler = move |event: TrayEvent| {
+        let action = match event {
+            // A plain click on the icon opens the window; the menu is the secondary click, which
+            // is what a status item's click does on every platform here.
+            TrayEvent::Activate { .. } => Some(TrayAction::Open),
+            TrayEvent::Menu(id) => match id.as_str() {
+                "open" => Some(TrayAction::Open),
+                "start" => Some(TrayAction::Start),
+                "stop" => Some(TrayAction::Stop),
+                "quit" => Some(TrayAction::Quit),
+                _ => None,
+            },
+            // `MenuOpened` is the hook for rebuilding the menu before it shows; `poll` keeps it
+            // current, and a host change is the platform telling us where the icon went, not a
+            // command.
+            TrayEvent::MenuOpened | TrayEvent::HostChanged(_) => None,
+            _ => None,
+        };
+        if let Some(action) = action
+            && let Ok(mut queued) = actions.lock()
+        {
+            queued.push(action);
+        }
+        let wake = waker.lock().ok().and_then(|slot| slot.clone());
+        if let Some(wake) = wake {
+            wake();
+        }
+    };
+    // The menu is replaced by `sync_menu` on the first poll; this pair is only so a click during
+    // the first few milliseconds cannot open an empty menu.
+    let spec = TraySpec::new(APP_ID, "meshly", icon)
+        .tooltip("meshly")
+        .menu(vec![
+            TrayItem::action("open", t!("tray.open")),
+            TrayItem::Separator,
+            TrayItem::action("quit", t!("tray.quit")),
+        ]);
+    Tray::new(spec, handler).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tray's icon is compiled in, so it cannot go missing at run time — but it can be an
+    /// image Rune cannot decode. This is what catches a re-exported asset that is not a PNG.
+    #[test]
+    fn the_tray_icon_decodes() {
+        let icon = TrayIcon::from_png_resized(include_bytes!("../assets/tray.png"), 22)
+            .expect("the tray icon is a PNG Rune can resize");
+        let _ = icon;
+    }
+
+    /// The menu is data, so a headless test can read it: the status sentence is not a pickable
+    /// item, and start/stop follow the engine's phase.
+    #[test]
+    fn the_tray_menu_follows_the_engine() {
+        let _guard = crate::i18n::lock_locale();
+        let stopped = menu_items("Not connected", false, 0);
+        assert!(matches!(&stopped[0], TrayItem::Action { enabled: false, .. }), "the status line is inert");
+        assert!(stopped.iter().any(|item| matches!(item, TrayItem::Action { id, .. } if id == "start")));
+        assert!(!stopped.iter().any(|item| matches!(item, TrayItem::Action { id, .. } if id == "stop")));
+
+        let running = menu_items("Connected", true, 2);
+        assert!(running.iter().any(|item| matches!(item, TrayItem::Action { id, .. } if id == "stop")));
+        assert!(running.iter().any(|item| matches!(item, TrayItem::Action { label, .. } if label == "2 services")));
+    }
+}

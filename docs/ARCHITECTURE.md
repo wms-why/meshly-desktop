@@ -275,3 +275,14 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
 - **⌘B is a window binding, not a global shortcut.** `App::on_key_capture` takes primary+B before
   focus routing, so it works while a text field has focus; every other key falls through. Ctrl+B on
   macOS stays the field's "back one character".
+- **`crates/app/src/system.rs` is everything outside the window.** Launch at login (`rune::login_item`
+  on a `task::spawn`, answer through an inbox + wake, the OS's answer is what the switch shows), the
+  tray (`Tray` created in `setup`, on the main thread; its handler queues a `TrayAction` that `poll`
+  applies, so the tray drives `Engine::start`/`stop` rather than a second copy of them), and
+  notifications (`rune-notify`, posted off-thread, skipped while the app is focused, withdrawn when a
+  tunnel recovers). None of the three runs headless, which is why `cargo test` and `--snap` never
+  touch the desktop.
+- **One process per app.** `rune::single_instance(com.meshly.desktop)` is the first thing `main` does
+  outside a headless run, so a second launch raises the running window instead of starting a second
+  engine. macOS does this per bundle itself once M6 ships one; the socket this claims is what covers
+  a `target/debug` binary in the meantime.

@@ -20,6 +20,7 @@
 
 mod i18n;
 mod state;
+mod system;
 mod view;
 
 #[cfg(test)]
@@ -38,6 +39,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RUNE_REV: &str = "af7e2ae2b4";
 
 fn main() {
+    // One process per app: a second launch (a Dock click, `open`, a login item firing while the
+    // app runs) brings the running window forward and exits here. Headless runs are exempt — a
+    // capture or a test must not be swallowed by whichever instance happens to be running.
+    if !rune::is_headless() && !rune::single_instance(system::APP_ID) {
+        return;
+    }
     // Start the GPU/shader work before the event loop builds the first window (macOS: the
     // precompiled Metal shaders). A no-op elsewhere.
     rune::prewarm_gpu();

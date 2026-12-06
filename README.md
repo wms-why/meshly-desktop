@@ -18,8 +18,7 @@ what comes back is a session cookie, which is filed in the keychain like any oth
 launch restores the session without a browser round-trip. The Devices tab lists and registers hosts,
 and cloud grants fold into the one consume list.
 
-Still typed stubs, with their milestones: launch at login, tray and notifications (M5), and the
-`.app` bundle with signing (M6).
+Still typed stubs, with their milestones: the `.app` bundle with signing (M6).
 [`docs/parity-checklist.md`](docs/parity-checklist.md) says exactly which is which.
 
 ## The engine
@@ -190,8 +189,23 @@ Preferences holds what this build talks to and what it is doing.
   through, and forwards each line as an `EngineEvent::Log`; the engine adds its own lifecycle
   lines (identity loaded, apply refused, stopped) so the pane is never empty-but-silent. The app
   keeps the last 400, draws the tail, and copies all of them as `LEVEL text`.
+* **System** — launch at login, as the OS reports it: the switch shows the OS's answer (including
+  "waiting for approval in System Settings", with a button that opens that pane), and an unbundled
+  debug build says only a built `.app` can register rather than flipping a switch that does nothing.
 * **⌘B** (Ctrl+B off macOS) collapses the sidebar from any focus, through the window's
   `on_key_capture` hook — the same toggle as the button, so a half-typed form keeps its state.
+
+Outside the window, `crates/app/src/system.rs` owns three OS integrations, each of which is a
+no-op in a headless run:
+
+* **A tray icon** whose menu is the engine's phase, the live tunnel count, Start / Stop, Open and
+  Quit. The native handler only queues an action; `poll` applies it through the same
+  `Engine::start` / `stop` the window's button uses, and the menu is rebuilt only when its content
+  would change (so switching language relabels it).
+* **One process per app**: `rune::single_instance` in `main`, so a second launch brings the running
+  window forward instead of starting a second engine.
+* **Notifications** for a tunnel that *becomes* failed (and an engine failure), suppressed while the
+  app is focused, withdrawn when the tunnel recovers, silent unless the system adds a sound.
 
 A live consumer row also reports `N streams`: the one live figure `meshly-core` publishes
 (`forwarded_streams`), which is what the Tauri client's "N streams" line showed. There is no byte
@@ -313,9 +327,8 @@ docs/parity-checklist.md
 
 ## Not in this repo (yet)
 
-Packaging/signing and the `.app` bundle (M6), launch at login and the tray (M5), and anything
-dsh-related. Each has a milestone and an owner in the umbrella plan,
-`../docs/meshly-client-rune-plan.md`.
+Packaging/signing and the `.app` bundle (M6), and anything dsh-related. Each has a milestone and an
+owner in the umbrella plan, `../docs/meshly-client-rune-plan.md`.
 
 ## The meshly-core pin
 

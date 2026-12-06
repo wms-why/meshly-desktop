@@ -60,6 +60,10 @@ Bumping:
   field: sign-in happens in the system browser, through the loopback handoff.
 - **`net` opens the only socket to meshly-web**, and `store` owns every keychain and file call. A
   view or a handler that wants either queues a command; it never does the I/O.
+- **A headless run never touches the desktop.** `--snap`, `--tree`, `--script` and `cargo test` must
+  not put an icon in the menu bar, register a login item, post a notification or claim the
+  single-instance name: gate every one of them on `rune::is_headless()` (see `system::attach`), and
+  let `rune::login_item`'s own in-memory backend stand in for the OS in tests.
 
 ## Threading
 
@@ -71,7 +75,10 @@ for per-frame values only.
 
 `meshly-net` is the pattern to copy if a fourth thread ever appears: `Command` in, `Event` out, a
 cached mirror the view reads, `poll` applies what arrived, and one `take_*` per value the app owns
-(the session cookie, a registration id).
+(the session cookie, a registration id). `crates/app/src/system.rs` is the same shape for the one-off
+kind: the login-item read/write and a notification each run on `task::spawn` and answer through an
+inbox + wake; the tray's native handler only queues a `TrayAction`, and `poll` applies it on the
+frame thread (where `Tx` and `bring_to_front` belong).
 
 ## Text, colours, icons
 
@@ -86,7 +93,9 @@ cached mirror the view reads, `poll` applies what arrived, and one `take_*` per 
 - **Never hand-edit generated files.** `$OUT_DIR/i18n.rs` and the locale blobs are build output —
   edit the JSON under `crates/app/locales`. Rendered brand PNGs live in the umbrella and
   `meshly-web/public`; `meshly-web/scripts/regen-brand-pngs.mjs` embeds its own copy of the icon SVG,
-  so change the script and the SVGs together.
+  so change the script and the SVGs together. `crates/app/assets/tray.png` is a **copy** of
+  `meshly-client/src-tauri/icons/128x128.png` (the tray needs the bytes at compile time): an icon
+  change updates it by re-running the regen script and copying the new PNG over.
 - Icons are hand-drawn `rune::Icon` statics in `crates/theme/src/icons.rs`; there is no icon
   pipeline yet. Keep them `currentColor` strokes so they take the token colour of whatever they sit
   on.

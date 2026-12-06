@@ -252,6 +252,9 @@ pub enum EngineEvent {
     Paired(PairOutcome),
     /// A line for the log pane, already formatted by the engine.
     Log { level: LogLevel, line: String },
+    /// The worker finished the job numbered `job`. Tooling only ([`Engine::wait_settled`]): the UI
+    /// has no use for it, and `poll` reports it as no visual change.
+    Done { job: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -561,6 +564,11 @@ pub struct Engine {
     /// Log lines since the app last drained them: `meshly-core`'s own, plus the lifecycle lines
     /// this crate emits (identity loaded, apply refused …).
     logs: Vec<(LogLevel, String)>,
+    /// The number of the last job sent, and the last one the worker finished. Together they are
+    /// what [`Engine::wait_settled`] waits for: a job is settled when *it* is done, not when the
+    /// phase happens to look quiet (an apply's teardown and its start both move the phase).
+    next_job: u64,
+    done_job: u64,
     /// Test seam: every [`BuiltTables`] the engine thread built, in order.
     spy: Option<SpySink>,
     link: Option<Link>,
@@ -583,13 +591,24 @@ impl Link {
 
 /// What the UI thread asks the serve thread to do. `Send`, no references.
 enum Job {
-    Start(EngineConfig),
-    /// Stop whatever is running, then start with these tables.
-    Apply(EngineConfig),
-    Stop,
+    /// Start the engine with `config`.
+    Start { job: u64, config: EngineConfig },
+    /// Stop whatever is running, then start with `config`.
+    Apply { job: u64, config: EngineConfig },
+    Stop { job: u64 },
     /// Decode a pairing payload, pasted or in an image, and answer with [`EngineEvent::Paired`].
     /// Independent of [`Job::Start`]: pairing needs no engine and no control plane to decode.
-    Pair(PairInput),
+    Pair { job: u64, input: PairInput },
+}
+
+impl Job {
+    /// The handle's sequence number for this job. The worker names it when it finishes, which is
+    /// what makes [`Engine::wait_settled`] mean "that job is done" rather than "the phase moved".
+    fn id(&self) -> u64 {
+        match *self {
+            Job::Start { job, .. } | Job::Apply { job, .. } | Job::Stop { job } | Job::Pair { job, .. } => job,
+        }
+    }
 }
 
 impl Default for Engine {
@@ -619,6 +638,8 @@ impl Engine {
             config_error: None,
             paired: None,
             logs: Vec::new(),
+            next_job: 0,
+            done_job: 0,
             spy: None,
             link: None,
         }
@@ -663,7 +684,8 @@ impl Engine {
         self.config.services = services;
         self.config_error = None;
         let config = self.config.clone();
-        if !self.send_job(Job::Apply(config)) {
+        let job = self.next_job();
+        if !self.send_job(Job::Apply { job, config }) {
             self.phase = Phase::Failed(FAILED_THREAD.to_owned());
             return;
         }
@@ -717,7 +739,8 @@ impl Engine {
             return;
         }
         let config = self.config.clone();
-        if !self.send_job(Job::Start(config)) {
+        let job = self.next_job();
+        if !self.send_job(Job::Start { job, config }) {
             self.phase = Phase::Failed(FAILED_THREAD.to_owned());
             return;
         }
@@ -734,7 +757,8 @@ impl Engine {
             return;
         }
         self.phase = Phase::Stopping;
-        if !self.send_job(Job::Stop) {
+        let job = self.next_job();
+        if !self.send_job(Job::Stop { job }) {
             self.phase = Phase::Stopped;
         }
     }
@@ -788,9 +812,13 @@ impl Engine {
     /// racing it. A view, a handler and `poll` must never call this.
     pub fn wait_settled(&mut self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
+        let target = self.next_job;
         loop {
             self.poll();
-            if !matches!(self.phase, Phase::Starting | Phase::Stopping) {
+            // The *job* has to finish, not just its first phase event: an apply's teardown emits a
+            // phase before its start does, and a refused apply is only refused after the tables
+            // were built. A handle that never sent a job is trivially settled.
+            if self.done_job >= target && !matches!(self.phase, Phase::Starting | Phase::Stopping) {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -847,6 +875,10 @@ impl Engine {
                 self.config_error = Some(message);
                 changed
             }
+            EngineEvent::Done { job } => {
+                self.done_job = self.done_job.max(job);
+                false
+            }
             EngineEvent::Log { level, line } => {
                 // The pane's own buffer: the engine keeps the lines until the app drains them, so
                 // one that arrives between two frames is not lost. A line is a change: the pane
@@ -862,10 +894,18 @@ impl Engine {
         self.link.as_ref().is_some_and(|link| link.send(job))
     }
 
+    /// The number for the next job. Bumped before the send: a job the link refuses keeps its
+    /// number unused rather than reusing one the worker may already have finished.
+    fn next_job(&mut self) -> u64 {
+        self.next_job += 1;
+        self.next_job
+    }
+
     /// Queues a pairing decode. A dead engine thread is an answer too: the card says so instead of
     /// waiting forever for a payload nobody will read.
     fn pair(&mut self, input: PairInput) {
-        if !self.send_job(Job::Pair(input)) {
+        let job = self.next_job();
+        if !self.send_job(Job::Pair { job, input }) {
             self.paired = Some(PairOutcome::Failed(FAILED_THREAD.to_owned()));
         }
     }
@@ -930,17 +970,20 @@ enum Running {
 
 impl Worker {
     fn handle(&mut self, job: Job) {
+        let id = job.id();
         match job {
-            Job::Start(config) => self.start(config, false),
-            Job::Apply(config) => {
+            Job::Start { config, .. } => self.start(config, false),
+            Job::Apply { config, .. } => {
                 // A restart must not leave the previous endpoint, thread or consumers behind:
                 // `stop` cancels `run` and joins it before anything new binds.
                 self.stop();
                 self.start(config, true);
             }
-            Job::Stop => self.stop(),
-            Job::Pair(input) => self.emit(EngineEvent::Paired(decode_pairing(input))),
+            Job::Stop { .. } => self.stop(),
+            Job::Pair { input, .. } => self.emit(EngineEvent::Paired(decode_pairing(input))),
         }
+        // Last, after every event the job produced: the handle's `wait_settled` is what reads it.
+        self.emit(EngineEvent::Done { job: id });
     }
 
     fn start(&mut self, config: EngineConfig, apply: bool) {

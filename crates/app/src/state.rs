@@ -38,8 +38,8 @@ use rune::{ColorScheme, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
 use meshly_engine::{
-    Command, ConsumeRow, ControlPlane, Engine, EngineConfig, LogLevel, PairOutcome, PairedService, Services,
-    SshForwardRow, SshRow, StaticRow,
+    Command, ConsumeRow, ConsumerPhase, ControlPlane, Engine, EngineConfig, LogLevel, PairOutcome, PairedService, Phase,
+    Services, SshForwardRow, SshRow, StaticRow,
 };
 use meshly_net::{Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
 use meshly_store::{
@@ -49,6 +49,7 @@ use meshly_store::{
 };
 
 use crate::i18n::{self, t, tf};
+use crate::system::{System, TrayAction};
 
 /// How many log lines the pane keeps. A ring, not a file: the pane is for the last few sessions'
 /// worth of "what did the engine just do", and the lines `meshly-core` emits per tunnel are chatty.
@@ -334,6 +335,8 @@ pub struct State {
     pub worker: WorkerUrlState,
     /// The engine's log lines, oldest first, capped at [`LOG_CAPACITY`].
     pub logs: VecDeque<LogLine>,
+    /// Everything outside the window: the launch-at-login registration, the tray, notifications.
+    pub system: System,
 }
 
 impl State {
@@ -398,6 +401,7 @@ impl State {
             session_restored: false,
             worker: WorkerUrlState::Quiet,
             logs: VecDeque::new(),
+            system: System::new(),
         }
     }
 
@@ -1143,7 +1147,10 @@ pub fn init() -> State {
 pub fn setup(state: &mut State, waker: Waker) {
     state.engine.attach(waker.clone());
     state.io.attach(waker.clone());
-    state.net.attach(waker);
+    state.net.attach(waker.clone());
+    // The tray is put up here, on the frame thread, because that is where macOS wants a status
+    // item; the login item is read on a task thread and answers through `poll`.
+    state.system.attach(waker);
     // The keychain is read here, on the worker thread — never in `init`, where a prompt would
     // delay the first frame.
     state.io.read_secrets(state.secret_references());
@@ -1154,8 +1161,17 @@ pub fn setup(state: &mut State, waker: Waker) {
 ///
 /// Never blocks: both threads have already built every value this reads, and the drain is a
 /// `Vec` swap plus a handful of assignments.
-pub fn poll(state: &mut State, _seconds: f64, _tx: &mut Tx) -> bool {
+pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
+    // The consumers' phases before the engine's events land: a *transition* into `Failed` is what
+    // a notification is for, not the state itself (which would notify every frame).
+    let before: Vec<(String, ConsumerPhase)> =
+        state.engine.status().consumers.iter().map(|(name, row)| (name.clone(), row.phase)).collect();
+    let failed_before = match state.engine.phase() {
+        Phase::Failed(message) => Some(message.clone()),
+        _ => None,
+    };
     let mut changed = state.engine.poll();
+    notify_transitions(state, &before, failed_before.as_deref());
     let lines = state.engine.take_logs();
     if !lines.is_empty() {
         state.push_logs(lines);
@@ -1187,7 +1203,71 @@ pub fn poll(state: &mut State, _seconds: f64, _tx: &mut Tx) -> bool {
             }
         }
     }
+    changed |= state.system.poll();
+    for action in state.system.take_actions() {
+        match action {
+            // Called from `poll`, which runs on the frame thread — where AppKit wants it.
+            TrayAction::Open => rune_notify::bring_to_front(),
+            TrayAction::Start => state.engine.start(),
+            TrayAction::Stop => state.engine.stop(),
+            TrayAction::Quit => tx.quit(),
+        }
+        changed = true;
+    }
+    let status = crate::view::engine_status(state);
+    let running = state.engine.is_running();
+    let live = state
+        .engine
+        .status()
+        .consumers
+        .values()
+        .filter(|row| row.phase == ConsumerPhase::Live)
+        .count();
+    state.system.sync_menu(&status, running, live);
     changed
+}
+
+/// Posts one notification per consumer that *became* failed, and takes the toast back when it
+/// recovers; a new engine failure is one notification too.
+///
+/// The decision is made here, on the frame thread — a notification posted while the window is in
+/// front is noise, and [`System::notify`] checks that before it spawns the post.
+fn notify_transitions(state: &mut State, before: &[(String, ConsumerPhase)], failed_before: Option<&str>) {
+    let failures: Vec<(String, String)> = state
+        .engine
+        .status()
+        .consumers
+        .iter()
+        .filter(|(_, row)| row.phase == ConsumerPhase::Failed)
+        .filter(|(name, _)| {
+            // Only the transition counts: a row that was already failed is not news.
+            !before.iter().any(|(was, phase)| was == *name && *phase == ConsumerPhase::Failed)
+        })
+        .map(|(name, row)| (name.clone(), row.last_error.clone().unwrap_or_default()))
+        .collect();
+    for (service, error) in failures {
+        state.system.notify(
+            &format!("tunnel-{service}"),
+            t!("notify.tunnel.title"),
+            &tf!("notify.tunnel.body", "service" => service, "error" => error),
+        );
+    }
+    for (name, row) in &state.engine.status().consumers {
+        if row.phase == ConsumerPhase::Live
+            && before.iter().any(|(was, phase)| was == name && *phase == ConsumerPhase::Failed)
+        {
+            state.system.clear_notification(format!("tunnel-{name}"));
+        }
+    }
+    if let Phase::Failed(message) = state.engine.phase()
+        && failed_before != Some(message.as_str())
+    {
+        state.system.notify(
+            "engine",
+            t!("notify.engine.title"),
+            &tf!("notify.engine.body", "error" => message.clone()),
+        );
+    }
 }
 
 // --- Scenes -----------------------------------------------------------------------------------
@@ -1354,12 +1434,16 @@ fn account_waiting(s: &mut State) {
 
 fn preferences(s: &mut State) {
     s.tab = Tab::Preferences;
+    // The launch-at-login row reads the OS; a capture has no OS to ask, so it shows the state a
+    // bundled build would have after the user turned it on.
+    s.system.login.status = Some(rune::login_item::LoginItemStatus::Enabled);
 }
 
 /// Preferences with a running engine's tail in the log pane and a Worker URL already stored: the
 /// two surfaces M5 adds, in the state a user who has been running tunnels would see them.
 fn preferences_log(s: &mut State) {
     s.tab = Tab::Preferences;
+    s.system.login.status = Some(rune::login_item::LoginItemStatus::Enabled);
     s.store.worker_url = Some("https://staging.meshly.link".to_owned());
     s.forms.worker_url.text = "https://staging.meshly.link".to_owned();
     s.logs.push_back(LogLine {
