@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Render the app icon into the .icns a bundle carries.
+#
+#   scripts/make-icon                                  # assets/icon.svg -> assets/AppIcon.icns
+#   scripts/make-icon path/to/icon.svg out.icns        # somewhere else
+#   CHROME=/path/to/Chromium scripts/make-icon         # a specific renderer
+#
+# The icns is committed, so a build never needs a browser; run this only when the master SVG
+# changes. Sizes are drawn from the vector, not downsampled from one bitmap, so 16 px stays legible
+# instead of turning grey.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+svg=${1:-$root/crates/app/assets/icon.svg}
+out=${2:-$root/crates/app/assets/AppIcon.icns}
+
+[ -f "$svg" ] || { echo "make-icon: no such SVG: $svg" >&2; exit 1; }
+[ -x "$(command -v iconutil)" ] || { echo "make-icon: needs macOS (iconutil)" >&2; exit 1; }
+
+# A Chromium-family browser is the rasteriser: it resolves the SVG exactly as the web build does
+# (strokes, joins, the gradient) and takes a transparent background, which `sips` cannot.
+if [ -z "${CHROME:-}" ]; then
+  for candidate in \
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    "/Applications/Chromium.app/Contents/MacOS/Chromium" \
+    "$HOME/Library/Caches/ms-playwright"/chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium
+  do
+    [ -x "$candidate" ] && CHROME=$candidate && break
+  done
+fi
+[ -n "${CHROME:-}" ] && [ -x "$CHROME" ] \
+  || { echo "make-icon: no Chrome/Chromium found; set CHROME=/path/to/browser" >&2; exit 1; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+iconset=$work/AppIcon.iconset
+mkdir -p "$iconset"
+
+# The names `iconutil` recognises: the point size in the file name, the pixels it asks for.
+render() { # size file
+  "$CHROME" --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=1 \
+    --default-background-color=00000000 --window-size="$1,$1" --screenshot="$iconset/$2" \
+    --user-data-dir="$work/chrome" "file://$svg" >/dev/null 2>&1 \
+    || { echo "make-icon: rendering $2 failed" >&2; exit 1; }
+  [ -s "$iconset/$2" ] || { echo "make-icon: $2 is empty" >&2; exit 1; }
+}
+
+render 16 icon_16x16.png
+render 32 icon_16x16@2x.png
+render 32 icon_32x32.png
+render 64 icon_32x32@2x.png
+render 128 icon_128x128.png
+render 256 icon_128x128@2x.png
+render 256 icon_256x256.png
+render 512 icon_256x256@2x.png
+render 512 icon_512x512.png
+render 1024 icon_512x512@2x.png
+
+iconutil -c icns "$iconset" -o "$out"
+echo "make-icon: $out ($(du -h "$out" | cut -f1 | tr -d ' ') from $(basename "$svg"))"

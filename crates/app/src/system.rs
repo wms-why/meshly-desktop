@@ -28,9 +28,13 @@ use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Waker};
 
 use crate::i18n::{t, tf, tn};
 
-/// The app's reverse-DNS id: the tray's name on Linux, the login item's file name off macOS, and
-/// the notification identity on Windows. The same string the M6 bundle will carry.
-pub const APP_ID: &str = "com.meshly.desktop";
+/// The app's reverse-DNS id: the bundle identifier `scripts/mac-app` writes, the tray's name on
+/// Linux, the login item's file name off macOS, and the notification identity on Windows.
+///
+/// It is the Tauri client's identifier on purpose. macOS keeps a login item and a notification
+/// identity per bundle id, so a person upgrading from the Tauri build adopts the registration they
+/// made instead of leaving it behind and being asked again.
+pub const APP_ID: &str = "link.meshly.client";
 
 /// What the tray asks the app to do. The tray's own thread only queues these; `State::poll` applies
 /// them on the frame thread, which is the only place that may call into `Tx` or the engine.
@@ -107,6 +111,13 @@ pub struct System {
     /// Whether notifications are worth posting: false in a headless run, and false when the
     /// platform has no backend (an unsigned, unbundled macOS build cannot post).
     notify: bool,
+    /// Whether AppKit has taken over the window frame yet. `poll` asks until it has: the window
+    /// doesn't exist during `setup`.
+    framed: bool,
+    /// Whether the tray is still waiting for the frame name to be given (see `poll`), and how
+    /// many frames have been spent on it.
+    tray_due: bool,
+    frame_tries: u8,
 }
 
 impl Default for System {
@@ -126,14 +137,17 @@ impl System {
             tray: None,
             menu: Vec::new(),
             notify: false,
+            framed: false,
+            tray_due: false,
+            frame_tries: 0,
         }
     }
 
-    /// `AppSpec::setup`: takes the waker, puts the tray up (once), and asks the OS where the login
-    /// item stands.
+    /// `AppSpec::setup`: takes the waker, asks the OS where the login item stands, and marks the
+    /// tray due for `poll` (which can only install it once AppKit has the window frame name).
     ///
-    /// Runs on the frame thread before the first frame — the place macOS wants `Tray::new` — and
-    /// again after a `rune dev` live edit, which must not install a second icon.
+    /// Runs on the frame thread before the first frame, and again after a `rune dev` live edit,
+    /// which must not install a second icon.
     pub fn attach(&mut self, waker: Waker) {
         if let Ok(mut slot) = self.waker.lock() {
             *slot = Some(waker);
@@ -143,9 +157,9 @@ impl System {
             return;
         }
         self.notify = true;
-        if self.tray.is_none() {
-            self.tray = install_tray(Arc::clone(&self.actions), Arc::clone(&self.waker));
-        }
+        // The tray waits for `poll`: macOS's frame autosave names *every* window and the tray's
+        // status-bar window would be one of them (see `poll`).
+        self.tray_due = true;
         if self.login.status.is_none() && !self.login.busy {
             self.read_login();
         }
@@ -210,6 +224,25 @@ impl System {
     /// Moves the task threads' answers and the tray's picks into this handle. Called from
     /// `State::poll`; never blocks.
     pub fn poll(&mut self) -> bool {
+        if self.tray_due {
+            // AppKit names *every* `NSWindow` and whichever comes last wins the saved frame; the
+            // tray's status-bar window is one of them (38×33, measured). So the window's frame is
+            // filed while it is still the only one, and the tray follows a frame later — which is
+            // what reopens the window where it was (`main` reads `rune_mac::saved_size`). Not
+            // headless and not in `cargo test`: neither has an AppKit main thread to ask. A first
+            // frame with no window yet (a live edit) retries once, then the tray wins over the
+            // nicety.
+            if !self.framed && !rune::is_headless() && !cfg!(test) {
+                self.framed = rune_mac::remember_frame(crate::view::FRAME_NAME);
+            }
+            self.frame_tries += 1;
+            if self.framed || self.frame_tries > 1 || rune::is_headless() || cfg!(test) {
+                if self.tray.is_none() {
+                    self.tray = install_tray(Arc::clone(&self.actions), Arc::clone(&self.waker));
+                }
+                self.tray_due = false;
+            }
+        }
         let answers = match self.inbox.lock() {
             Ok(mut queued) => std::mem::take(&mut *queued),
             Err(_) => Vec::new(),

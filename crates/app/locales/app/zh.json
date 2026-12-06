@@ -137,7 +137,7 @@
   "preferences.about.title": "关于",
   "preferences.about.version": "版本 {{version}}",
   "preferences.about.rune": "Rune {{rev}}",
-  "preferences.about.license": "内部构建，不对外分发。",
+  "preferences.about.id": "应用 ID",
   "services.apply.button": "应用并启动",
   "services.apply.dirty": "配置已更改——按“应用并启动”重启引擎。",
   "services.apply.clean": "引擎正按此处显示的配置运行。",

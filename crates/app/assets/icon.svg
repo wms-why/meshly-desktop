@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="meshly">
+  <title>meshly</title>
+  <!--
+    The app icon's master, rendered into AppIcon.icns by `scripts/make-icon`.
+    Copied verbatim from meshly-client's src-tauri/icons/icon-source.svg
+    (the Tauri shell's copy) so this repo needs no sibling checkout to
+    rebuild it — change one, change both. The mark from brand/icon.svg
+    has a 240x180 viewBox; we render it at scale 0.72 (translate
+    33.6, 55.2) with the original stroke-width 14 / node radius 13.
+    0.46 made the packaged build look thin next to the in-app mark;
+    0.72 lands a stronger, more dominant brand tile that reads as a
+    logo rather than a glyph accent. Final mark fills ~52% of canvas
+    width. Generated platform icons (32x32.png, 128x128.png,
+    128x128@2x.png, icon.icns, icon.ico, etc.) overwrite the
+    placeholders in this same directory.
+
+    Background: rounded squircle filled with the ember gradient
+    (#e2531c at the top, #c2410c at the bottom; the primary and
+    primary-hover tokens from `src/styles/app.css`). Without a fill,
+    `pnpm tauri icon` rasterises the mark on a transparent canvas
+    and the dock / taskbar background bleeds through. We use rx=52
+    (~21.7% of side) so:
+
+      *  macOS Big Sur+ / iOS / Android keep their own squircle mask
+         (~22.5%); it still defines the final silhouette. Our slightly
+         smaller radius means we never poke outside the mask.
+      *  Windows / Linux / web surfaces apply no system mask, so the
+         rounded rect shows through and reads as macOS-aesthetic.
+
+    Mark colour: white (#FFFFFF) for high contrast on the ember fill.
+    Switch to #0F172A (ink) if the brand colour ever changes.
+  -->
+  <defs>
+    <linearGradient id="ember-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e2531c"/>
+      <stop offset="1" stop-color="#c2410c"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" rx="52" ry="52" fill="url(#ember-bg)"/>
+  <g transform="translate(33.6 55.2) scale(0.72)">
+    <path
+      d="M 40 160 V 80 Q 40 40 80 40 Q 120 40 120 80 V 160 M 120 80 Q 120 40 160 40 Q 200 40 200 80 V 160"
+      fill="none"
+      stroke="#FFFFFF"
+      stroke-width="14"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <g fill="#FFFFFF">
+      <circle cx="40" cy="160" r="13"/>
+      <circle cx="120" cy="80" r="13"/>
+      <circle cx="200" cy="160" r="13"/>
+      <circle cx="80" cy="40" r="13"/>
+      <circle cx="160" cy="40" r="13"/>
+    </g>
+  </g>
+</svg>
