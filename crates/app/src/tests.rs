@@ -1460,3 +1460,68 @@ fn a_live_row_counts_its_streams() {
     // The idle cloud row has no count: zero is not a number worth a chip.
     assert!(!has_label(&tree, "0 streams"));
 }
+
+
+/// Launch at login is an OS registration, and the row is honest about it: the switch shows what
+/// the OS says (not what was clicked), a headless run never touches the real login items, and a
+/// debug binary that cannot register says so instead of pretending.
+#[test]
+fn the_launch_at_login_row_reads_and_writes_the_system() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    // The read is a task: wait for its answer rather than assuming the first frame has it.
+    wait_for(&mut rt, "the login item read", |s| s.system.login.status.is_some());
+
+    // A capture or a test must never park an icon in the menu bar.
+    rt.update(|s, _| assert!(!s.system.has_tray(), "headless runs have no tray"));
+
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "preferences-system").is_some());
+    assert!(node(&tree, "login-switch").is_some(), "the row has its switch");
+
+    // Turn it on: the answer (not the click) is what the row shows, and the memory backend the
+    // headless run uses never writes an autostart entry.
+    rt.update(|s, _| s.system.set_login(true));
+    wait_for(&mut rt, "launch at login on", |s| {
+        s.system.login.status == Some(rune::login_item::LoginItemStatus::Enabled)
+    });
+    assert!(rt.state.system.login.is_on());
+    assert_eq!(rt.state.system.login.summary(), "On");
+
+    rt.update(|s, _| s.system.set_login(false));
+    wait_for(&mut rt, "launch at login off", |s| {
+        s.system.login.status == Some(rune::login_item::LoginItemStatus::Disabled)
+    });
+    assert!(!rt.state.system.login.is_on());
+    assert_eq!(rt.state.system.login.summary(), "Off");
+
+    // And the switch on screen goes through the same path as the call above.
+    click(&mut rt, "login-switch");
+    wait_for(&mut rt, "the switch to register", |s| {
+        s.system.login.status == Some(rune::login_item::LoginItemStatus::Enabled)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(node(&nodes(&mut rt), "login-switch").is_some());
+}
+
+/// The tray's picks reach the engine through `poll`, exactly like a click in the window: the app
+/// is not a second implementation of start/stop, it is the same one with another front door.
+#[test]
+fn tray_actions_drive_the_same_engine_calls_as_the_window() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+
+    rt.update(|s, _| s.system.inject_action(crate::system::TrayAction::Start));
+    wait_for(&mut rt, "the tray's Start", |s| matches!(s.engine.phase(), Phase::Running { .. }));
+
+    rt.update(|s, _| s.system.inject_action(crate::system::TrayAction::Stop));
+    wait_for(&mut rt, "the tray's Stop", |s| matches!(s.engine.phase(), Phase::Stopped));
+
+    // `Open` is a no-op in a headless run (there is no window to raise) and must not panic.
+    rt.update(|s, _| s.system.inject_action(crate::system::TrayAction::Open));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.system.take_actions().is_empty(), "every action was consumed by poll");
+}

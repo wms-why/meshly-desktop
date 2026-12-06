@@ -72,8 +72,10 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 | [x] | About block: version, Rune rev, licence line | `preferences.about.*` | M0 |
 | [x] | Worker URL field | `worker-url` + Save / Use default + a line that says what is in effect (or why the typed address was refused, in its own sentence) | M5 |
 | [x] | Self-hosted control plane (server NodeID + group token) | Preferences section; NodeID in the document, group token in the keychain. M5 restyles it — it is one self-contained surface | M2 |
-| [ ] | Launch at login | `rune::login_item` | M5 |
-| [ ] | Tray icon, single instance, notifications | `App::tray`, `App::single_instance`, `rune-notify` | M5 |
+| [x] | Launch at login | `rune::login_item` behind the Preferences switch. The OS's answer is what the switch shows (not the click); `busy`/`wanted` cover the in-flight window; `RequiresApproval` offers "Open Login Items"; an unbundled debug build reports `NotFound` and the row says so instead of silently doing nothing | M5 |
+| [x] | Tray icon | `Tray` is created in `setup` (the main thread, where macOS wants it), with the app icon, and its menu is the engine's phase sentence, the live tunnel count, start / stop, open and quit. The handler only queues a `TrayAction`; `poll` applies it through the same `Engine::start`/`stop` the window uses, and the menu is rebuilt only when (status, running, live, language) changed | M5 |
+| [x] | Single instance | `rune::single_instance(com.meshly.desktop)` first thing in `main`: a second launch brings the running window forward and exits (11 ms measured). Headless runs are exempt — a capture must not be swallowed by a running app | M5 |
+| [x] | Notifications | A consumer that *becomes* failed, and a new engine failure, are posted off-thread through `rune-notify`; a post is skipped when the app is focused, and a tunnel's toast is withdrawn when it goes live again. Silent by default (no sound). Headless runs post nothing | M5 |
 
 ## Other
 

@@ -174,7 +174,8 @@ fn engine_tint(s: &State, k: &Kit) -> Color {
     }
 }
 
-fn engine_status(s: &State) -> String {
+/// The engine's phase as one sentence — the toolbar badge, and the tray's status line.
+pub(crate) fn engine_status(s: &State) -> String {
     match s.engine.phase() {
         Phase::Stopped => t!("status.engine.stopped"),
         Phase::Starting => t!("status.engine.starting"),
@@ -1571,6 +1572,52 @@ fn preferences(s: &State, k: &Kit) -> El {
     )
     .key("preferences-appearance");
 
+    let login_switch = Switch::new(s.system.login.is_on())
+        .label(t!("system.login.label"))
+        .hide_label()
+        .disabled(
+            s.system.login.busy
+                || s.system.login.status.is_none()
+                || matches!(
+                    s.system.login.status,
+                    Some(rune::login_item::LoginItemStatus::NotFound | rune::login_item::LoginItemStatus::Unsupported)
+                ),
+        )
+        .on_toggle(|s: &mut State| {
+            let on = !s.system.login.is_on();
+            s.system.set_login(on);
+        })
+        .build(k)
+        .key("login-switch");
+
+    let mut login_controls = row().gap(8.0).center_y().child(login_switch);
+    if s.system.login.can_open_settings() {
+        login_controls = login_controls.child(
+            Button::new(t!("system.login.open_settings"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.system.open_login_settings())
+                .build(k)
+                .key("login-open-settings"),
+        );
+    }
+
+    let system = surface(
+        vec![
+            text(t!("system.title"))
+                .font(meshly_theme::SECTION_TITLE)
+                .color(k.c.text_base),
+            setting_row(
+                t!("system.login.label"),
+                &s.system.login.summary(),
+                login_controls,
+                k,
+            ),
+        ],
+        k,
+    )
+    .key("preferences-system");
+
     let account = surface(
         std::iter::once(
             text(t!("preferences.account.title"))
@@ -1770,6 +1817,7 @@ fn preferences(s: &State, k: &Kit) -> El {
             page_intro(t!("preferences.subtitle"), k),
             appearance,
             connection,
+            system,
             account,
             control,
             logs,

@@ -167,7 +167,12 @@ fn signed_in_client(fake: &Fake, token: &'static str) -> Client {
     let mut client = Client::new(Endpoint::new(fake.base()));
     client.opener(browser(fake.base(), token));
     client.sign_in();
-    wait_for(&mut client, |client| client.session().signed_in() && !client.services().is_empty(), "sign-in");
+    // All three arrive as separate events; a caller that reads them right away must not race them.
+    wait_for(
+        &mut client,
+        |client| client.session().signed_in() && !client.services().is_empty() && !client.devices().is_empty(),
+        "sign-in, the service list and the device list",
+    );
     client
 }
 
