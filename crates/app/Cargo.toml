@@ -27,6 +27,7 @@ meshly-engine = { workspace = true }
 meshly-net = { workspace = true }
 meshly-store = { workspace = true }
 meshly-theme = { workspace = true }
+meshly-updater = { workspace = true }
 rune = { workspace = true }
 rune-i18n = { workspace = true }
 rune-kit = { workspace = true }

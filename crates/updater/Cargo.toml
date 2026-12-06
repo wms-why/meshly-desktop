@@ -1,0 +1,26 @@
+[package]
+name = "meshly-updater"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Self-update check, download, verification, and bundle/binary replacement for meshly-desktop."
+
+[[bin]]
+name = "meshly-manifest"
+path = "src/bin/meshly-manifest.rs"
+
+[dependencies]
+ed25519-dalek = "3.0.0"
+hex = "0.4"
+reqwest = { version = "0.13", features = ["json"] }
+rune = { workspace = true }
+semver = "1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time"] }
+
+[dev-dependencies]
+flate2 = "1.1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }

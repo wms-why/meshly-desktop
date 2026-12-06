@@ -1525,3 +1525,90 @@ fn tray_actions_drive_the_same_engine_calls_as_the_window() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.system.take_actions().is_empty(), "every action was consumed by poll");
 }
+
+#[test]
+fn preferences_update_controls_reflect_states_and_surface_on_overview() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+
+    // Idle state shows the Check for updates button and auto-check switch.
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "update-auto").is_some());
+    assert!(node(&tree, "update-check").is_some());
+    assert!(node(&tree, "update-install").is_none());
+
+    // Toggle auto-check off and verify it persists in the Store.
+    assert!(rt.state.auto_check_updates());
+    click(&mut rt, "update-auto");
+    assert!(!rt.state.auto_check_updates());
+    assert_eq!(rt.state.store.check_updates, Some(false));
+
+    // Inject an installable update: About shows Install & Relaunch and Overview surfaces the banner.
+    let info = meshly_updater::UpdateInfo {
+        version: "0.2.0".to_owned(),
+        tag: "v0.2.0".to_owned(),
+        notes: "New release notes".to_owned(),
+        release_url: "https://github.com/wms-why/meshly-desktop/releases/tag/v0.2.0".to_owned(),
+        platform: Some("macos-aarch64".to_owned()),
+        asset: Some(meshly_updater::PlatformAsset {
+            url: "https://github.com/wms-why/meshly-desktop/releases/download/v0.2.0/meshly-macos-aarch64.app.tar.gz"
+                .to_owned(),
+            sha256: "0".repeat(64),
+            size: Some(1_000_000),
+            format: meshly_updater::AssetFormat::MacAppTarGz,
+            signature: None,
+        }),
+        target: meshly_updater::InstallTarget::MacApp(PathBuf::from("/Applications/meshly.app")),
+    };
+    rt.update(|s, _| {
+        s.updater.inject(meshly_updater::Event::Available { info: info.clone(), silent: false });
+    });
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "update-status").and_then(|n| n.label.as_deref()),
+        Some("Update available: v0.2.0")
+    );
+    assert_eq!(
+        node(&tree, "update-notes").and_then(|n| n.label.as_deref()),
+        Some("New release notes")
+    );
+    assert!(node(&tree, "update-install").is_some());
+    assert!(node(&tree, "update-open").is_some());
+    assert!(node(&tree, "update-block-reason").is_none());
+
+    // Download progress renders percentage.
+    rt.update(|s, _| {
+        s.updater.inject(meshly_updater::Event::Phase(meshly_updater::UpdatePhase::Downloading {
+            version: "0.2.0".to_owned(),
+            downloaded: 500_000,
+            total: Some(1_000_000),
+        }));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        node(&nodes(&mut rt), "update-status").and_then(|n| n.label.as_deref()),
+        Some("Downloading v0.2.0 (50%)…")
+    );
+
+    // Unbundled installation shows manual download + honest block reason, and Overview links back.
+    let mut blocked = info;
+    blocked.target =
+        meshly_updater::InstallTarget::Blocked(meshly_updater::InstallBlockReason::Unbundled);
+    rt.update(|s, _| {
+        s.updater.inject(meshly_updater::Event::Available { info: blocked, silent: false });
+        s.tab = Tab::Overview;
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "overview-update").is_some());
+    click(&mut rt, "overview-update-open");
+    assert_eq!(rt.state.tab, Tab::Preferences);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "update-block-reason").is_some());
+    assert!(node(&tree, "update-install").is_none());
+    assert!(node(&tree, "update-open").is_some());
+}

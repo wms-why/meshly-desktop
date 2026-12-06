@@ -26,6 +26,7 @@ the milestones grow into, so M5–M6 add code instead of re-deciding structure.
 | `engine` | the **only** crate that names `meshly-core`: the engine thread, identity, the pairing codec, typed commands and events | real |
 | `net` | `reqwest` + cookie jar, the loopback sign-in handoff | real (M4): session, devices, cloud rows on its own thread |
 | `store` | one JSON document + keychain secrets | real (M2): atomic JSON write, `SecretStore` seam, worker thread |
+| `updater` | cookieless GitHub Releases checker, SHA-256 + optional Ed25519 verifier, atomic bundle/binary swap + `meshly-manifest` CLI | real: non-blocking worker thread, silent launch check + Preferences UI |
 
 Rules:
 
