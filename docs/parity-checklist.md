@@ -58,11 +58,11 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 
 | | Feature | Rune client | M |
 |---|---|---|---|
-| [~] | Worker URL configurable at run time | `meshly_net::Endpoint` + `store::keys::WORKER_URL`; the Preferences control is M5 | M4 |
-| [ ] | Browser loopback sign-in handoff → session cookie | `tokio::net` loopback + `reqwest` cookie jar, on the engine thread | M4 |
-| [ ] | Session restore and sign-out | cookie jar is the only session state | M4 |
-| [ ] | Devices: list, register this Host | `GET /api/me/devices`, `POST /api/devices/register` | M4 |
-| [ ] | Cloud service rows folded into consume | `GET /api/me/services` | M4 |
+| [~] | Worker URL configurable at run time | `state::with_store` builds the `Endpoint` from the `worker-url` document key and `meshly_net::Client::set_endpoint` drops the session when it changes; **the Preferences control is M5** | M4 |
+| [x] | Browser loopback sign-in handoff → session cookie | `Command::SignIn` binds `127.0.0.1:0`, opens `{base}/login?client=meshly-client&callback_port=…`, reads the token off `/auth/callback`, exchanges it at `POST /api/auth/handoff/exchange` on the client's own jar. A task on the net runtime (so `CancelSignIn` still lands), 60 s deadline, typed failures | M4 |
+| [x] | Session restore and sign-out | The jar is the session; its `Cookie` header is persisted through the keychain seam at `session/meshly-link` and replayed with `Command::RestoreCookie` on the next launch. Sign-out posts `/api/auth/sign-out`, drops the jar and erases the entry. (Difference from the Tauri client, whose WebView cookie store did this.) | M4 |
+| [x] | Devices: list, register this Host | `GET /api/me/devices` + `POST /api/devices/register` with the **engine's** NodeID and a typed name; the server's `reason` (`duplicate-iroh-node-id`) is shown as-is. The Devices tab is a sign-in card when signed out — it still draws | M4 |
+| [x] | Cloud service rows folded into consume | `GET /api/me/services` → `State::cloud_row` (friendly local port by kind) → the existing `serviceKey(id, service)` merge, cloud rows first. A cloud row carries the "via cloud" badge and its own secret control, since it has no form elsewhere | M4 |
 
 ## Preferences and system integration
 
