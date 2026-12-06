@@ -250,7 +250,28 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   the NodeID the **engine** loaded plus a typed name. Without a session the page is a sign-in card;
   Preferences carries the account block (who is signed in, the origin, sign-out) and the same handoff
   controls.
+- **The Worker URL is a document key with a control.** Preferences → Connection parses what was
+  typed (`Endpoint::try_new`: scheme, host, no query), stores the override under `worker-url` and
+  hands it to `Client::set_endpoint`, which drops the jar and tells the app to erase the persisted
+  cookie — one origin's session is not another's. "Use default" deletes the key instead of storing
+  the default string, so a fresh document and a reset document are the same document.
 - **The test seam is `Client::inject`.** The app's headless tests and the `--scene` previews put a
   session, a device list and cloud rows in place as events, so the UI is exercised without a network;
   the wire itself is covered by `crates/net/tests/wire.rs`, which runs the real client against a real
   loopback HTTP server.
+
+## What M5 added
+
+- **Logs without stderr.** The engine runs the core in process, so the Tauri client's "read the
+  sidecar's stdout/stderr" has no equivalent. `crates/engine/src/logs.rs` installs the process's one
+  `tracing` subscriber (meshly-core's libraries log through `tracing`; only its binaries ever
+  installed a subscriber) and points its writer at the running engine's inbox — a slot rather than a
+  subscriber per run, because a global subscriber can only be set once. Lines are `target: message`;
+  the engine prefixes its own with `meshly_engine:`. `State::logs` is a 400-line ring, drained in
+  `poll` (`Engine::take_logs`), drawn as the Preferences log pane, copied as `LEVEL text`.
+- **No invented traffic numbers.** `meshly-core` publishes `forwarded_streams`, not bytes, so a live
+  consumer row says "N streams" — the same figure the Tauri client showed. The unused
+  `EngineEvent::Traffic` variant was removed instead of being kept for a number nothing produces.
+- **⌘B is a window binding, not a global shortcut.** `App::on_key_capture` takes primary+B before
+  focus routing, so it works while a text field has focus; every other key falls through. Ctrl+B on
+  macOS stays the field's "back one character".

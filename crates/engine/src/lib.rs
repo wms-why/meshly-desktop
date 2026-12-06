@@ -68,6 +68,8 @@ use rune::Waker;
 
 use meshly_core_client as core_client;
 
+mod logs;
+
 /// How many `ClientEvent`s the engine thread may queue for the UI before `meshly-core` drops
 /// them. Upstream asks embedders for a generous buffer: a dropped `Status` is recoverable (the
 /// next snapshot carries everything), a dropped `Phase` is not replayed.
@@ -242,8 +244,6 @@ pub enum EngineEvent {
     /// plus once on start and once on stop; `meshly-core` never sends one on a timer.
     Status(EngineStatus),
     Consumer { key: ServiceKey, phase: ConsumerPhase, transport: Option<Transport>, local_port: Option<u16> },
-    /// Byte counters for a live tunnel. M2 draws these as the row's `Live<T>` traffic line.
-    Traffic { key: ServiceKey, up: u64, down: u64 },
     /// The config could not be built or did not validate, so nothing was started. The string is
     /// meshly-core's own message.
     ConfigError(String),
@@ -558,6 +558,9 @@ pub struct Engine {
     /// The last pairing answer, until [`Engine::take_paired`] hands it to the app. A pairing
     /// command always produces exactly one, so the field is a slot rather than a queue.
     paired: Option<PairOutcome>,
+    /// Log lines since the app last drained them: `meshly-core`'s own, plus the lifecycle lines
+    /// this crate emits (identity loaded, apply refused …).
+    logs: Vec<(LogLevel, String)>,
     /// Test seam: every [`BuiltTables`] the engine thread built, in order.
     spy: Option<SpySink>,
     link: Option<Link>,
@@ -615,6 +618,7 @@ impl Engine {
             status: EngineStatus::default(),
             config_error: None,
             paired: None,
+            logs: Vec::new(),
             spy: None,
             link: None,
         }
@@ -642,6 +646,12 @@ impl Engine {
     /// owns (a row, a keychain write), not something the engine can cache for it.
     pub fn take_paired(&mut self) -> Option<PairOutcome> {
         self.paired.take()
+    }
+
+    /// Takes the log lines that arrived since the previous call. The app owns the ring buffer and
+    /// the pane; the engine only formats.
+    pub fn take_logs(&mut self) -> Vec<(LogLevel, String)> {
+        std::mem::take(&mut self.logs)
     }
 
     /// Replaces the service tables and (re)starts the engine with them. (`Engine::apply` stays
@@ -832,14 +842,18 @@ impl Engine {
                 self.paired = Some(outcome);
                 true
             }
-            // Traffic counts are per-frame `Live<T>` values (M2) and the rest arrive with the
-            // milestones that render them; dropping them here keeps the state honest.
             EngineEvent::ConfigError(message) => {
                 let changed = self.config_error.as_deref() != Some(message.as_str());
                 self.config_error = Some(message);
                 changed
             }
-            EngineEvent::Traffic { .. } | EngineEvent::Log { .. } => false,
+            EngineEvent::Log { level, line } => {
+                // The pane's own buffer: the engine keeps the lines until the app drains them, so
+                // one that arrives between two frames is not lost. A line is a change: the pane
+                // has to repaint to show it.
+                self.logs.push((level, line));
+                true
+            }
         }
     }
 
@@ -933,15 +947,21 @@ impl Worker {
         if self.running.is_some() {
             return;
         }
+        // From here on `meshly-core`'s own lines land in the inbox, before the first phase event.
+        if let Err(reason) = logs::begin(&self.inbox, &self.waker) {
+            self.log(LogLevel::Warn, format!("logs are not being captured: {reason}"));
+        }
         self.emit(EngineEvent::Phase(Phase::Starting));
         self.control = config.control.is_some();
         let identity = match node_id(config.identity_path.as_deref()) {
             Ok(node_id) => NodeId::new(node_id),
             Err(error) => {
+                self.log(LogLevel::Error, format!("identity: {error}"));
                 self.emit(EngineEvent::Phase(Phase::Failed(error.to_string())));
                 return;
             }
         };
+        self.log(LogLevel::Info, format!("identity loaded: {identity}"));
         self.emit(EngineEvent::Phase(Phase::Running { node_id: identity }));
         self.emit(EngineEvent::Status(idle_status(self.control)));
 
@@ -949,6 +969,7 @@ impl Worker {
         // validate. `Apply` is a request to bring tunnels up, so it builds the tables and says
         // why it could not.
         if config.control.is_none() && !apply {
+            self.log(LogLevel::Info, "no control plane configured: nothing to dial".to_owned());
             self.running = Some(Running::IdentityOnly);
             return;
         }
@@ -989,6 +1010,7 @@ impl Worker {
         let Some(control) = config.control.clone() else {
             return;
         };
+        self.log(LogLevel::Info, format!("control plane: {}", control.server_node_id));
 
         if let Err(error) = self.ensure_runtime() {
             self.emit(EngineEvent::Phase(Phase::Failed(error)));
@@ -1027,6 +1049,7 @@ impl Worker {
     /// A config the engine would not accept: nothing was started, and the UI keeps the rows so
     /// the user can fix them and apply again.
     fn reject(&self, message: String) {
+        self.log(LogLevel::Warn, format!("apply refused: {message}"));
         self.emit(EngineEvent::ConfigError(message));
         self.emit(EngineEvent::Phase(Phase::Stopped));
     }
@@ -1067,6 +1090,13 @@ impl Worker {
                 };
             }
         }
+        match &ending {
+            EngineEvent::Phase(Phase::Failed(message)) => {
+                self.log(LogLevel::Error, format!("engine failed: {message}"));
+            }
+            _ => self.log(LogLevel::Info, "engine stopped".to_owned()),
+        }
+        logs::end();
         // A stopped engine has no session and no rows, whatever it reported a moment ago; a
         // failed one has no session either, so the control line never outlives the phase.
         self.emit(EngineEvent::Status(idle_status(self.control)));
@@ -1089,10 +1119,20 @@ impl Worker {
     fn emit(&self, event: EngineEvent) {
         deliver(&self.inbox, &self.waker, event);
     }
+
+    /// One of the engine's own lines, in the shape the pane shows its captured ones (`target:
+    /// message`). Not through `tracing`: these are the engine's own account of what it did, and
+    /// they must appear even when `RUST_LOG` silences everything.
+    fn log(&self, level: LogLevel, line: String) {
+        self.emit(EngineEvent::Log { level, line: format!("meshly_engine: {line}") });
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        // The sink points at this worker's inbox; the next start re-points it. Doing this first
+        // means a line logged mid-teardown is dropped rather than queued for nobody.
+        logs::end();
         let Some(Running::Tunnels { cancel, driven, pump }) = self.running.take() else {
             return;
         };
@@ -1479,11 +1519,24 @@ mod tests {
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
         assert!(engine.is_running());
 
+        // The log pane's source: the engine's own lines arrive as events, whether or not anything
+        // installed the tracing subscriber (another test may have taken it).
+        let lines: Vec<String> = engine.take_logs().into_iter().map(|(_, line)| line).collect();
+        assert!(
+            lines.contains(&format!("meshly_engine: identity loaded: {expected}")),
+            "the identity read is logged: {lines:?}"
+        );
+
         engine.stop();
         assert!(engine.wait_settled(Duration::from_secs(10)));
         assert_eq!(engine.phase(), &Phase::Stopped);
         assert_eq!(engine.node_id().map(NodeId::as_str), Some(expected.as_str()));
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
+        let lines: Vec<String> = engine.take_logs().into_iter().map(|(_, line)| line).collect();
+        assert!(
+            lines.contains(&"meshly_engine: engine stopped".to_owned()),
+            "the stop is logged: {lines:?}"
+        );
     }
 
     /// A configured control plane goes through `meshly_core_client::run` in process: an iroh

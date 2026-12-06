@@ -29,18 +29,20 @@ use std::time::Duration;
 use rune::{Align, Color, Cx, El, FileDialogOptions, Icon, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Card, ControlSize, Kit, SegmentedControl, Switch,
+    Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Kit, SegmentedControl, Switch,
     TextInput,
 };
 
-use meshly_engine::{ConsumerPhase, ControlPhase, Phase, Transport};
+use meshly_engine::{ConsumerPhase, ControlPhase, LogLevel, Phase, Transport};
 use meshly_store::{SecretScope, ServiceKind, Theme, secret_reference};
 use meshly_theme::{icons, tokens};
 
-use meshly_net::{Session, SignInPhase};
+use meshly_net::{Endpoint, EndpointError, Session, SignInPhase};
 
 use crate::i18n::{self, t, tf, tn};
-use crate::state::{Candidate, PairImage, PairState, RowSource, State, Tab, format_day};
+use crate::state::{
+    Candidate, LOG_CAPACITY, PairImage, PairState, RowSource, State, Tab, WorkerUrlState, format_day, level_label,
+};
 
 /// How long a copied secret stays on the clipboard before Rune clears it.
 const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
@@ -941,28 +943,7 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
                     .build(k)
                     .key(format!("consume-switch-{index}")),
             ),
-        row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(
-                text(phase.to_owned())
-                    .key(format!("consume-phase-{index}"))
-                    .font(k.ty.caption())
-                    .color(k.c.text_muted),
-            )
-            .child(
-                text(transport.to_owned())
-                    .key(format!("consume-transport-{index}"))
-                    .font(k.ty.caption())
-                    .color(k.c.text_muted),
-            )
-            .child(
-                text(port)
-                    .key(format!("consume-port-{index}"))
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted),
-            ),
+        runtime_line(index, phase, transport, port, status, k),
     ];
     if let Some(hint) = ssh_hint(candidate, status.and_then(|status| status.local_port)) {
         children.push(
@@ -997,6 +978,52 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
         .radius(k.radius.sm)
         .items_start()
         .children(children)
+}
+
+/// A consumer row's runtime line: phase, transport, bound port, and how many streams have crossed
+/// it since the dial.
+///
+/// The stream count is the Tauri client's "N streams" — the engine's own `forwarded_streams`, which
+/// is the only live traffic figure `meshly-core` publishes (it counts streams, not bytes).
+fn runtime_line(
+    index: usize,
+    phase: &str,
+    transport: &str,
+    port: String,
+    status: Option<&meshly_engine::ConsumerStatus>,
+    k: &Kit,
+) -> El {
+    let mut line = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            text(phase.to_owned())
+                .key(format!("consume-phase-{index}"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(transport.to_owned())
+                .key(format!("consume-transport-{index}"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+        )
+        .child(
+            text(port)
+                .key(format!("consume-port-{index}"))
+                .font(k.ty.mono)
+                .color(k.c.text_muted),
+        );
+    if let Some(streams) = status.map(|status| status.forwarded_streams).filter(|count| *count > 0) {
+        line = line.child(
+            text(tn!("services.status.streams", streams))
+                .key(format!("consume-streams-{index}"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        );
+    }
+    line
 }
 
 /// The ssh command the Tauri client showed for a forwarded SSH row once the engine reported the
@@ -1558,12 +1585,6 @@ fn preferences(s: &State, k: &Kit) -> El {
                 .w_full(),
         ))
         .chain(account_state(s, k, "account"))
-        .chain(std::iter::once(
-            text(tf!("preferences.account.server", "url" => s.net.endpoint().normalized()))
-                .key("account-server")
-                .font(k.ty.caption())
-                .color(k.c.text_faint),
-        ))
         .collect(),
         k,
     )
@@ -1593,6 +1614,83 @@ fn preferences(s: &State, k: &Kit) -> El {
         k,
     )
     .key("preferences-about");
+
+    let connection = surface(
+        vec![
+            text(t!("preferences.worker.title"))
+                .font(meshly_theme::SECTION_TITLE)
+                .color(k.c.text_base),
+            text(t!("preferences.worker.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.forms.worker_url)
+                        .label(t!("preferences.worker.label"))
+                        .placeholder(Endpoint::default().normalized().to_owned())
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.forms.worker_url)
+                        .build(k)
+                        .key("worker-url")
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new(t!("preferences.worker.save"))
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| {
+                            s.save_worker_url();
+                        })
+                        .build(k)
+                        .key("worker-save"),
+                )
+                .child(
+                    Button::new(t!("preferences.worker.reset"))
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(s.store.worker_url.is_none())
+                        .on_press(|s: &mut State| s.reset_worker_url())
+                        .build(k)
+                        .key("worker-reset"),
+                ),
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text(match &s.worker {
+                        WorkerUrlState::Quiet => tf!(
+                            "preferences.worker.in_effect",
+                            "url" => s.worker_origin()
+                        ),
+                        WorkerUrlState::Saved => {
+                            tf!("preferences.worker.saved", "url" => s.worker_origin())
+                        }
+                        WorkerUrlState::Reset => {
+                            tf!("preferences.worker.reset_done", "url" => s.worker_origin())
+                        }
+                        WorkerUrlState::Invalid(error) => {
+                            // Two sentences, one line: what happened, then why.
+                            let reason = i18n::Key::named(i18n::KEYS, endpoint_error_key(*error));
+                            format!("{} {}", t!("preferences.worker.invalid"), i18n::text(reason))
+                        }
+                    })
+                    .key("worker-state")
+                    .font(k.ty.caption())
+                    .color(match &s.worker {
+                        WorkerUrlState::Invalid(_) => k.c.danger.fg,
+                        _ => k.c.text_muted,
+                    })
+                    .wrap()
+                    .w_full(),
+                ),
+        ],
+        k,
+    )
+    .key("preferences-connection");
 
     let control = surface(
         vec![
@@ -1664,25 +1762,117 @@ fn preferences(s: &State, k: &Kit) -> El {
     )
     .key("preferences-control");
 
-    // What M5 adds, named rather than mocked: an empty control that does nothing is worse than a
-    // sentence that says when it arrives.
-    let later = Callout::new()
-        .title(t!("preferences.later.title"))
-        .description(t!("preferences.later.body"))
-        .build(k)
-        .key("preferences-later");
+    let logs = surface(log_pane(s, k), k).key("preferences-logs");
 
     page(
         Tab::Preferences,
         vec![
             page_intro(t!("preferences.subtitle"), k),
             appearance,
+            connection,
             account,
             control,
+            logs,
             about,
-            later,
         ],
     )
+}
+
+/// The log section: the header, the last lines the engine logged, and what to do with them.
+///
+/// The pane shows the tail, not everything: the ring holds [`LOG_CAPACITY`] lines and copy hands
+/// over all of them, so a long run is readable by scrolling the copied text rather than by growing
+/// the page.
+fn log_pane(s: &State, k: &Kit) -> Vec<El> {
+    const VISIBLE: usize = 10;
+    let mut out = vec![
+        text(t!("preferences.logs.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        text(t!("preferences.logs.help"))
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    ];
+    if s.logs.is_empty() {
+        out.push(
+            text(t!("preferences.logs.empty"))
+                .key("logs-empty")
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    } else {
+        let skip = s.logs.len().saturating_sub(VISIBLE);
+        if skip > 0 {
+            out.push(
+                text(tn!("preferences.logs.earlier", skip as u64))
+                    .key("logs-earlier")
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint),
+            );
+        }
+        let mut pane = col().key("logs-lines").w_full().gap(2.0).clip_rounded(k.radius.sm).child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .padding(8.0)
+                .fill(k.c.bg_deep)
+                .radius(k.radius.sm),
+        );
+        for entry in s.logs.iter().skip(skip) {
+            pane = pane.child(
+                text(format!("{:<5} {}", level_label(entry.level), entry.line))
+                    .font(k.ty.mono)
+                    .color(match entry.level {
+                        LogLevel::Error => k.c.danger.fg,
+                        LogLevel::Warn => k.c.warning.fg,
+                        LogLevel::Info | LogLevel::Debug => k.c.text_muted,
+                    })
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        out.push(pane);
+    }
+    let log_text = s.logs_text();
+    let mut buttons = row().w_full().gap(12.0).center_y().child(
+        Button::new(t!("preferences.logs.copy"))
+            .variant(ButtonVariant::Neutral)
+            .disabled(s.logs.is_empty())
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(log_text.clone()))
+            .build(k)
+            .key("logs-copy"),
+    );
+    buttons = buttons.child(
+        Button::new(t!("preferences.logs.clear"))
+            .variant(ButtonVariant::Ghost)
+            .disabled(s.logs.is_empty())
+            .on_press(|s: &mut State| s.clear_logs())
+            .build(k)
+            .key("logs-clear"),
+    );
+    out.push(
+        buttons.child(el().grow(1.0).a11y_hidden()).child(
+            text(tf!("preferences.logs.kept", "count" => LOG_CAPACITY.to_string()))
+                .key("logs-kept")
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        ),
+    );
+    out
+}
+
+/// The catalog key for a refused Worker URL, one sentence per reason.
+fn endpoint_error_key(error: EndpointError) -> &'static str {
+    match error {
+        EndpointError::Empty => "preferences.worker.error.empty",
+        EndpointError::MissingHost => "preferences.worker.error.host",
+        EndpointError::Scheme => "preferences.worker.error.scheme",
+        EndpointError::NotAnOrigin => "preferences.worker.error.query",
+    }
 }
 
 // --- Building blocks --------------------------------------------------------------------------
