@@ -1,0 +1,25 @@
+[package]
+name = "meshly-telemetry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Diagnostics telemetry for the meshly desktop app: a closed set of counters, durations and scrubbed crash reports, sent on its own thread."
+
+[dependencies]
+# A *cookieless* client: `cookies` is deliberately not enabled, so this crate cannot pick up the
+# meshly.link session `meshly-net` owns. Rustls is already in the graph through iroh/reqwest.
+reqwest = { version = "0.13", features = ["json"] }
+# The closed sets and the payload are serde types; both crates are already in the graph.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `rune::task::serve` (the worker thread) and `rune::Waker` (the frame wake-up).
+rune = { workspace = true }
+# The worker's runtime and its timers; the frame thread never touches either.
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+# The `install` id is a random UUID v4. `uuid` is already in the dependency graph (`Cargo.lock`);
+# only its `v4` feature is added, which pulls in `getrandom` (already present via `rand`/`iroh`).
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# The fake ingest server in `tests/` is a raw TCP listener.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }

@@ -21,6 +21,10 @@ sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync", "time"] }
 
+# Diagnostics durations (`update.check` / `update.install`) are reported through this crate's
+# process-wide helpers, so the worker needs no handle on the app's `State`.
+meshly-telemetry = { workspace = true }
+
 [dev-dependencies]
 flate2 = "1.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }

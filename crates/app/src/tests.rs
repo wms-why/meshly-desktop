@@ -1793,6 +1793,25 @@ fn the_devices_page_renders_from_the_chinese_catalog() {
     assert!(has_label(&tree, "登录…"));
 }
 
+
+/// Diagnostics post to the origin the *document* points at, not to a hard-coded meshly.link: a
+/// self-hoster who pointed the app at their own Worker must not ship telemetry elsewhere.
+#[test]
+fn telemetry_starts_on_the_documents_worker_origin() {
+    let _guard = lock_locale();
+    let store = Store { worker_url: Some("https://staging.meshly.link".to_owned()), ..Store::default() };
+    let state = State::with_store(store, store_path().to_path_buf(), Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>);
+    assert_eq!(state.telemetry.base_url(), "https://staging.meshly.link");
+
+    let store = Store::default();
+    let state = State::with_store(store, store_path().to_path_buf(), Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>);
+    assert_eq!(
+        state.telemetry.base_url(),
+        meshly_net::Endpoint::default().normalized(),
+        "a document with no override uses the build's default"
+    );
+}
+
 /// The Worker URL row is a real control over the client's origin: a good address is stored in the
 /// document and points the client at it, a bad one changes neither, and "Use default" drops the
 /// override rather than storing the default.
@@ -1814,6 +1833,11 @@ fn the_worker_url_row_saves_refuses_and_resets() {
         assert_eq!(s.net.endpoint().normalized(), "https://Staging.meshly.link");
         assert_eq!(s.worker, WorkerUrlState::Saved);
         assert_eq!(s.worker_origin(), "https://Staging.meshly.link");
+        assert_eq!(
+            s.telemetry.base_url(),
+            "https://Staging.meshly.link",
+            "diagnostics follow the configured origin, not meshly.link"
+        );
     });
     let tree = nodes(&mut rt);
     assert_eq!(
@@ -1853,6 +1877,11 @@ fn the_worker_url_row_saves_refuses_and_resets() {
         assert_eq!(s.net.endpoint(), &meshly_net::Endpoint::default());
         assert_eq!(s.forms.worker_url.text, "");
         assert_eq!(s.worker, WorkerUrlState::Reset);
+        assert_eq!(
+            s.telemetry.base_url(),
+            meshly_net::Endpoint::default().normalized(),
+            "reset points diagnostics back at the build's origin"
+        );
     });
 
     // The document on disk is what the next launch reads.

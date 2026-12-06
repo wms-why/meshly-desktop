@@ -3266,6 +3266,7 @@ dependencies = [
  "meshly-engine",
  "meshly-net",
  "meshly-store",
+ "meshly-telemetry",
  "meshly-theme",
  "meshly-updater",
  "rune",
@@ -3370,9 +3371,23 @@ dependencies = [
 name = "meshly-store"
 version = "0.1.0"
 dependencies = [
+ "meshly-telemetry",
  "rune",
  "serde",
  "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "meshly-telemetry"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "rune",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3390,6 +3405,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "hex",
+ "meshly-telemetry",
  "reqwest",
  "rune",
  "semver",

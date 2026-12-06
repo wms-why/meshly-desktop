@@ -32,23 +32,25 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::{ColorScheme, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
 use meshly_engine::{
-    Command, ConsumeRow, ConsumerPhase, ControlPlane, Engine, EngineConfig, GroupCredential,
-    JoinedGroup, LogLevel, PairOutcome, PairedService, Phase, Services, SshForwardRow, SshRow,
-    StaticRow,
+    Command, ConsumeRow, ConsumerPhase, ControlPhase, ControlPlane, Engine, EngineConfig,
+    GroupCredential, JoinedGroup, LogLevel, PairOutcome, PairedService, Phase, Services,
+    SshForwardRow, SshRow, StaticRow,
 };
-use meshly_net::{Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
+use meshly_net::{ApiError, Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
 use meshly_store::{
     ControlPlaneSettings, DirectConnection, GroupSecretKind, MemorySecrets, SecretScope,
     SecretStore, ServiceKind, SshServer, StaticFolder, Store, StoreEvent, StoreIo, StoredGroup,
     Theme, generate_secret, is_valid_addr, is_valid_group_name, is_valid_node_id,
     is_valid_service_name, secret_reference, service_key,
 };
+use meshly_telemetry::kinds::{ErrorCode, ErrorSrc, Timing, Via, usage};
+use meshly_telemetry::{Event as TelemetryEvent, Options as TelemetryOptions, Telemetry};
 use meshly_updater::{DEFAULT_RELEASES_URL, Updater};
 
 use crate::i18n::{self, t, tf};
@@ -355,6 +357,35 @@ pub struct State {
     pub system: System,
     /// GitHub Releases self-updater: checks, downloads, verifies, and swaps the bundle/binary.
     pub updater: Updater,
+    /// Diagnostics telemetry: a closed set of counters, durations and scrubbed crash reports on
+    /// its own thread. Silent by construction — its failures reach the log pane, never a dialog.
+    pub telemetry: Telemetry,
+    /// Start instants for the durations telemetry reports, plus the consumer successes already
+    /// counted. In memory only; nothing here is persisted or sent.
+    pub telemetry_timing: TelemetryTiming,
+}
+
+/// The small amount of state [`State::sync_telemetry`] needs to turn frame-to-frame transitions
+/// into `timing` events. Every field is an `Instant` or an engine timestamp the engine itself
+/// reported; none of them ever leaves the process.
+#[derive(Default)]
+pub struct TelemetryTiming {
+    /// When the app asked the engine to start.
+    engine_start: Option<Instant>,
+    /// When the control plane was first seen registering.
+    control_register: Option<Instant>,
+    /// When the browser handoff was started.
+    signin: Option<Instant>,
+    /// The `last_success_at_ms` already counted per consumer, so one dial is one timing.
+    dial_seen: BTreeMap<String, i64>,
+    /// Consumers already counted as failed, so a persistent failure is one error, not one a frame.
+    failed_consumers: BTreeSet<String>,
+    /// The last `meshly-net` error already reported, and the updater's.
+    last_net_error: Option<String>,
+    last_updater_error: Option<String>,
+    /// `store.load`, measured in `State::new` (the only place it happens). Emitted on the first
+    /// `poll`, after `setup` has queued the `session` event, so the session stays first.
+    store_load: Option<(u64, bool)>,
 }
 
 impl State {
@@ -366,7 +397,13 @@ impl State {
     /// window is up.
     pub fn new() -> State {
         let path = Store::default_path().unwrap_or_else(|| PathBuf::from("settings.json"));
-        let (mut store, legacy) = Store::load_from(&path).unwrap_or_default();
+        // `store.load` is timed here rather than in the store worker: the document is read once,
+        // before any worker exists, so this is the only place the duration is observable.
+        let load_started = Instant::now();
+        let loaded = Store::load_from(&path);
+        let load_ok = loaded.is_ok();
+        let load_ms = elapsed_ms(load_started);
+        let (mut store, legacy) = loaded.unwrap_or_default();
         if tooling_run() {
             // `--snap` / `--tree` / `--script` pass `--theme`, which only sets the *system*
             // appearance. A stored preference would silently override the capture, so a tooling
@@ -378,6 +415,7 @@ impl State {
             path,
             Arc::new(meshly_store::KeychainSecrets::system()),
         );
+        state.telemetry_timing.store_load = Some((load_ms, load_ok));
         for secret in legacy {
             // A Tauri-era document's plaintext secret is moved into the keychain and dropped
             // from the document by the next save.
@@ -391,7 +429,30 @@ impl State {
 
     /// The same state with an explicit document, path and secret store — the seam every test and
     /// the headless tooling use so a run never touches the developer's own settings or keychain.
-    pub fn with_store(store: Store, path: PathBuf, secrets: Arc<dyn SecretStore>) -> State {
+    pub fn with_store(mut store: Store, path: PathBuf, secrets: Arc<dyn SecretStore>) -> State {
+        // The install id is diagnostics telemetry's only persistent identifier: a random UUID v4
+        // the store owns, generated here if the document predates the key.
+        let install_id = store.ensure_install_id().to_owned();
+        // Diagnostics are off in a headless run (`--snap`, `--tree`, `cargo test`) and when the
+        // user opted out with the environment variable or the Preferences row.
+        let diagnostics = store.diagnostics_enabled()
+            && !meshly_telemetry::opted_out()
+            && !rune::is_headless()
+            && !cfg!(test);
+        // The Worker URL is a document key, not a constant: a build that points at staging says so
+        // in its settings, and the account surfaces only need the endpoint's text. Diagnostics
+        // post to the same origin as the rest of the app — a self-hoster's telemetry must not go
+        // to meshly.link.
+        let endpoint = match store.worker_url.as_deref() {
+            Some(url) if !url.trim().is_empty() => Endpoint::new(url.trim()),
+            _ => Endpoint::default(),
+        };
+        let mut telemetry = Telemetry::new(
+            meshly_telemetry::AppInfo::current(crate::VERSION),
+            TelemetryOptions { enabled: diagnostics, ..TelemetryOptions::default() },
+        )
+        .with_base_url(endpoint.normalized().to_owned());
+        telemetry.install(Some(install_id));
         let locale = i18n::initial_locale(store.locale.as_deref());
         i18n::set_locale(locale);
         i18n::install_labels();
@@ -400,12 +461,6 @@ impl State {
             forms.control_node.text = node.to_owned();
         }
         forms.worker_url.text = store.worker_url.clone().unwrap_or_default();
-        // The Worker URL is a document key, not a constant: a build that points at staging says so
-        // in its settings, and the account surfaces only need the endpoint's text.
-        let endpoint = match store.worker_url.as_deref() {
-            Some(url) if !url.trim().is_empty() => Endpoint::new(url.trim()),
-            _ => Endpoint::default(),
-        };
         State {
             tab: Tab::Overview,
             locale,
@@ -429,6 +484,8 @@ impl State {
             logs: VecDeque::new(),
             system: System::new(),
             updater: Updater::new(crate::VERSION),
+            telemetry,
+            telemetry_timing: TelemetryTiming::default(),
         }
     }
 
@@ -463,6 +520,7 @@ impl State {
     /// Picks a theme from the Preferences control.
     pub fn set_theme(&mut self, theme: Theme) {
         self.store.theme = theme;
+        self.telemetry.usage(usage::PREFS_THEME);
         self.persist();
     }
 
@@ -474,6 +532,7 @@ impl State {
         }
         self.locale = index;
         self.store.locale = Some(i18n::I18N.info().id().to_owned());
+        self.telemetry.usage(usage::PREFS_LOCALE);
         self.persist();
         true
     }
@@ -489,13 +548,34 @@ impl State {
         self.persist();
     }
 
+    /// Whether diagnostics are on right now (the environment opt-out is applied at construction
+    /// and is not overridable from the UI).
+    pub fn diagnostics_enabled(&self) -> bool {
+        self.telemetry.is_enabled()
+    }
+
+    /// The Preferences row "Send crash and error reports". Stored as `Some(false)` only, so a
+    /// document that never touched the row and a document that turned it back on are the same.
+    pub fn set_diagnostics_enabled(&mut self, on: bool) {
+        self.store.diagnostics = if on { None } else { Some(false) };
+        self.telemetry.set_enabled(on);
+        if on {
+            // A session that was off at startup has no `session` event yet; the server needs one
+            // to count this device in the version distribution.
+            self.telemetry.session();
+        }
+        self.persist();
+    }
+
     /// Starts an interactive update check against GitHub Releases.
     pub fn check_updates(&mut self) {
+        self.telemetry.usage(usage::UPDATE_CHECK);
         self.updater.check();
     }
 
     /// Downloads, verifies, and installs the available update.
     pub fn install_update(&mut self) {
+        self.telemetry.usage(usage::UPDATE_INSTALL);
         self.updater.install();
     }
 
@@ -587,6 +667,19 @@ impl State {
 
     /// The switch: writes `enabled-services` and marks the config dirty.
     pub fn set_enabled(&mut self, key: &str, on: bool) {
+        // Resolve the kind from the *merged* row list: a cloud row of kind `ssh` is an ssh
+        // consumer just as a typed one is, and counting it as tcp would skew the counters.
+        let ssh = self
+            .candidates()
+            .iter()
+            .any(|row| row.key == key && row.kind == ServiceKind::Ssh);
+        let usage_key = match (on, ssh) {
+            (true, true) => usage::CONSUMER_ENABLE_SSH,
+            (true, false) => usage::CONSUMER_ENABLE_TCP,
+            (false, true) => usage::CONSUMER_DISABLE_SSH,
+            (false, false) => usage::CONSUMER_DISABLE_TCP,
+        };
+        self.telemetry.usage(usage_key);
         self.store.enabled.insert(key.to_owned(), on);
         self.touch();
     }
@@ -648,6 +741,7 @@ impl State {
         self.forms.direct_service.text.clear();
         self.forms.direct_user.text.clear();
         self.forms.direct_bind.text.clear();
+        self.telemetry.usage(usage::SERVICE_ADD);
         self.notice = None;
         true
     }
@@ -658,6 +752,7 @@ impl State {
             return;
         }
         let row = self.store.direct.remove(index);
+        self.telemetry.usage(usage::SERVICE_REMOVE);
         self.store.enabled.remove(&row.key());
         let reference = secret_reference(SecretScope::Consume, &row.id, &row.service);
         self.secrets.remove(&reference);
@@ -692,6 +787,7 @@ impl State {
         self.forms.static_name.text.clear();
         self.forms.static_dir.text.clear();
         self.forms.static_listing = false;
+        self.telemetry.usage(usage::SERVICE_ADD);
         self.notice = None;
         true
     }
@@ -703,6 +799,7 @@ impl State {
         }
         let row = self.store.statics.remove(index);
         self.public_revealed.remove(&row.name);
+        self.telemetry.usage(usage::SERVICE_REMOVE);
         let reference = secret_reference(SecretScope::Static, "", &row.name);
         self.secrets.remove(&reference);
         self.io.delete_secret(&reference);
@@ -790,6 +887,7 @@ impl State {
         self.forms.ssh_name.text.clear();
         self.forms.ssh_user.text.clear();
         self.forms.ssh_keepalive.text.clear();
+        self.telemetry.usage(usage::SERVICE_ADD);
         self.notice = None;
         true
     }
@@ -800,6 +898,7 @@ impl State {
             return;
         }
         let row = self.store.ssh.remove(index);
+        self.telemetry.usage(usage::SERVICE_REMOVE);
         let reference = secret_reference(SecretScope::Ssh, "", &row.name);
         self.secrets.remove(&reference);
         self.io.delete_secret(&reference);
@@ -822,6 +921,7 @@ impl State {
             return;
         }
         self.pair = PairState::Reading;
+        self.telemetry.usage(usage::PAIR_TEXT);
         self.engine.send(Command::PairText { payload });
     }
 
@@ -830,8 +930,14 @@ impl State {
     pub fn import_pair_image(&mut self, image: PairImage) {
         self.pair = PairState::Reading;
         match image {
-            PairImage::Bytes(png) => self.engine.send(Command::PairImage { png }),
-            PairImage::Path(path) => self.engine.send(Command::PairFile { path }),
+            PairImage::Bytes(png) => {
+                self.telemetry.usage(usage::PAIR_IMAGE);
+                self.engine.send(Command::PairImage { png })
+            }
+            PairImage::Path(path) => {
+                self.telemetry.usage(usage::PAIR_FILE);
+                self.engine.send(Command::PairFile { path })
+            }
         }
     }
 
@@ -949,7 +1055,31 @@ impl State {
     /// field: sign-in happens where the password and the OAuth consent live.
     pub fn start_sign_in(&mut self) {
         self.register_notice = None;
+        self.telemetry.usage(usage::SIGNIN_START);
+        self.telemetry_timing.signin = Some(Instant::now());
         self.net.sign_in();
+    }
+
+    /// Starts the engine and starts the `engine.start` stopwatch. Every caller (the Apply button,
+    /// the tray, the Overview card) goes through these two so the duration is measured once.
+    pub fn start_engine(&mut self) {
+        self.telemetry.usage(usage::ENGINE_START);
+        self.telemetry_timing.engine_start = Some(Instant::now());
+        self.engine.start();
+    }
+
+    /// Stops the engine.
+    pub fn stop_engine(&mut self) {
+        self.telemetry.usage(usage::ENGINE_STOP);
+        self.telemetry_timing.engine_start = None;
+        self.engine.stop();
+    }
+
+    /// Applies the document's service tables and starts the engine: Apply & Start.
+    pub fn apply_and_start(&mut self) {
+        self.apply();
+        self.telemetry.usage(usage::ENGINE_START);
+        self.telemetry_timing.engine_start = Some(Instant::now());
     }
 
     /// Abandons a handoff that is waiting for the browser.
@@ -970,6 +1100,8 @@ impl State {
         self.register_notice = None;
         self.entitlement_requested_for = None;
         self.clear_entitlement();
+        self.telemetry.usage(usage::SIGNOUT);
+        self.telemetry_timing.signin = None;
         self.net.sign_out();
     }
 
@@ -1083,6 +1215,172 @@ impl State {
         changed
     }
 
+    // --- Diagnostics telemetry ----------------------------------------------------------------
+
+    /// Turns the frame-to-frame transitions `poll` has just observed into telemetry events.
+    ///
+    /// This is the whole wiring: `crates/engine` is untouched, and every duration is read off a
+    /// timestamp the engine already publishes or an `Instant` this state took when it queued the
+    /// command. Nothing here blocks, awaits or allocates an identifier — a detail string is the
+    /// only free text, and the telemetry crate scrubs it before it is queued.
+    pub fn sync_telemetry(
+        &mut self,
+        phase_before: &Phase,
+        control_before: ControlPhase,
+        signin_before: &SignInPhase,
+    ) -> bool {
+        if !self.telemetry.is_enabled() {
+            self.telemetry_timing = TelemetryTiming::default();
+            return false;
+        }
+
+        // `store.load`, deferred from `State::new` so the session event goes out first.
+        if let Some((ms, ok)) = self.telemetry_timing.store_load.take() {
+            self.telemetry.timing(Timing::StoreLoad, ms, ok, None);
+        }
+
+        // `engine.start`: from the app's Start (or Apply & Start) to the engine being up.
+        if let Some(started) = self.telemetry_timing.engine_start {
+            match self.engine.phase().clone() {
+                Phase::Running { .. } => {
+                    self.telemetry.timing(Timing::EngineStart, elapsed_ms(started), true, None);
+                    self.telemetry_timing.engine_start = None;
+                }
+                Phase::Failed(message) => {
+                    self.telemetry.timing(Timing::EngineStart, elapsed_ms(started), false, None);
+                    // No detail: `meshly-core`'s prose can carry a service name.
+                    self.telemetry.error(ErrorSrc::EngineControl, control_code(&message), String::new());
+                    self.telemetry_timing.engine_start = None;
+                }
+                _ => {}
+            }
+        }
+
+        // `control.register`: the first Registering snapshot to the first Registered one.
+        let control_now = self.engine.status().control.phase;
+        if control_now != control_before {
+            match control_now {
+                ControlPhase::Registering => {
+                    self.telemetry_timing
+                        .control_register
+                        .get_or_insert_with(Instant::now);
+                }
+                ControlPhase::Registered => {
+                    if let Some(started) = self.telemetry_timing.control_register.take() {
+                        self.telemetry.timing(Timing::ControlRegister, elapsed_ms(started), true, None);
+                    }
+                }
+                ControlPhase::Reconnecting => {
+                    self.telemetry_timing.control_register = None;
+                    // `last_error` is meshly-core's own prose, which names services. The code is
+                    // the whole signal for an engine error; no free text goes out.
+                    self.telemetry.error(ErrorSrc::EngineControl, ErrorCode::Reconnecting, String::new());
+                }
+                _ => {}
+            }
+        }
+
+        // `consumer.dial`: the engine publishes both timestamps, so the duration is its own.
+        for (service, row) in &self.engine.status().consumers {
+            if let Some(success) = row.last_success_at_ms
+                && self.telemetry_timing.dial_seen.get(service) != Some(&success)
+            {
+                self.telemetry_timing.dial_seen.insert(service.clone(), success);
+                if let Some(attempt) = row.last_attempt_at_ms
+                    && success >= attempt
+                {
+                    let via = match row.transport {
+                        Some(meshly_engine::Transport::Direct) => Some(Via::Direct),
+                        Some(meshly_engine::Transport::Relay) => Some(Via::Relay),
+                        None => None,
+                    };
+                    let ms = u64::try_from(success - attempt).unwrap_or(u64::MAX);
+                    self.telemetry.timing(Timing::ConsumerDial, ms, true, via);
+                }
+            }
+            if row.phase == ConsumerPhase::Failed {
+                if self.telemetry_timing.failed_consumers.insert(service.clone()) {
+                    let detail = row.last_error.clone().unwrap_or_default();
+                    // The message picks the code; it is never sent (a service name lives in it).
+                    self.telemetry.error(
+                        ErrorSrc::EngineConsumer,
+                        consumer_code(&detail),
+                        String::new(),
+                    );
+                }
+            } else {
+                self.telemetry_timing.failed_consumers.remove(service);
+            }
+        }
+
+        // `signin.handoff`: the loopback round-trip, from Sign in to a session (or a failure).
+        let signin_now = self.net.sign_in_phase().clone();
+        if &signin_now != signin_before {
+            match &signin_now {
+                SignInPhase::Failed(reason) => {
+                    if let Some(started) = self.telemetry_timing.signin.take() {
+                        self.telemetry.timing(Timing::SigninHandoff, elapsed_ms(started), false, None);
+                        self.telemetry.usage(usage::SIGNIN_FAIL);
+                    }
+                    let code = if reason.to_ascii_lowercase().contains("unauthor")
+                        || reason.contains("401")
+                    {
+                        ErrorCode::Unauthorized
+                    } else {
+                        ErrorCode::Transport
+                    };
+                    self.telemetry.error(ErrorSrc::Net, code, reason.clone());
+                }
+                SignInPhase::Idle if self.net.session().signed_in() => {
+                    if let Some(started) = self.telemetry_timing.signin.take() {
+                        self.telemetry.timing(Timing::SigninHandoff, elapsed_ms(started), true, None);
+                        self.telemetry.usage(usage::SIGNIN_OK);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // An ordinary API failure (`meshly-net`'s own message), once per distinct message.
+        if let Some(error) = self.net.error() {
+            let message = error.to_string();
+            if self.telemetry_timing.last_net_error.as_deref() != Some(message.as_str()) {
+                let code = match error {
+                    ApiError::Unauthorized => ErrorCode::Unauthorized,
+                    ApiError::Status(_) => ErrorCode::HttpStatus,
+                    ApiError::Refused { .. } => ErrorCode::Refused,
+                    ApiError::Transport(_) => ErrorCode::Transport,
+                    ApiError::Decode(_) => ErrorCode::Decode,
+                };
+                self.telemetry.error(ErrorSrc::Net, code, message.clone());
+                self.telemetry_timing.last_net_error = Some(message);
+            }
+        } else {
+            self.telemetry_timing.last_net_error = None;
+        }
+
+        // The updater's phase is a mirror, so a failure is reported when its message changes.
+        if let meshly_updater::UpdatePhase::Failed { message, .. } = self.updater.phase() {
+            if self.telemetry_timing.last_updater_error.as_deref() != Some(message.as_str()) {
+                self.telemetry.error(ErrorSrc::Updater, updater_code(message), message.clone());
+                self.telemetry_timing.last_updater_error = Some(message.clone());
+            }
+        } else {
+            self.telemetry_timing.last_updater_error = None;
+        }
+
+        // The engine's phase being `Failed` is an error too; `phase_before` keeps it to the
+        // transition, the same rule the notification uses.
+        if matches!(self.engine.phase(), Phase::Failed(_)) && !matches!(phase_before, Phase::Failed(_)) {
+            if let Phase::Failed(message) = self.engine.phase() {
+                // Code only, again: `Phase::Failed` is meshly-core's prose.
+                self.telemetry.error(ErrorSrc::EngineControl, control_code(message), String::new());
+            }
+        }
+        // Nothing here changes a pixel: the log pane gets a line only when a batch is dropped.
+        false
+    }
+
     // --- Worker URL (Preferences) -------------------------------------------------------------
 
     /// The origin this build talks to, as the Worker URL row shows it: the stored override or the
@@ -1120,6 +1418,8 @@ impl State {
         self.forms.worker_url.text = self.store.worker_url.clone().unwrap_or_default();
         self.entitlement_requested_for = None;
         self.clear_entitlement();
+        // Diagnostics follow the same origin as the client, starting with this batch.
+        self.telemetry.set_base_url(endpoint.normalized().to_owned());
         self.net.set_endpoint(endpoint);
         self.worker = WorkerUrlState::Saved;
         self.persist();
@@ -1132,6 +1432,7 @@ impl State {
         self.forms.worker_url.text.clear();
         self.entitlement_requested_for = None;
         self.clear_entitlement();
+        self.telemetry.set_base_url(Endpoint::default().normalized().to_owned());
         self.net.set_endpoint(Endpoint::default());
         self.worker = WorkerUrlState::Reset;
         self.persist();
@@ -1403,6 +1704,75 @@ impl State {
     }
 }
 
+
+/// Milliseconds between an `Instant` this state took and now.
+fn elapsed_ms(from: Instant) -> u64 {
+    u64::try_from(Instant::now().saturating_duration_since(from).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The closed-set code for an engine/control failure, from its message. Conservative: an
+/// unrecognised message is `unknown`, never a guess that would skew a real code's count.
+fn control_code(message: &str) -> ErrorCode {
+    let text = message.to_ascii_lowercase();
+    if text.contains("register") {
+        ErrorCode::RegisterFailed
+    } else if text.contains("heartbeat") {
+        ErrorCode::HeartbeatTimeout
+    } else if text.contains("reconnect") {
+        ErrorCode::Reconnecting
+    } else {
+        ErrorCode::Unknown
+    }
+}
+
+/// The closed-set code for a consumer failure, from the engine's own message.
+fn consumer_code(message: &str) -> ErrorCode {
+    let text = message.to_ascii_lowercase();
+    if text.contains("timed out") || text.contains("timeout") {
+        ErrorCode::DialTimeout
+    } else if text.contains("auth") || text.contains("secret") || text.contains("forbidden") {
+        ErrorCode::AuthRejected
+    } else if text.contains("bind") || text.contains("address in use") {
+        ErrorCode::BindFailed
+    } else if text.contains("unreachable")
+        || text.contains("no route")
+        || text.contains("not found")
+        || text.contains("refused")
+    {
+        ErrorCode::ProviderUnreachable
+    } else {
+        ErrorCode::Unknown
+    }
+}
+
+/// The closed-set code for a store failure, from the message the worker produced.
+fn store_error_code(message: &str) -> ErrorCode {
+    let text = message.to_ascii_lowercase();
+    if text.contains("keychain") {
+        ErrorCode::Keychain
+    } else if text.contains("not valid json") || text.contains("corrupt") {
+        ErrorCode::CorruptDocument
+    } else {
+        ErrorCode::Io
+    }
+}
+
+/// The closed-set code for an updater failure, from the message the phase carries.
+fn updater_code(message: &str) -> ErrorCode {
+    let text = message.to_ascii_lowercase();
+    if text.contains("verification") || text.contains("sha-256") || text.contains("signature") {
+        ErrorCode::Security
+    } else if text.contains("metadata") || text.contains("manifest") || text.contains("json") {
+        ErrorCode::Manifest
+    } else if text.contains("http") || text.contains("answered") {
+        ErrorCode::Status
+    } else if text.contains("install") || text.contains("replace") || text.contains("write") {
+        ErrorCode::Install
+    } else {
+        ErrorCode::Transport
+    }
+}
+
 /// The log pane's level column. Not localized: a log line is verbatim, and so is the level a
 /// reader greps for.
 pub fn level_label(level: LogLevel) -> &'static str {
@@ -1501,6 +1871,12 @@ pub fn setup(state: &mut State, waker: Waker) {
     state.io.attach(waker.clone());
     state.net.attach(waker.clone());
     state.updater.attach(waker.clone());
+    state.telemetry.attach(waker.clone());
+    // One `session` event per process start (the server counts devices, not sessions: it
+    // deduplicates by `install`). Sent after the install id, so the two stay in queue order.
+    if state.telemetry.is_enabled() {
+        state.telemetry.session();
+    }
     // The tray is put up here, on the frame thread, because that is where macOS wants a status
     // item; the login item is read on a task thread and answers through `poll`.
     state.system.attach(waker);
@@ -1532,6 +1908,9 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         Phase::Failed(message) => Some(message.clone()),
         _ => None,
     };
+    let phase_before = state.engine.phase().clone();
+    let control_before = state.engine.status().control.phase;
+    let signin_before = state.net.sign_in_phase().clone();
     let mut changed = state.engine.poll();
     notify_transitions(state, &before, failed_before.as_deref());
     let lines = state.engine.take_logs();
@@ -1545,6 +1924,17 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         changed |= state.apply_pair_report(outcome);
     }
     changed |= state.sync_net();
+    changed |= state.sync_telemetry(&phase_before, control_before, &signin_before);
+    for event in state.telemetry.poll() {
+        match event {
+            // Diagnostics never open a dialog: a dropped batch is one line in the log pane.
+            TelemetryEvent::FlushFailed(reason) => {
+                state.push_logs([(LogLevel::Warn, format!("meshly_telemetry: dropped a batch: {reason}"))]);
+                changed = true;
+            }
+            TelemetryEvent::Flushed { .. } => {}
+        }
+    }
     for event in state.io.poll() {
         match event {
             StoreEvent::Secret { reference, secret } => {
@@ -1560,6 +1950,8 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             }
             StoreEvent::Saved => {}
             StoreEvent::Failed(message) => {
+                let code = store_error_code(&message);
+                state.telemetry.error(ErrorSrc::Store, code, message.clone());
                 state.notice = Some(message);
                 changed = true;
             }
@@ -1577,9 +1969,12 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     if let Some(target) = state.updater.take_relaunch() {
         // Stop the in-process engine before exiting so endpoints close cleanly, then hand off to
         // the detached relaunch helper that waits for our PID (releasing `single_instance`).
-        state.engine.stop();
+        state.stop_engine();
         match meshly_updater::spawn_relaunch(&target, std::process::id()) {
-            Ok(()) => tx.quit(),
+            Ok(()) => {
+                state.telemetry.shutdown();
+                tx.quit()
+            }
             Err(error) => {
                 state
                     .updater
@@ -1592,9 +1987,14 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         match action {
             // Called from `poll`, which runs on the frame thread — where AppKit wants it.
             TrayAction::Open => rune_notify::bring_to_front(),
-            TrayAction::Start => state.engine.start(),
-            TrayAction::Stop => state.engine.stop(),
-            TrayAction::Quit => tx.quit(),
+            TrayAction::Start => state.start_engine(),
+            TrayAction::Stop => state.stop_engine(),
+            TrayAction::Quit => {
+                // Quitting is the last chance to send the usage accumulator (no 5-minute timer
+                // has necessarily fired): a best-effort flush, never a wait on the frame thread.
+                state.telemetry.shutdown();
+                tx.quit()
+            }
         }
         changed = true;
     }
@@ -1674,7 +2074,7 @@ fn overview(s: &mut State) {
     // Preferences section supplied one, so nothing dials and the card's content is the NodeID.
     // The wait is what makes a snapshot of this scene deterministic: `--snap`/`--tree` capture
     // frame 0, before an async read could land.
-    s.engine.start();
+    s.start_engine();
     s.engine.wait_settled(ENGINE_SETTLE);
 }
 
@@ -1845,7 +2245,7 @@ fn account_preview(s: &mut State) {
         },
     ]));
     s.sync_net();
-    s.engine.start();
+    s.start_engine();
     s.engine.wait_settled(ENGINE_SETTLE);
 }
 

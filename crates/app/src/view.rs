@@ -843,7 +843,7 @@ fn apply_bar(s: &State, k: &Kit) -> El {
                 Button::new(t!("services.apply.button"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State| s.apply())
+                    .on_press(|s: &mut State| s.apply_and_start())
                     .build(k)
                     .key("services-apply"),
             )
@@ -2652,6 +2652,16 @@ fn about_section(s: &State, k: &Kit) -> Vec<El> {
         .build(k)
         .key("update-auto");
 
+    let diagnostics_switch = Switch::new(s.diagnostics_enabled())
+        .label(t!("preferences.diagnostics.label"))
+        .hide_label()
+        .on_toggle(|s: &mut State| {
+            let next = !s.diagnostics_enabled();
+            s.set_diagnostics_enabled(next);
+        })
+        .build(k)
+        .key("diagnostics-toggle");
+
     let mut out = vec![
         text(t!("preferences.about.title"))
             .font(meshly_theme::SECTION_TITLE)
@@ -2674,6 +2684,14 @@ fn about_section(s: &State, k: &Kit) -> Vec<El> {
             t!("preferences.update.auto.label"),
             t!("preferences.update.auto.help"),
             auto_switch,
+            k,
+        ),
+        // Diagnostics: anonymous crash and error reports. The row is the persisted opt-out; the
+        // `MESHLY_DIAGNOSTICS=0` environment variable is the startup one.
+        setting_row(
+            t!("preferences.diagnostics.label"),
+            t!("preferences.diagnostics.help"),
+            diagnostics_switch,
             k,
         ),
         text(update_status_line(s))
@@ -2902,9 +2920,9 @@ fn engine_control(s: &State, k: &Kit) -> El {
         .disabled(matches!(s.engine.phase(), Phase::Stopping))
         .on_press(|s: &mut State| {
             if s.engine.is_running() {
-                s.engine.stop();
+                s.stop_engine();
             } else {
-                s.engine.start();
+                s.start_engine();
             }
         })
         .build(k)

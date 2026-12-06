@@ -65,8 +65,16 @@ impl Worker {
 
     pub(crate) fn handle(&mut self, command: Command) {
         match command {
-            Command::Check { silent } => self.check(silent),
-            Command::Install(info) => self.install(*info),
+            Command::Check { silent } => {
+                let started = Instant::now();
+                let ok = self.check(silent);
+                report(meshly_telemetry::kinds::Timing::UpdateCheck, started, ok);
+            }
+            Command::Install(info) => {
+                let started = Instant::now();
+                let ok = self.install(*info);
+                report(meshly_telemetry::kinds::Timing::UpdateInstall, started, ok);
+            }
         }
     }
 
@@ -84,7 +92,7 @@ impl Worker {
         Ok(self.runtime.as_ref().expect("runtime ensured above"))
     }
 
-    fn check(&mut self, silent: bool) {
+    fn check(&mut self, silent: bool) -> bool {
         if !silent {
             self.emit(Event::Phase(UpdatePhase::Checking));
         }
@@ -93,7 +101,7 @@ impl Worker {
             Ok(url) => url,
             Err(error) => {
                 self.emit(Event::CheckFailed { error, silent });
-                return;
+                return false;
             }
         };
 
@@ -107,7 +115,7 @@ impl Worker {
             Ok(manifest) => manifest,
             Err(error) => {
                 self.emit(Event::CheckFailed { error, silent });
-                return;
+                return false;
             }
         };
 
@@ -115,7 +123,7 @@ impl Worker {
             Ok(newer) => newer,
             Err(error) => {
                 self.emit(Event::CheckFailed { error, silent });
-                return;
+                return false;
             }
         };
 
@@ -124,7 +132,7 @@ impl Worker {
                 version: self.current_version.clone(),
                 silent,
             });
-            return;
+            return false;
         }
 
         let platform = self
@@ -143,7 +151,7 @@ impl Worker {
                 Some(asset) => {
                     if let Err(error) = validate_url(&asset.url, self.feed.allow_insecure_local) {
                         self.emit(Event::CheckFailed { error, silent });
-                        return;
+                        return false;
                     }
                     if let Err(error) = verify_asset_signature(
                         self.feed.public_key_hex.as_deref(),
@@ -152,7 +160,7 @@ impl Worker {
                         &asset,
                     ) {
                         self.emit(Event::CheckFailed { error, silent });
-                        return;
+                        return false;
                     }
                     let target = self
                         .target_override
@@ -185,31 +193,32 @@ impl Worker {
             target,
         };
         self.emit(Event::Available { info, silent });
+        true
     }
 
-    fn install(&mut self, info: UpdateInfo) {
+    fn install(&mut self, info: UpdateInfo) -> bool {
         let Some(asset) = info.asset.clone() else {
             self.emit(Event::InstallFailed(UpdateError::Install(
                 "no downloadable package for this platform".to_owned(),
             )));
-            return;
+            return false;
         };
         let Some(platform) = info.platform.clone() else {
             self.emit(Event::InstallFailed(UpdateError::Install(
                 "unsupported platform".to_owned(),
             )));
-            return;
+            return false;
         };
         if !info.target.is_installable() {
             self.emit(Event::InstallFailed(UpdateError::Install(
                 "this installation cannot be replaced automatically".to_owned(),
             )));
-            return;
+            return false;
         }
 
         if let Err(error) = validate_url(&asset.url, self.feed.allow_insecure_local) {
             self.emit(Event::InstallFailed(error));
-            return;
+            return false;
         }
         if let Err(error) = verify_asset_signature(
             self.feed.public_key_hex.as_deref(),
@@ -218,13 +227,13 @@ impl Worker {
             &asset,
         ) {
             self.emit(Event::InstallFailed(error));
-            return;
+            return false;
         }
         let expected_sha256 = match normalize_sha256(&asset.sha256) {
             Ok(hash) => hash,
             Err(error) => {
                 self.emit(Event::InstallFailed(error));
-                return;
+                return false;
             }
         };
 
@@ -234,7 +243,7 @@ impl Worker {
                 self.emit(Event::InstallFailed(UpdateError::Install(format!(
                     "cannot create temporary download file: {error}"
                 ))));
-                return;
+                return false;
             }
         };
 
@@ -279,7 +288,7 @@ impl Worker {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.emit(Event::InstallFailed(error));
-                return;
+                return false;
             }
         };
 
@@ -293,13 +302,13 @@ impl Worker {
             self.emit(Event::InstallFailed(UpdateError::Security(format!(
                 "downloaded size mismatch: expected {expected_len} bytes, got {bytes_written}"
             ))));
-            return;
+            return false;
         }
         if actual_sha256 != expected_sha256 {
             self.emit(Event::InstallFailed(UpdateError::Security(format!(
                 "SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
             ))));
-            return;
+            return false;
         }
 
         self.emit(Event::Phase(UpdatePhase::Installing {
@@ -313,13 +322,14 @@ impl Worker {
             self.verify_codesign,
         ) {
             self.emit(Event::InstallFailed(error));
-            return;
+            return false;
         }
 
         self.emit(Event::ReadyToRelaunch {
             version: info.version,
             target: info.target,
         });
+        true
     }
 }
 
@@ -430,4 +440,11 @@ async fn download_and_hash(
 
     let digest = hex::encode(hasher.finalize());
     Ok((temp_file, digest, downloaded))
+}
+
+/// Reports one duration through `meshly-telemetry`; a no-op when diagnostics are off or no
+/// telemetry worker is running (tests, headless tooling).
+fn report(name: meshly_telemetry::kinds::Timing, started: Instant, ok: bool) {
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    meshly_telemetry::record_timing(name, ms, ok, None);
 }

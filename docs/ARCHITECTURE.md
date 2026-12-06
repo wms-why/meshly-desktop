@@ -324,3 +324,39 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   `System::poll` names the window on its first frame (when the app's own window is the only one) and
   installs the tray one frame later, retrying once and then choosing the tray over the nicety.
   Measured both ways: 38×33 with the tray first, 1000×680 after.
+
+## Diagnostics telemetry
+
+`crates/telemetry` (`meshly-telemetry`) is a fourth `rune::task::serve` worker next to the engine,
+the store and `net`: its own thread (`meshly-telemetry`), its own tokio runtime, `Command` in,
+`Event` out through the Rune waker, drained in `app`'s `poll`. `State` holds the handle; no view
+touches it and nothing in it ever blocks or awaits on the frame thread.
+
+- **It has no session and no cookie jar.** The crate builds its own `reqwest::Client` with the
+  `cookies` feature deliberately *not* enabled, so diagnostics cannot pick up the meshly.link
+  session `net` owns. Requests are `POST {base}/api/telemetry` with a JSON body and nothing else.
+- **What it sends.** Five event kinds only: `session` (once per process start), `panic` (scrubbed),
+  `error` (a closed `(src, code)` pair with a count), `timing` (a closed set of named durations)
+  and `usage` (counts for a closed set of feature keys, with no timestamps). Batching: 20 events or
+  30 s, one request in flight, 5 s timeout; a failed batch is dropped and counted, never spooled.
+- **The store owns the `install` id.** A random UUID v4 (`install-id` in the JSON document,
+  generated on load for a document that predates the key) is the only persistent identifier in the
+  system, and it exists so the server can count devices rather than sessions. It is never derived
+  from the NodeID, the identity key, the machine or the account. The telemetry crate only receives
+  the string; it owns no filesystem access.
+- **The panic hook is synchronous within two seconds.** `main` installs it once: it chains the
+  previous hook (the message still reaches stderr), scrubs `msg` + `basename:line`, and waits up to
+  2 s for one flush, because a panicking process may die before an async batch would land.
+- **Opt-out is two switches.** `MESHLY_DIAGNOSTICS=0` (also `off`/`false`) at startup, plus the
+  Preferences row (“Send crash and error reports”) stored as `diagnostics` in the document. Off
+  clears the queue and stops every request, so even `install` is not sent. Headless runs
+  (`--snap`, `--tree`, `cargo test`) are off by construction.
+- **Red lines.** No NodeID, service name, `shared_secret`, group token, pairing payload, account or
+  user id, e-mail, IP address, port, absolute path, file contents or tunnel traffic, in any field.
+  Every free-text field goes through `scrub` before it is queued; usage keys are compile-time
+  constants and anything else is dropped client-side. `crates/engine` is untouched: the durations
+  come from timestamps the engine already publishes plus `Instant`s `State` takes when it queues a
+  command.
+- **Failures are silent.** A dropped batch is one log-pane line at most — never a dialog, never a
+  blocked frame. The updater and store workers report their own durations through the crate's
+  process-wide helpers (`record_timing` / `record_error`), so they need no handle on `State`.

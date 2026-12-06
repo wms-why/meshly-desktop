@@ -13,3 +13,9 @@ serde_json = "1"
 # `rune::credentials` (the OS keychain) and `rune::task::serve` / `rune::Waker` (the worker that
 # keeps every file and keychain call off the frame thread).
 rune = { workspace = true }
+# `uuid` (feature `v4`) is the install id: a random UUID v4, already in the graph through
+# `Cargo.lock`; the `v4` feature adds `getrandom`, which is already present via `rand`/`iroh`.
+uuid = { version = "1", features = ["v4"] }
+# Diagnostics durations (`store.load` / `store.save`) are reported through this crate's
+# process-wide helpers, so a save on the worker thread needs no handle on the app's `State`.
+meshly-telemetry = { workspace = true }

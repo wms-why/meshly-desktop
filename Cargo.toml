@@ -11,7 +11,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/engine", "crates/net", "crates/store", "crates/theme", "crates/updater"]
+members = ["crates/app", "crates/engine", "crates/net", "crates/store", "crates/telemetry", "crates/theme", "crates/updater"]
 
 [workspace.package]
 version = "0.1.0"
@@ -35,6 +35,7 @@ meshly-app = { path = "crates/app" }
 meshly-engine = { path = "crates/engine" }
 meshly-net = { path = "crates/net" }
 meshly-store = { path = "crates/store" }
+meshly-telemetry = { path = "crates/telemetry" }
 meshly-theme = { path = "crates/theme" }
 meshly-updater = { path = "crates/updater" }
 
