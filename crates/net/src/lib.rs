@@ -64,6 +64,32 @@ impl Default for Endpoint {
     }
 }
 
+/// Why a typed Worker URL was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointError {
+    /// Nothing but whitespace.
+    Empty,
+    /// Not a URL, or a URL without a host (`meshly.link` is not one: it has no scheme).
+    MissingHost,
+    /// A scheme other than `http` or `https`.
+    Scheme,
+    /// A query or a fragment, which a base URL cannot carry.
+    NotAnOrigin,
+}
+
+impl fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EndpointError::Empty => f.write_str("the address is empty"),
+            EndpointError::MissingHost => f.write_str("the address has no host"),
+            EndpointError::Scheme => f.write_str("the address must start with http:// or https://"),
+            EndpointError::NotAnOrigin => f.write_str("the address must not carry a query or a fragment"),
+        }
+    }
+}
+
+impl std::error::Error for EndpointError {}
+
 impl Endpoint {
     /// An endpoint for `base`, with a trailing slash removed so joins are single-slashed.
     pub fn new(base: impl Into<String>) -> Endpoint {
@@ -72,6 +98,35 @@ impl Endpoint {
             base.pop();
         }
         Endpoint { base }
+    }
+
+    /// The endpoint a typed Worker URL names, or why it is not one.
+    ///
+    /// The Preferences field takes what a person would paste (`https://staging.meshly.link`), so a
+    /// missing scheme is reported rather than guessed: `http` on the wrong deployment would send a
+    /// session cookie in the clear.
+    pub fn try_new(base: &str) -> Result<Endpoint, EndpointError> {
+        let trimmed = base.trim();
+        if trimmed.is_empty() {
+            return Err(EndpointError::Empty);
+        }
+        let url = reqwest::Url::parse(trimmed).map_err(|_| EndpointError::MissingHost)?;
+        match url.scheme() {
+            "http" | "https" => {}
+            _ => return Err(EndpointError::Scheme),
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            return Err(EndpointError::MissingHost);
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(EndpointError::NotAnOrigin);
+        }
+        Ok(Endpoint::new(trimmed))
+    }
+
+    /// Whether this endpoint is the build's default, so a store can drop the override.
+    pub fn is_default(&self) -> bool {
+        self.normalized() == Endpoint::default().normalized()
     }
 
     /// `base` without a trailing slash, ready to join an API path.
@@ -396,7 +451,13 @@ impl Client {
         self.session = Session::SignedOut;
         self.services.clear();
         self.devices.clear();
-        self.send(Command::SetEndpoint(endpoint));
+        // A client that has never talked to the network holds no jar and no session, so there is
+        // nothing to drop: the new endpoint is simply the one the first command will use. (The app
+        // can only hold a persisted cookie if the thread ran — restoring it is the first thing a
+        // launch with a cookie does — so "no thread" really does mean "nothing stored here".)
+        if self.link.is_some() {
+            self.send(Command::SetEndpoint(endpoint));
+        }
     }
 
     /// Hands back the persisted cookie and asks for a probe, which is how a launch restores a
@@ -557,6 +618,21 @@ mod tests {
         let mut client = Client::new(Endpoint::default());
         assert!(!client.session().signed_in());
         assert!(!client.poll(), "a client without a thread has nothing to drain");
+    }
+
+    #[test]
+    fn a_typed_worker_url_is_a_checked_origin() {
+        assert_eq!(Endpoint::try_new("https://meshly.link"), Ok(Endpoint::default()));
+        assert_eq!(
+            Endpoint::try_new("  https://staging.meshly.link/ ").map(|e| e.normalized().to_owned()),
+            Ok("https://staging.meshly.link".to_owned())
+        );
+        assert!(Endpoint::default().is_default());
+        assert!(!Endpoint::new("https://staging.meshly.link").is_default());
+        assert_eq!(Endpoint::try_new("   "), Err(EndpointError::Empty));
+        assert_eq!(Endpoint::try_new("meshly.link"), Err(EndpointError::MissingHost));
+        assert_eq!(Endpoint::try_new("ftp://meshly.link"), Err(EndpointError::Scheme));
+        assert_eq!(Endpoint::try_new("https://meshly.link/?x=1"), Err(EndpointError::NotAnOrigin));
     }
 
     #[test]

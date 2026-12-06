@@ -26,21 +26,21 @@
 //! identity in `std::env::temp_dir()` (`identity_path`).
 
 use serde_json::Value;
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use meshly_engine::{
-    BuiltTables, ConsumerPhase, ConsumerStatus, EngineConfig, EngineEvent, EngineStatus, PairOutcome,
+    BuiltTables, ConsumerPhase, ConsumerStatus, EngineConfig, EngineEvent, EngineStatus, LogLevel, PairOutcome,
     PairedService, Phase, Transport,
 };
 use meshly_net::{Account, Device, Event, ServiceRow, Session, SignInPhase};
 use meshly_store::{MemorySecrets, SecretStore, Store};
 
 use crate::i18n::{self, lock_locale, t};
-use crate::state::{PairState, RowSource, State, Tab, session_reference};
+use crate::state::{PairState, RowSource, State, Tab, WorkerUrlState, session_reference};
 use crate::view;
 
 const SIZE: (f32, f32) = (1000.0, 680.0);
@@ -728,7 +728,8 @@ fn a_live_consumer_status_is_drawn_from_the_engine_snapshot() {
 #[test]
 fn the_control_plane_section_saves_and_clears() {
     let _guard = lock_locale();
-    let mut rt = app_runtime();
+    // Preferences is a long page: the control plane sits below the Connection block now.
+    let mut rt = app_runtime_sized(TALL);
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
     assert_eq!(
@@ -1242,7 +1243,11 @@ fn the_account_block_switches_between_signed_out_and_signed_in() {
     assert!(node(&tree, "preferences-account").is_some());
     assert!(has_label(&tree, "Not signed in"));
     assert!(node(&tree, "account-sign-in").is_some());
-    assert!(has_label(&tree, "Server: https://meshly.link"));
+    assert_eq!(
+        node(&tree, "worker-state").and_then(|n| n.label.as_deref()),
+        Some("In effect: https://meshly.link"),
+        "the Connection row names the origin this build talks to"
+    );
 
     signed_in(&mut rt, Vec::new(), Vec::new());
     let tree = nodes(&mut rt);
@@ -1268,4 +1273,190 @@ fn the_devices_page_renders_from_the_chinese_catalog() {
     let tree = nodes(&mut rt);
     assert!(has_label(&tree, "登录后查看你的设备"), "{:?}", labels(&tree));
     assert!(has_label(&tree, "登录…"));
+}
+
+
+/// The Worker URL row is a real control over the client's origin: a good address is stored in the
+/// document and points the client at it, a bad one changes neither, and "Use default" drops the
+/// override rather than storing the default.
+#[test]
+fn the_worker_url_row_saves_refuses_and_resets() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+
+    fill(&mut rt, "worker-url", "https://Staging.meshly.link/");
+    click(&mut rt, "worker-save");
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        assert_eq!(s.store.worker_url.as_deref(), Some("https://Staging.meshly.link"));
+        assert_eq!(s.net.endpoint().normalized(), "https://Staging.meshly.link");
+        assert_eq!(s.worker, WorkerUrlState::Saved);
+        assert_eq!(s.worker_origin(), "https://Staging.meshly.link");
+    });
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "worker-state").and_then(|n| n.label.as_deref()),
+        Some("Saved. Requests now go to https://Staging.meshly.link.")
+    );
+
+    // A typo is refused, and the client keeps talking to the origin that worked. (The field is
+    // replaced wholesale: `fill` pastes at the caret, which would only append.)
+    rt.update(|s, _| s.forms.worker_url.text = "staging.meshly.link".to_owned());
+    click(&mut rt, "worker-save");
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        assert_eq!(s.worker, WorkerUrlState::Invalid(meshly_net::EndpointError::MissingHost));
+        assert_eq!(s.store.worker_url.as_deref(), Some("https://Staging.meshly.link"));
+        assert_eq!(s.net.endpoint().normalized(), "https://Staging.meshly.link");
+    });
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "worker-state").and_then(|n| n.label.as_deref()),
+        Some("Not saved. That is not a URL with a host, for example https://meshly.link.")
+    );
+
+    click(&mut rt, "worker-reset");
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        assert_eq!(s.store.worker_url, None, "the default is the absence of an override");
+        assert_eq!(s.net.endpoint(), &meshly_net::Endpoint::default());
+        assert_eq!(s.forms.worker_url.text, "");
+        assert_eq!(s.worker, WorkerUrlState::Reset);
+    });
+
+    // The document on disk is what the next launch reads.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(store_path()).is_ok_and(|d| d.contains("worker-url") || d.contains("theme")) {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the document was never written");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let document = std::fs::read_to_string(store_path()).expect("the settings document");
+    assert!(!document.contains("Staging.meshly.link"), "the reset dropped the override: {document}");
+}
+
+/// The log pane shows what the engine logged, newest last: `poll` drains the engine's lines into a
+/// capped ring, copy hands over the whole tail (level column included), and clear empties it.
+#[test]
+fn the_log_pane_keeps_the_tail_and_copies_it() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+
+    // The empty state says where lines will come from.
+    assert!(node(&nodes(&mut rt), "logs-empty").is_some());
+
+    // The engine's own events, applied the way `poll` applies them.
+    rt.update(|s, _| {
+        s.engine.apply(EngineEvent::Log {
+            level: LogLevel::Info,
+            line: "meshly_engine: identity loaded: 0123".to_owned(),
+        });
+        s.engine.apply(EngineEvent::Log {
+            level: LogLevel::Warn,
+            line: "meshly_core_client::consume: shell dial failed".to_owned(),
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "logs-empty").is_none(), "the empty state gives way to the lines");
+    assert!(has_label(&tree, "INFO  meshly_engine: identity loaded: 0123"), "{:?}", labels(&tree));
+    assert!(has_label(&tree, "WARN  meshly_core_client::consume: shell dial failed"));
+
+    // Copy hands over every line, one per row, with the level in a column of its own.
+    rt.use_clipboard(board());
+    click(&mut rt, "logs-copy");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        board().text().map(|text| text.to_string()),
+        Some(
+            "INFO  meshly_engine: identity loaded: 0123\nWARN  meshly_core_client::consume: shell dial failed\n"
+                .to_owned()
+        )
+    );
+
+    // A burst past the cap keeps the newest lines and drops the oldest.
+    rt.update(|s, _| {
+        for n in 0..states_cap_extra() {
+            s.push_logs([(LogLevel::Debug, format!("line {n}"))]);
+        }
+    });
+    rt.update(|s, _| {
+        assert_eq!(s.logs.len(), crate::state::LOG_CAPACITY);
+        assert_eq!(s.logs.front().map(|l| l.line.as_str()), Some("line 3"), "oldest lines go first");
+    });
+
+    click(&mut rt, "logs-clear");
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| assert!(s.logs.is_empty()));
+    assert!(node(&nodes(&mut rt), "logs-empty").is_some(), "clearing brings the empty state back");
+}
+
+/// How many extra lines the log test pushes past the cap: enough to prove the ring rolls, few
+/// enough to stay instant.
+fn states_cap_extra() -> usize {
+    crate::state::LOG_CAPACITY + 3
+}
+
+/// The clipboard the log test copies onto: an in-memory board, installed on the runtime before the
+/// copy button is pressed.
+fn board() -> &'static rune::clipboard::MemoryClipboard {
+    static BOARD: OnceLock<rune::clipboard::MemoryClipboard> = OnceLock::new();
+    BOARD.get_or_init(rune::clipboard::memory)
+}
+
+/// ⌘B collapses the sidebar and brings it back, from any focus, and a bare "b" in a text field is
+/// still a "b" (the capture hook only takes the key with the primary modifier held).
+#[test]
+fn cmd_b_collapses_the_sidebar() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    assert!(rt.state.sidebar.is_open());
+
+    let before = nodes(&mut rt).len();
+    rt.key(KeyEvent { key: Key::Text("b".into()), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.sidebar.is_open(), "⌘B collapses the sidebar");
+    assert!(nodes(&mut rt).len() < before, "a collapsed sidebar leaves fewer nodes to read");
+
+    rt.key(KeyEvent { key: Key::Text("b".into()), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_open(), "⌘B again opens it");
+    assert!(node(&nodes(&mut rt), "nav-services").is_some());
+
+    // Without the modifier the key is not ours: a field keeps its "b".
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "worker-url", "abc");
+    rt.key(KeyEvent { key: Key::Text("b".into()), mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| assert_eq!(s.forms.worker_url.text, "abcb", "a bare b went into the field"));
+    assert!(rt.state.sidebar.is_open(), "and the sidebar stayed open");
+}
+
+/// A live consumer row counts the streams that crossed it — the engine's `forwarded_streams`, the
+/// only live traffic figure meshly-core publishes.
+#[test]
+fn a_live_row_counts_its_streams() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| {
+        crate::state::SCENES
+            .iter()
+            .find(|(name, _)| *name == "services-preview")
+            .map(|(_, apply)| apply(s))
+            .expect("the preview scene");
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(
+        has_label(&tree, "2 streams"),
+        "the live ssh row says how many streams it forwarded: {:?}",
+        labels(&tree)
+    );
+    // The idle cloud row has no count: zero is not a number worth a chip.
+    assert!(!has_label(&tree, "0 streams"));
 }

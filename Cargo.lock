@@ -3320,6 +3320,8 @@ dependencies = [
  "meshly-core-common",
  "rune",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

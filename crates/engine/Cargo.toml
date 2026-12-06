@@ -19,6 +19,11 @@ rune = { workspace = true }
 # The engine's own runtime: `meshly_core_client::run` runs on the caller's tokio, and never on the
 # frame thread. Version/features are unified with meshly-core's own tokio.
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time"] }
+# The log pane: meshly-core's libraries log through `tracing`, and in process there is no stderr to
+# read, so the engine installs the subscriber and forwards every line as an event. Same versions as
+# meshly-core's own binaries, so the graph gains no second copy.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "registry"] }
 
 [dev-dependencies]
 # The pairing test has to hand the engine a real QR photograph, not a hand-written PNG: a clipboard

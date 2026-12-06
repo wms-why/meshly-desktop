@@ -18,8 +18,8 @@ what comes back is a session cookie, which is filed in the keychain like any oth
 launch restores the session without a browser round-trip. The Devices tab lists and registers hosts,
 and cloud grants fold into the one consume list.
 
-Still typed stubs, with their milestones: the Worker URL control, launch at login, tray and
-notifications (M5), and the `.app` bundle with signing (M6).
+Still typed stubs, with their milestones: launch at login, tray and notifications (M5), and the
+`.app` bundle with signing (M6).
 [`docs/parity-checklist.md`](docs/parity-checklist.md) says exactly which is which.
 
 ## The engine
@@ -172,6 +172,31 @@ The server binary is found at `../meshly-core/target/debug/meshly-core-server` (
 crate, which is where a test binary's working directory points); set `MESHLY_CORE_SERVER` to use one
 from anywhere else.
 
+## Settings and diagnostics (M5)
+
+Preferences holds what this build talks to and what it is doing.
+
+* **Appearance** — the three-state theme (resolved per frame, native chrome included) and the
+  language, both remembered.
+* **Connection** — the meshly.link origin the Worker URL names. `Endpoint::try_new` checks what was
+  typed (scheme, host, no query), it is stored under `worker-url`, and the client is pointed at it
+  in the same turn. A different origin is a different account, so saving one drops the jar **and**
+  the persisted cookie — the row says so before it is pressed. "Use default" removes the key.
+* **Account** — who is signed in, sign out, and the handoff's controls while a browser round-trip
+  is in flight (the same block the Devices tab draws).
+* **Self-hosted control plane** — the server NodeID (document) and group token (keychain).
+* **Log** — the engine's own lines, newest last. In process there is no stderr to read, so
+  `crates/engine/src/logs.rs` installs the `tracing` subscriber meshly-core's libraries log
+  through, and forwards each line as an `EngineEvent::Log`; the engine adds its own lifecycle
+  lines (identity loaded, apply refused, stopped) so the pane is never empty-but-silent. The app
+  keeps the last 400, draws the tail, and copies all of them as `LEVEL text`.
+* **⌘B** (Ctrl+B off macOS) collapses the sidebar from any focus, through the window's
+  `on_key_capture` hook — the same toggle as the button, so a half-typed form keeps its state.
+
+A live consumer row also reports `N streams`: the one live figure `meshly-core` publishes
+(`forwarded_streams`), which is what the Tauri client's "N streams" line showed. There is no byte
+counter in the engine, so there is no fabricated one here.
+
 Status of every feature the Tauri client has: [`docs/parity-checklist.md`](docs/parity-checklist.md).
 
 ## Rune pin
@@ -288,7 +313,7 @@ docs/parity-checklist.md
 
 ## Not in this repo (yet)
 
-Packaging/signing (M6), launch at login, the tray and the Worker URL control (M5), and anything
+Packaging/signing and the `.app` bundle (M6), launch at login and the tray (M5), and anything
 dsh-related. Each has a milestone and an owner in the umbrella plan,
 `../docs/meshly-client-rune-plan.md`.
 

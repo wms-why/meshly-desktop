@@ -25,7 +25,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-use rune::{App, AppSpec, Chrome, ColorScheme};
+use rune::{App, AppSpec, Chrome, ColorScheme, Key, KeyEvent, Tx};
 
 use crate::state::State;
 
@@ -77,4 +77,21 @@ pub fn app_with(init: fn() -> State) -> App<State> {
             traffic_lights: Some((16.0, 17.0)),
             drag_regions: true,
         })
+        // The one window-wide key binding. Capture phase, so it works from any focus: ⌘B is not a
+        // text editing key, and a sidebar that only collapses when nothing has focus is a sidebar
+        // nobody collapses.
+        .on_key_capture(sidebar_shortcut)
+}
+
+/// ⌘B (Ctrl+B off macOS) collapses or reopens the sidebar, as the toggle button does.
+fn sidebar_shortcut(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+    let Key::Text(text) = &ev.key else { return false };
+    // The primary modifier, read the way the platform spells it: a stray Ctrl on macOS is the
+    // shell's "back one character" and must stay a text key.
+    let primary = if cfg!(target_os = "macos") { ev.mods.cmd } else { ev.mods.ctrl };
+    if !primary || ev.mods.alt || !text.eq_ignore_ascii_case("b") {
+        return false;
+    }
+    s.toggle_sidebar();
+    true
 }

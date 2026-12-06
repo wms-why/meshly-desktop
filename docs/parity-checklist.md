@@ -18,7 +18,7 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 | [x] | Sidebar with four tabs: Overview / Services / Devices / Preferences | `rune-kit` `SplitView` + `Sidebar` + `Toolbar`; keys `nav-*`, pages `page-*` | M0 |
 | [x] | **The shell is never gated behind sign-in** | no branch can hide the sidebar or a tab; Devices states its list needs an account and still draws | M0 |
 | [x] | Empty states that name what will live there | direct-connect, static/ssh publish, consume, devices, settings sections | M0 |
-| [ ] | Sidebar collapse + resize (⌘B) | `SidebarToggle` + `PaneState` are wired; the ⌘B binding is not | M5 |
+| [x] | Sidebar collapse + resize (⌘B) | `SidebarToggle` + `PaneState` own width, resize and collapse; `App::on_key_capture` binds the platform's primary modifier + B (`main::sidebar_shortcut`), so it works from any focus, and a bare `b` stays a text key | M5 |
 | [x] | Theme follows the OS by default | three-state preference resolved per frame (`meshly_theme::resolve`) | M0 |
 
 ## Identity and engine
@@ -30,7 +30,7 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 | [x] | Identity at `<config_dir>/meshly-core/identity.key` | loaded through `meshly_core_client::node_id` on the engine thread (which generates and persists it); the UI never reads the file | M1 |
 | [x] | NodeID matches `meshly-core-client id` | the same library call the CLI makes, and upstream pins lib == CLI (`crates/client/tests/cli_id.rs`); our tests never shell out | M1 |
 | [x] | Consumer status: idle / dialing / live / failed, direct vs relay, bound port | `EngineStatus::consumers` carries phase, transport, bound port, last error and stream count from the engine's snapshots, once per actual change; the Services rows draw all of it (`consume-phase-*`, `consume-transport-*`, `consume-port-*`, `consume-hint-*`). Verified live against a real `meshly-core-server`: `crates/engine/tests/live_server.rs` reaches `Live` / `direct` and connects to the reported port | M1 state / M2 rows |
-| [ ] | Core stdout/stderr in a log pane | `EngineEvent::Log` is declared | M5 |
+| [x] | Core stdout/stderr in a log pane | In process there is no stderr: `crates/engine/src/logs.rs` installs the one `tracing` subscriber (meshly-core's libraries log through it) with a writer that forwards every line as `EngineEvent::Log`, plus the engine's own lifecycle lines. `State::logs` keeps the last 400; Preferences draws the tail, copies it and clears it. A process where another subscriber already owns `tracing` says so on the first start instead of showing a pane that never fills | M5 |
 
 ## Services
 
@@ -42,7 +42,7 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 | [~] | Consume toggles: cloud rows + direct rows merged by `serviceKey(id, service)` | `meshly_store::service_key` + `state::merge_rows`; one toggle per merged row writing `enabled-services`. The cloud source arrives with M4 — the merge is written once and unit-tested against a fake cloud row that collides with a direct row | M2 |
 | [x] | Apply & Start sends the right table shape (`consume` vs `ssh_forward`) | typed `Services` → `RootConfig`; the app test reads the built tables through `Engine::spy` and asserts a `kind = ssh` row is in `ssh_forward` and a `tcp` row in `consume`. `[[expose]]` is wired and unit-tested but the UI publishes static and ssh only | M2 |
 | [x] | Per-service HMAC `shared_secret`: generate + **copy button** (not removable) | `Tx::copy_secret` (30 s TTL); secret in the keychain seam, never in the JSON — asserted by a test that reads the written document back | M2 |
-| [ ] | Live traffic counters per tunnel | `Live<T>` from `EngineEvent::Traffic` (still a no-op; M5) | M5 |
+| [x] | Live traffic counters per tunnel | the count `meshly-core` publishes is `forwarded_streams`, not bytes, so a live row shows "N streams" from `ConsumerStatus::forwarded_streams` (the Tauri client's "N streams" too). Zero draws no chip. The unused `EngineEvent::Traffic` variant was deleted rather than kept as a number nothing produces | M5 |
 
 ## Pairing
 
@@ -58,7 +58,7 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 
 | | Feature | Rune client | M |
 |---|---|---|---|
-| [~] | Worker URL configurable at run time | `state::with_store` builds the `Endpoint` from the `worker-url` document key and `meshly_net::Client::set_endpoint` drops the session when it changes; **the Preferences control is M5** | M4 |
+| [x] | Worker URL configurable at run time | Preferences → Connection: a typed URL is checked by `Endpoint::try_new` (scheme, host, no query), stored under `worker-url`, and handed to `Client::set_endpoint`, which drops the jar and the persisted cookie because a cookie for one origin is not a cookie for another. "Use default" removes the key rather than storing the default | M4 key / M5 control |
 | [x] | Browser loopback sign-in handoff → session cookie | `Command::SignIn` binds `127.0.0.1:0`, opens `{base}/login?client=meshly-client&callback_port=…`, reads the token off `/auth/callback`, exchanges it at `POST /api/auth/handoff/exchange` on the client's own jar. A task on the net runtime (so `CancelSignIn` still lands), 60 s deadline, typed failures | M4 |
 | [x] | Session restore and sign-out | The jar is the session; its `Cookie` header is persisted through the keychain seam at `session/meshly-link` and replayed with `Command::RestoreCookie` on the next launch. Sign-out posts `/api/auth/sign-out`, drops the jar and erases the entry. (Difference from the Tauri client, whose WebView cookie store did this.) | M4 |
 | [x] | Devices: list, register this Host | `GET /api/me/devices` + `POST /api/devices/register` with the **engine's** NodeID and a typed name; the server's `reason` (`duplicate-iroh-node-id`) is shown as-is. The Devices tab is a sign-in card when signed out — it still draws | M4 |
@@ -70,7 +70,7 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 |---|---|---|---|
 | [x] | Three-state theme control (light / dark / system) wired to `ColorScheme` | `SegmentedControl` → `store.theme` → `Tx::set_color_scheme` | M0 |
 | [x] | About block: version, Rune rev, licence line | `preferences.about.*` | M0 |
-| [~] | Worker URL field | store key + `Endpoint::set_endpoint` exist; no control | M5 |
+| [x] | Worker URL field | `worker-url` + Save / Use default + a line that says what is in effect (or why the typed address was refused, in its own sentence) | M5 |
 | [x] | Self-hosted control plane (server NodeID + group token) | Preferences section; NodeID in the document, group token in the keychain. M5 restyles it — it is one self-contained surface | M2 |
 | [ ] | Launch at login | `rune::login_item` | M5 |
 | [ ] | Tray icon, single instance, notifications | `App::tray`, `App::single_instance`, `rune-notify` | M5 |

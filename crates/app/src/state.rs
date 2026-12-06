@@ -29,7 +29,7 @@
 //! `Send` handles whose worker threads live in `rune::task::serve`; the values they hand back
 //! arrive through [`poll`], on this thread, between frames.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,10 +38,10 @@ use rune::{ColorScheme, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
 use meshly_engine::{
-    Command, ConsumeRow, ControlPlane, Engine, EngineConfig, PairOutcome, PairedService, Services, SshForwardRow,
-    SshRow, StaticRow,
+    Command, ConsumeRow, ControlPlane, Engine, EngineConfig, LogLevel, PairOutcome, PairedService, Services,
+    SshForwardRow, SshRow, StaticRow,
 };
-use meshly_net::{Client, Device, Endpoint, ServiceRow, Session, SignInPhase};
+use meshly_net::{Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
 use meshly_store::{
     ControlPlaneSettings, DirectConnection, MemorySecrets, SecretScope, SecretStore, ServiceKind, SshServer,
     StaticFolder, Store, StoreEvent, StoreIo, Theme, generate_secret, is_valid_addr, is_valid_node_id,
@@ -49,6 +49,10 @@ use meshly_store::{
 };
 
 use crate::i18n::{self, t, tf};
+
+/// How many log lines the pane keeps. A ring, not a file: the pane is for the last few sessions'
+/// worth of "what did the engine just do", and the lines `meshly-core` emits per tunnel are chatty.
+pub const LOG_CAPACITY: usize = 400;
 
 /// How long the `overview` scene waits for the engine to load the identity. `--snap` and `--tree`
 /// capture frame 0, where the read would still be in flight; a scene is startup code, not a frame.
@@ -128,6 +132,29 @@ pub struct Forms {
     pub pair_payload: TextEdit,
     /// The name the Devices page registers this Host under.
     pub register_name: TextEdit,
+    /// The Worker URL field. Empty means the build's default; the placeholder shows it.
+    pub worker_url: TextEdit,
+}
+
+/// What the Worker URL field last did, so its own line can say so.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WorkerUrlState {
+    /// Untouched since the page opened.
+    #[default]
+    Quiet,
+    /// Stored and in effect.
+    Saved,
+    /// Back to the build's default.
+    Reset,
+    /// Refused; the network side is unchanged.
+    Invalid(EndpointError),
+}
+
+/// One line in the log pane: the level, and the engine's own `target: message` text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLine {
+    pub level: LogLevel,
+    pub line: String,
 }
 
 /// Where a pairing image came from. The clipboard hands bytes; a picker or a drop hands a path, and
@@ -303,6 +330,10 @@ pub struct State {
     /// handed over once per launch: a later read (after the cloud rows appear) must not restart a
     /// session that is already running.
     pub session_restored: bool,
+    /// What the Worker URL field last did.
+    pub worker: WorkerUrlState,
+    /// The engine's log lines, oldest first, capped at [`LOG_CAPACITY`].
+    pub logs: VecDeque<LogLine>,
 }
 
 impl State {
@@ -341,6 +372,7 @@ impl State {
         if let Some(node) = store.control.server_node_id.as_deref() {
             forms.control_node.text = node.to_owned();
         }
+        forms.worker_url.text = store.worker_url.clone().unwrap_or_default();
         // The Worker URL is a document key, not a constant: a build that points at staging says so
         // in its settings, and the account surfaces only need the endpoint's text.
         let endpoint = match store.worker_url.as_deref() {
@@ -364,6 +396,8 @@ impl State {
             cloud: Vec::new(),
             register_notice: None,
             session_restored: false,
+            worker: WorkerUrlState::Quiet,
+            logs: VecDeque::new(),
         }
     }
 
@@ -829,6 +863,88 @@ impl State {
         changed
     }
 
+    // --- Worker URL (Preferences) -------------------------------------------------------------
+
+    /// The origin this build talks to, as the Worker URL row shows it: the stored override or the
+    /// build's default. The same string the client was pointed at — [`save_worker_url`] and
+    /// [`reset_worker_url`] write the document and the client together, and [`State::with_store`]
+    /// reads the document into both at launch.
+    pub fn worker_origin(&self) -> String {
+        match self.store.worker_url.as_deref() {
+            Some(url) => Endpoint::new(url).normalized().to_owned(),
+            None => Endpoint::default().normalized().to_owned(),
+        }
+    }
+
+    /// Stores the typed Worker URL and points the client at it.
+    ///
+    /// A different origin is a different session — the net client drops its jar and the app drops
+    /// the persisted cookie with it — so this is the one control that can quietly sign the user
+    /// out, and the row says so before it is pressed.
+    pub fn save_worker_url(&mut self) -> bool {
+        let typed = trimmed(&self.forms.worker_url);
+        let endpoint = match Endpoint::try_new(&typed) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                self.worker = WorkerUrlState::Invalid(error);
+                return false;
+            }
+        };
+        // The default is the absence of an override, not an override that happens to spell it:
+        // a document without the key is what a fresh install has.
+        self.store.worker_url = if endpoint.is_default() { None } else { Some(endpoint.normalized().to_owned()) };
+        self.forms.worker_url.text = self.store.worker_url.clone().unwrap_or_default();
+        self.net.set_endpoint(endpoint);
+        self.worker = WorkerUrlState::Saved;
+        self.persist();
+        true
+    }
+
+    /// Drops the override: the next request goes to the build's default origin.
+    pub fn reset_worker_url(&mut self) {
+        self.store.worker_url = None;
+        self.forms.worker_url.text.clear();
+        self.net.set_endpoint(Endpoint::default());
+        self.worker = WorkerUrlState::Reset;
+        self.persist();
+    }
+
+    // --- Logs (Preferences) -------------------------------------------------------------------
+
+    /// Appends the engine's lines, keeping the ring at [`LOG_CAPACITY`].
+    pub fn push_logs(&mut self, lines: impl IntoIterator<Item = (LogLevel, String)>) {
+        for (level, line) in lines {
+            if self.logs.len() == LOG_CAPACITY {
+                self.logs.pop_front();
+            }
+            self.logs.push_back(LogLine { level, line });
+        }
+    }
+
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+    }
+
+    /// Everything the pane holds, as the copy button puts it on the clipboard: the level padded to
+    /// a column, then the engine's own text. Stable, greppable, and the same in both languages.
+    pub fn logs_text(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.logs {
+            // A fixed level column so a copied log lines up whatever the face that reads it.
+            out.push_str(&format!("{:<5} {}", level_label(entry.level), entry.line));
+            out.push('\n');
+        }
+        out
+    }
+
+    // --- Shell --------------------------------------------------------------------------------
+
+    /// The sidebar's collapse toggle, which is also ⌘B. Nothing else changes: the page the keyboard
+    /// is in keeps its state, so collapsing the sidebar never loses a half-typed form.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar.toggle();
+    }
+
     // --- Control plane (Preferences) ---------------------------------------------------------
 
     /// The control plane the engine should join, when both halves are present: the server NodeID
@@ -944,6 +1060,17 @@ impl State {
     }
 }
 
+/// The log pane's level column. Not localized: a log line is verbatim, and so is the level a
+/// reader greps for.
+pub fn level_label(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Error => "ERROR",
+        LogLevel::Warn => "WARN",
+        LogLevel::Info => "INFO",
+        LogLevel::Debug => "DEBUG",
+    }
+}
+
 /// Whether this process is rendering a `--snap` / `--tree` / `--script` run.
 fn tooling_run() -> bool {
     rune::tooling::headless_run().is_some()
@@ -1029,6 +1156,13 @@ pub fn setup(state: &mut State, waker: Waker) {
 /// `Vec` swap plus a handful of assignments.
 pub fn poll(state: &mut State, _seconds: f64, _tx: &mut Tx) -> bool {
     let mut changed = state.engine.poll();
+    let lines = state.engine.take_logs();
+    if !lines.is_empty() {
+        state.push_logs(lines);
+        // A line that arrived between frames is a repaint, otherwise the pane shows a sequence
+        // that stops at the last thing the user did.
+        changed = true;
+    }
     if let Some(outcome) = state.engine.take_paired() {
         changed |= state.apply_pair_report(outcome);
     }
@@ -1222,6 +1356,35 @@ fn preferences(s: &mut State) {
     s.tab = Tab::Preferences;
 }
 
+/// Preferences with a running engine's tail in the log pane and a Worker URL already stored: the
+/// two surfaces M5 adds, in the state a user who has been running tunnels would see them.
+fn preferences_log(s: &mut State) {
+    s.tab = Tab::Preferences;
+    s.store.worker_url = Some("https://staging.meshly.link".to_owned());
+    s.forms.worker_url.text = "https://staging.meshly.link".to_owned();
+    s.logs.push_back(LogLine {
+        level: LogLevel::Info,
+        line: "meshly_engine: identity loaded: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+    });
+    s.logs.push_back(LogLine {
+        level: LogLevel::Info,
+        line: "meshly_engine: control plane: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
+    });
+    for line in [
+        "meshly_core_client::run: registering with the control plane",
+        "meshly_core_client::consume: web -> connected",
+        "meshly_core_client::consume: files listening on 127.0.0.1:19090",
+    ] {
+        s.logs.push_back(LogLine { level: LogLevel::Info, line: line.to_owned() });
+    }
+    s.logs.push_back(LogLine {
+        level: LogLevel::Warn,
+        line: "meshly_core_client::consume: shell dial failed: direct and relay both timed out".to_owned(),
+    });
+}
+
 fn light(s: &mut State) {
     s.store.theme = Theme::Light;
 }
@@ -1252,6 +1415,7 @@ pub static SCENES: &[(&str, fn(&mut State))] = &[
     ("devices-account", account_preview),
     ("preferences", preferences),
     ("preferences-waiting", account_waiting),
+    ("preferences-log", preferences_log),
     ("light", light),
     ("dark", dark),
     ("en", en),
