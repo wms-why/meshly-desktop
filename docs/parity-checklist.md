@@ -82,7 +82,7 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 | | Feature | Rune client | M |
 |---|---|---|---|
 | [x] | i18n with `en` + `zh` catalogs | `rune-i18n` codegen, compile-time-checked keys, CLDR plurals | M0 |
-| [~] | meshly theme (ember + graphite, light/dark) | `meshly-theme`, derived from `meshly-web/src/styles/app.css` | M0 |
+| [x] | meshly theme (ember + graphite, light/dark) | `meshly-theme`: app.css's Edge Terminal tokens as a Rune kit, with the token table in the crate docs; radii follow `--radius`, elevation is empty because app.css sets every `--shadow-*` to `none`. Both appearances are snapshotted (`--theme light` / `dark`) | M0 |
 | [x] | Local persistence: `enabled-services`, `direct-connections`, `ssh-servers`, `static-folders`, `locale`, `theme` | `meshly-store` writes `<config_dir>/meshly-desktop/settings.json` (atomic temp + rename) from its own worker thread; plus the additive `control-plane` key | M2 |
 | [x] | Secrets in the system keychain | `rune::credentials` behind `SecretStore`; a Tauri-era plaintext `shared_secret` / `sharedSecret` is migrated into the keychain and dropped on the next write | M2 |
 | [x] | App icon and `.app` bundle | `scripts/mac-app`: release build → `target/meshly.app` → sign → one rename into place; `--install` puts it in `~/Applications`. The icon master is `crates/app/assets/icon.svg` (the Tauri shell's `icon-source.svg`, copied — change both), rendered to `AppIcon.icns` by `scripts/make-icon`. Window frame memory is `rune_mac::saved_size`/`remember_frame`, filed before the tray exists (its status-bar window would otherwise win the autosave key) | M6 |
