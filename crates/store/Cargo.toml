@@ -3,6 +3,13 @@ name = "meshly-store"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Local persistence for the meshly desktop app (M0: key schema only)."
+description = "Local persistence for the meshly desktop app: one JSON document plus keychain secrets."
 
 [dependencies]
+# The document is JSON; `serde`/`serde_json` are already in the graph through Rune, so this adds
+# no new third-party code to the build.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `rune::credentials` (the OS keychain) and `rune::task::serve` / `rune::Waker` (the worker that
+# keeps every file and keychain call off the frame thread).
+rune = { workspace = true }

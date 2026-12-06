@@ -212,9 +212,9 @@ pub enum Command {
     Start,
     /// Leave the mesh and drop every tunnel. The identity stays on disk.
     Stop,
-    /// Replace the engine config wholesale and restart if it was running. M2 sends the table
-    /// structures the engine's own config expects; nothing here mirrors field names.
-    Apply,
+    /// Replace the service tables and (re)start the engine with them. The tables are this
+    /// crate's own typed rows; `app` never names a meshly-core config type.
+    Apply(Services),
     /// Turn one consumer row on or off.
     SetConsumer { key: ServiceKey, enabled: bool },
     /// Decode a pairing payload (pasted text or a decoded image) into direct-connection rows.
@@ -233,6 +233,9 @@ pub enum EngineEvent {
     Consumer { key: ServiceKey, phase: ConsumerPhase, transport: Option<Transport>, local_port: Option<u16> },
     /// Byte counters for a live tunnel. M2 draws these as the row's `Live<T>` traffic line.
     Traffic { key: ServiceKey, up: u64, down: u64 },
+    /// The config could not be built or did not validate, so nothing was started. The string is
+    /// meshly-core's own message.
+    ConfigError(String),
     /// A decoded pairing payload. `ignored` counts entries dropped because they described a dsh
     /// host, which this client deliberately does not offer (a fixed product decision).
     Paired { direct: usize, ignored: usize },
@@ -316,8 +319,110 @@ pub struct EngineConfig {
     /// The identity key file. `None` means `<config_dir>/meshly-core/identity.key`, the path
     /// `meshly-core-client` uses — the GUI must not pick its own.
     pub identity_path: Option<PathBuf>,
-    /// The control plane to join. `None` until sign-in (M4) supplies one.
+    /// The control plane to join. `None` until the Preferences section (M2) or sign-in (M4)
+    /// supplies one.
     pub control: Option<ControlPlane>,
+    /// The service tables this run publishes and consumes (M2).
+    pub services: Services,
+}
+
+/// The engine's five service tables, in this crate's own types. `app` fills these from its store;
+/// [`root_config`] turns them into meshly-core's `RootConfig`, and the *table* a row lands in is
+/// the encoding of its kind (`ssh` forward vs plain consume).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Services {
+    /// `[[expose]]`: a local TCP service published to the group.
+    pub expose: Vec<ExposeRow>,
+    /// `[[static]]`: a local folder published over HTTP.
+    pub statics: Vec<StaticRow>,
+    /// `[[ssh]]`: a local sshd published to the group.
+    pub ssh: Vec<SshRow>,
+    /// `[[consume]]`: a peer's service forwarded to a local port.
+    pub consume: Vec<ConsumeRow>,
+    /// `[[ssh_forward]]`: a peer's SSH service forwarded to a local port.
+    pub ssh_forward: Vec<SshForwardRow>,
+}
+
+impl Services {
+    pub fn is_empty(&self) -> bool {
+        self.expose.is_empty()
+            && self.statics.is_empty()
+            && self.ssh.is_empty()
+            && self.consume.is_empty()
+            && self.ssh_forward.is_empty()
+    }
+}
+
+/// One `[[expose]]` row. Addresses stay strings here: the engine parses them, so `app` never
+/// names a meshly-core type and a bad address surfaces as the engine's own message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExposeRow {
+    pub name: String,
+    pub local_addr: String,
+    pub shared_secret: String,
+}
+
+/// One `[[static]]` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaticRow {
+    pub name: String,
+    pub root_dir: PathBuf,
+    pub allow_directory_listing: bool,
+    pub shared_secret: String,
+}
+
+/// One `[[ssh]]` row (provider side).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshRow {
+    pub name: String,
+    pub local_addr: String,
+    pub shared_secret: String,
+    pub user: Option<String>,
+    pub keepalive_secs: Option<u64>,
+}
+
+/// One `[[consume]]` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsumeRow {
+    pub name: String,
+    pub local_bind: String,
+    pub shared_secret: String,
+}
+
+/// One `[[ssh_forward]]` row (consumer side).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshForwardRow {
+    pub name: String,
+    pub local_bind: String,
+    pub shared_secret: String,
+    pub user: Option<String>,
+    pub keepalive_secs: Option<u64>,
+}
+
+/// The test seam's sink: every [`BuiltTables`] the engine thread built, in order.
+pub type SpySink = Arc<Mutex<Vec<BuiltTables>>>;
+
+/// The worker thread's handle on that sink, installable after the thread started.
+type SpySlot = Arc<Mutex<Option<SpySink>>>;
+
+/// The tables the engine actually built, read back out of the `RootConfig` it handed to
+/// `meshly_core_client::run`.
+///
+/// This is a **test seam**: it is recorded on the engine thread and read through
+/// [`Engine::spy`], never rendered and never part of `State`, so a test can prove which table a
+/// row landed in without the UI being able to fake it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuiltTables {
+    pub server_node_id: Option<String>,
+    pub expose: Vec<String>,
+    pub static_services: Vec<String>,
+    pub ssh: Vec<String>,
+    pub consume: Vec<String>,
+    pub ssh_forward: Vec<String>,
+    /// Whether `RootConfig::validate()` accepted it.
+    pub validated: bool,
+    /// Why it was rejected, when it was.
+    pub error: Option<String>,
 }
 
 /// A control plane: the server's NodeID and the group token every client in the group shares.
@@ -351,6 +456,10 @@ pub struct Engine {
     /// still on disk, and the card keeps showing it.
     node_id: Option<NodeId>,
     status: EngineStatus,
+    /// The last config rejection, shown on the Services page until the next apply.
+    config_error: Option<String>,
+    /// Test seam: every [`BuiltTables`] the engine thread built, in order.
+    spy: Option<SpySink>,
     link: Option<Link>,
 }
 
@@ -359,6 +468,8 @@ struct Link {
     jobs: mpsc::Sender<Job>,
     inbox: Arc<Mutex<Vec<EngineEvent>>>,
     waker: Arc<Mutex<Option<Waker>>>,
+    /// The test seam's sink, shared with the worker thread.
+    spy: SpySlot,
 }
 
 impl Link {
@@ -370,6 +481,8 @@ impl Link {
 /// What the UI thread asks the serve thread to do. `Send`, no references.
 enum Job {
     Start(EngineConfig),
+    /// Stop whatever is running, then start with these tables.
+    Apply(EngineConfig),
     Stop,
 }
 
@@ -397,8 +510,42 @@ impl Engine {
             phase: Phase::Stopped,
             node_id: None,
             status: EngineStatus::default(),
+            config_error: None,
+            spy: None,
             link: None,
         }
+    }
+
+    /// Records every table the engine builds into `sink` (a test seam; nothing in `State` or a
+    /// view can read it).
+    pub fn spy(&mut self, sink: SpySink) {
+        self.spy = Some(Arc::clone(&sink));
+        if let Some(link) = self.link.as_ref()
+            && let Ok(mut slot) = link.spy.lock()
+        {
+            *slot = Some(sink);
+        }
+    }
+
+    /// The last config rejection, if the last apply could not start.
+    pub fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
+    }
+
+    /// Replaces the service tables and (re)starts the engine with them. (`Engine::apply` stays
+    /// what it was in M1: applying one already-built event to the cached state.)
+    ///
+    /// A running engine is torn down first — `run` is cancelled and joined, so its endpoint and
+    /// every consumer it opened are gone before the new config binds anything.
+    pub fn apply_services(&mut self, services: Services) {
+        self.config.services = services;
+        self.config_error = None;
+        let config = self.config.clone();
+        if !self.send_job(Job::Apply(config)) {
+            self.phase = Phase::Failed(FAILED_THREAD.to_owned());
+            return;
+        }
+        self.phase = Phase::Starting;
     }
 
     /// The config the next [`Engine::start`] uses.
@@ -455,9 +602,13 @@ impl Engine {
         self.phase = Phase::Starting;
     }
 
-    /// Stops the engine (a no-op when nothing is running).
+    /// Stops the engine (a no-op when it is already stopped).
+    ///
+    /// This also fires while the handle says `Stopping` — a restart's teardown can leave the
+    /// handle there while the worker is already bringing the *new* run up, and a Stop the user
+    /// asked for in that window must not be dropped.
     pub fn stop(&mut self) {
-        if !self.is_running() {
+        if matches!(self.phase, Phase::Stopped) {
             return;
         }
         self.phase = Phase::Stopping;
@@ -466,16 +617,16 @@ impl Engine {
         }
     }
 
-    /// Sends a command. `Start` and `Stop` are real; M2/M3's table and pairing commands have no
-    /// engine-side handler yet and are dropped rather than half-applied.
+    /// Sends a command. `Start`, `Stop` and `Apply` are real; M3's pairing commands have no
+    /// engine-side handler yet and are dropped rather than half-applied. `SetConsumer` is a
+    /// toggle the store owns: M2 applies the whole table with [`Engine::apply`] instead of
+    /// mutating one row of a running engine.
     pub fn send(&mut self, command: Command) {
         match command {
             Command::Start => self.start(),
             Command::Stop => self.stop(),
-            Command::Apply
-            | Command::SetConsumer { .. }
-            | Command::PairText { .. }
-            | Command::PairImage { .. } => {}
+            Command::Apply(services) => self.apply_services(services),
+            Command::SetConsumer { .. } | Command::PairText { .. } | Command::PairImage { .. } => {}
         }
     }
 
@@ -529,6 +680,14 @@ impl Engine {
         match event {
             EngineEvent::Phase(phase) => {
                 let mut changed = self.phase != phase;
+                // A stopped engine has no session and no rows, whatever arrived a moment earlier.
+                // Doing this here rather than only on the worker thread makes the handle
+                // self-consistent even when the engine's own final events and ours interleave.
+                if matches!(phase, Phase::Stopped) {
+                    let idle = idle_status(self.config.control.is_some());
+                    changed |= self.status != idle;
+                    self.status = idle;
+                }
                 if let Phase::Running { node_id } = &phase
                     && self.node_id.as_ref() != Some(node_id)
                 {
@@ -555,6 +714,11 @@ impl Engine {
             }
             // Traffic counts are per-frame `Live<T>` values (M2) and the rest arrive with the
             // milestones that render them; dropping them here keeps the state honest.
+            EngineEvent::ConfigError(message) => {
+                let changed = self.config_error.as_deref() != Some(message.as_str());
+                self.config_error = Some(message);
+                changed
+            }
             EngineEvent::Traffic { .. } | EngineEvent::Paired { .. } | EngineEvent::Log { .. } => false,
         }
     }
@@ -571,9 +735,11 @@ impl Engine {
         let (jobs, jobs_rx) = mpsc::channel();
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let waker = Arc::new(Mutex::new(None));
+        let spy: SpySlot = Arc::new(Mutex::new(self.spy.clone()));
         let mut worker = Worker {
             inbox: Arc::clone(&inbox),
             waker: Arc::clone(&waker),
+            spy: Arc::clone(&spy),
             runtime: None,
             running: None,
             control: false,
@@ -583,7 +749,7 @@ impl Engine {
             ControlFlow::Continue(())
         });
         if served.is_ok() {
-            self.link = Some(Link { jobs, inbox, waker });
+            self.link = Some(Link { jobs, inbox, waker, spy });
         }
     }
 }
@@ -598,6 +764,8 @@ const FAILED_THREAD: &str = "the engine thread could not be started";
 struct Worker {
     inbox: Arc<Mutex<Vec<EngineEvent>>>,
     waker: Arc<Mutex<Option<Waker>>>,
+    /// The test seam's sink (see [`BuiltTables`]).
+    spy: SpySlot,
     runtime: Option<tokio::runtime::Runtime>,
     running: Option<Running>,
     /// Whether the config this run started with named a control plane. Decides what
@@ -621,12 +789,18 @@ enum Running {
 impl Worker {
     fn handle(&mut self, job: Job) {
         match job {
-            Job::Start(config) => self.start(config),
+            Job::Start(config) => self.start(config, false),
+            Job::Apply(config) => {
+                // A restart must not leave the previous endpoint, thread or consumers behind:
+                // `stop` cancels `run` and joins it before anything new binds.
+                self.stop();
+                self.start(config, true);
+            }
             Job::Stop => self.stop(),
         }
     }
 
-    fn start(&mut self, config: EngineConfig) {
+    fn start(&mut self, config: EngineConfig, apply: bool) {
         if self.running.is_some() {
             return;
         }
@@ -642,8 +816,48 @@ impl Worker {
         self.emit(EngineEvent::Phase(Phase::Running { node_id: identity }));
         self.emit(EngineEvent::Status(idle_status(self.control)));
 
-        let Some(control) = config.control.clone() else {
+        // `Start` with no control plane is M1's identity-only path: nothing to dial, nothing to
+        // validate. `Apply` is a request to bring tunnels up, so it builds the tables and says
+        // why it could not.
+        if config.control.is_none() && !apply {
             self.running = Some(Running::IdentityOnly);
+            return;
+        }
+
+        let root = match root_config(&config) {
+            Ok(root) => root,
+            Err(message) => {
+                self.record(BuiltTables {
+                    error: Some(message.clone()),
+                    ..BuiltTables::default()
+                });
+                self.reject(message);
+                return;
+            }
+        };
+        let mut built = BuiltTables::from_root(&root);
+        if apply {
+            // An apply is a request to bring tunnels up, so the config has to be complete:
+            // `validate()` is what says it is not (no control plane, no services, an empty
+            // secret, a missing static root, a reserved service name …).
+            if config.control.is_none() {
+                built.error = Some(NO_CONTROL_PLANE.to_owned());
+                self.record(built);
+                self.reject(NO_CONTROL_PLANE.to_owned());
+                return;
+            }
+            if let Err(error) = root.validate() {
+                let message = format!("{error}");
+                built.error = Some(message.clone());
+                self.record(built);
+                self.reject(message);
+                return;
+            }
+            built.validated = true;
+        }
+        self.record(built);
+
+        let Some(control) = config.control.clone() else {
             return;
         };
 
@@ -672,7 +886,7 @@ impl Worker {
 
         let cancel = core_client::CancellationToken::new();
         let token = cancel.clone();
-        let root = root_config(&config, control);
+        let _ = control;
         let driven = handle.spawn(async move {
             // `anyhow::Result` down to a `String` here: the UI shows the engine's message, and
             // this crate takes no dependency on `anyhow` for one type.
@@ -681,13 +895,29 @@ impl Worker {
         self.running = Some(Running::Tunnels { cancel, driven, pump });
     }
 
+    /// A config the engine would not accept: nothing was started, and the UI keeps the rows so
+    /// the user can fix them and apply again.
+    fn reject(&self, message: String) {
+        self.emit(EngineEvent::ConfigError(message));
+        self.emit(EngineEvent::Phase(Phase::Stopped));
+    }
+
+    fn record(&self, tables: BuiltTables) {
+        let sink = self.spy.lock().ok().and_then(|slot| slot.clone());
+        if let Some(sink) = sink
+            && let Ok(mut recorded) = sink.lock()
+        {
+            recorded.push(tables);
+        }
+    }
+
     fn stop(&mut self) {
         let mut ending = EngineEvent::Phase(Phase::Stopped);
         match self.running.take() {
             None | Some(Running::IdentityOnly) => {}
             Some(Running::Tunnels { cancel, driven, pump }) => {
-                cancel.cancel();
-                let outcome = match self.runtime.as_ref() {
+                        cancel.cancel();
+                        let outcome = match self.runtime.as_ref() {
                     // Waits for `run` to abort and join its tasks and close the endpoint: the
                     // contract says nothing it started outlives that future.
                     Some(runtime) => {
@@ -773,20 +1003,91 @@ fn idle_status(control: bool) -> EngineStatus {
 
 /// The engine's own config type, built here and nowhere else: `app` never mirrors a field name.
 ///
-/// `validate()` is deliberately not called: it requires at least one `[[expose]]`/`[[consume]]`
-/// section, which M1 does not have yet, and `meshly_core_client::run` does not need it. M2, which
-/// sends the service tables, is where a config becomes complete.
-fn root_config(config: &EngineConfig, control: ControlPlane) -> meshly_core_common::config::RootConfig {
-    meshly_core_common::config::RootConfig {
-        common: meshly_core_common::config::CommonConfig {
+/// The *table* is the encoding of a row's kind: a consumer row whose kind is `ssh` is already in
+/// [`Services::ssh_forward`], a published SSH server in [`Services::ssh`]. `validate()` runs on
+/// the result — M2 has services, so a config can now be complete — and its message is what the UI
+/// shows when it is not.
+fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::RootConfig, String> {
+    use meshly_core_common::config as core_config;
+
+    let services = &config.services;
+    let mut root = core_config::RootConfig {
+        common: core_config::CommonConfig {
             identity_path: config.identity_path.clone(),
-            ..meshly_core_common::config::CommonConfig::default()
+            ..core_config::CommonConfig::default()
         },
-        server_node_id: Some(control.server_node_id),
-        group_token: Some(control.group_token),
-        ..meshly_core_common::config::RootConfig::default()
+        server_node_id: config.control.as_ref().map(|control| control.server_node_id.clone()),
+        group_token: config.control.as_ref().map(|control| control.group_token.clone()),
+        ..core_config::RootConfig::default()
+    };
+
+    for row in &services.expose {
+        root.expose.push(core_config::ExposeConfig {
+            name: row.name.clone(),
+            local_addr: addr("expose", &row.name, &row.local_addr)?,
+            shared_secret: row.shared_secret.clone(),
+        });
+    }
+    for row in &services.statics {
+        root.static_services.push(core_config::StaticConfig {
+            name: row.name.clone(),
+            root_dir: row.root_dir.clone(),
+            allow_directory_listing: row.allow_directory_listing,
+            shared_secret: row.shared_secret.clone(),
+        });
+    }
+    for row in &services.ssh {
+        root.ssh.push(core_config::SshExposeConfig {
+            name: row.name.clone(),
+            local_addr: addr("ssh", &row.name, &row.local_addr)?,
+            shared_secret: row.shared_secret.clone(),
+            keepalive_secs: row.keepalive_secs,
+            user: row.user.clone(),
+        });
+    }
+    for row in &services.consume {
+        root.consume.push(core_config::ConsumeConfig {
+            name: row.name.clone(),
+            local_bind: addr("consume", &row.name, &row.local_bind)?,
+            shared_secret: row.shared_secret.clone(),
+        });
+    }
+    for row in &services.ssh_forward {
+        root.ssh_forward.push(core_config::SshForwardConfig {
+            name: row.name.clone(),
+            local_bind: addr("ssh_forward", &row.name, &row.local_bind)?,
+            shared_secret: row.shared_secret.clone(),
+            keepalive_secs: row.keepalive_secs,
+            user: row.user.clone(),
+        });
+    }
+    Ok(root)
+}
+
+fn addr(table: &str, name: &str, raw: &str) -> Result<std::net::SocketAddr, String> {
+    raw.parse::<std::net::SocketAddr>()
+        .map_err(|_| format!("{table} {name:?}: {raw:?} is not a host:port address"))
+}
+
+impl BuiltTables {
+    /// Reads the tables back out of the config the engine is about to run, so a test asserts on
+    /// what meshly-core received rather than on what `app` asked for.
+    fn from_root(root: &meshly_core_common::config::RootConfig) -> BuiltTables {
+        BuiltTables {
+            server_node_id: root.server_node_id.clone(),
+            expose: root.expose.iter().map(|row| row.name.clone()).collect(),
+            static_services: root.static_services.iter().map(|row| row.name.clone()).collect(),
+            ssh: root.ssh.iter().map(|row| row.name.clone()).collect(),
+            consume: root.consume.iter().map(|row| row.name.clone()).collect(),
+            ssh_forward: root.ssh_forward.iter().map(|row| row.name.clone()).collect(),
+            validated: false,
+            error: None,
+        }
     }
 }
+
+const NO_CONTROL_PLANE: &str =
+    "no control plane: add a server NodeID and group token under Preferences → Self-hosted control plane";
 
 // --- Translation from meshly-core --------------------------------------------------------------
 
@@ -1075,6 +1376,7 @@ mod tests {
         engine.configure(EngineConfig {
             identity_path: Some(identity),
             control: Some(ControlPlane { server_node_id: server, group_token: "test-group-token".to_owned() }),
+            ..EngineConfig::default()
         });
         engine.start();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1099,5 +1401,199 @@ mod tests {
         assert!(engine.wait_settled(Duration::from_secs(30)), "stop joins run: {:?}", engine);
         assert_eq!(engine.phase(), &Phase::Stopped, "a clean stop, not a failure: {:?}", engine);
         assert_eq!(engine.status().control.phase, ControlPhase::Unregistered);
+    }
+
+    // --- M2: the service tables ---------------------------------------------------------------
+
+    fn tables() -> Services {
+        Services {
+            expose: vec![ExposeRow {
+                name: "tcp".to_owned(),
+                local_addr: "127.0.0.1:8080".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+            }],
+            statics: vec![StaticRow {
+                name: "files".to_owned(),
+                root_dir: std::env::temp_dir(),
+                allow_directory_listing: true,
+                shared_secret: "s3cret".to_owned(),
+            }],
+            ssh: vec![SshRow {
+                name: "shell".to_owned(),
+                local_addr: "127.0.0.1:22".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+                user: Some("ubuntu".to_owned()),
+                keepalive_secs: Some(15),
+            }],
+            consume: vec![ConsumeRow {
+                name: "web".to_owned(),
+                local_bind: "127.0.0.1:0".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+            }],
+            ssh_forward: vec![SshForwardRow {
+                name: "peer-shell".to_owned(),
+                local_bind: "127.0.0.1:0".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+                user: Some("root".to_owned()),
+                keepalive_secs: None,
+            }],
+        }
+    }
+
+    fn config_with(services: Services) -> EngineConfig {
+        EngineConfig {
+            identity_path: None,
+            control: Some(ControlPlane {
+                server_node_id: "b".repeat(64),
+                group_token: "group".to_owned(),
+            }),
+            services,
+        }
+    }
+
+    #[test]
+    fn the_five_tables_land_in_the_five_engine_sections() {
+        let root = root_config(&config_with(tables())).expect("the tables build");
+        let built = BuiltTables::from_root(&root);
+        assert_eq!(built.expose, ["tcp"]);
+        assert_eq!(built.static_services, ["files"]);
+        assert_eq!(built.ssh, ["shell"]);
+        assert_eq!(built.consume, ["web"]);
+        assert_eq!(built.ssh_forward, ["peer-shell"]);
+        assert_eq!(root.ssh[0].user.as_deref(), Some("ubuntu"));
+        assert_eq!(root.ssh[0].keepalive_secs, Some(15));
+        assert_eq!(root.ssh_forward[0].user.as_deref(), Some("root"));
+        assert!(root.static_services[0].allow_directory_listing);
+        assert_eq!(root.consume[0].local_bind.port(), 0);
+        root.validate().expect("a complete client config validates");
+    }
+
+    #[test]
+    fn an_ssh_consumer_row_is_an_ssh_forward_not_a_consume() {
+        let services = Services {
+            consume: Vec::new(),
+            ssh_forward: vec![SshForwardRow {
+                name: "shell".to_owned(),
+                local_bind: "127.0.0.1:0".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+                user: None,
+                keepalive_secs: None,
+            }],
+            ..Services::default()
+        };
+        let root = root_config(&config_with(services)).expect("build");
+        assert!(root.consume.is_empty(), "a kind = ssh row must not land in [[consume]]");
+        assert_eq!(root.ssh_forward.len(), 1);
+    }
+
+    #[test]
+    fn a_bad_address_names_its_table_and_row() {
+        let services = Services {
+            consume: vec![ConsumeRow {
+                name: "web".to_owned(),
+                local_bind: "localhost".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+            }],
+            ..Services::default()
+        };
+        let error = root_config(&config_with(services)).expect_err("an address without a port is refused");
+        assert!(error.contains("consume"), "{error}");
+        assert!(error.contains("web"), "{error}");
+    }
+
+    #[test]
+    fn validation_surfaces_the_engines_own_message() {
+        // No control plane and no services at all: M1's config, which M2 now refuses to start.
+        let root = root_config(&EngineConfig::default()).expect("build");
+        let error = root.validate().expect_err("a config with no services is invalid");
+        assert!(format!("{error}").contains("[[expose]]"), "{error}");
+
+        // An empty secret is refused too, loudly.
+        let services = Services {
+            consume: vec![ConsumeRow {
+                name: "web".to_owned(),
+                local_bind: "127.0.0.1:0".to_owned(),
+                shared_secret: String::new(),
+            }],
+            ..Services::default()
+        };
+        let root = root_config(&config_with(services)).expect("build");
+        assert!(root.validate().is_err());
+
+        // One name may be declared once across all five tables (one ALPN per service).
+        let services = Services {
+            consume: vec![ConsumeRow {
+                name: "web".to_owned(),
+                local_bind: "127.0.0.1:0".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+            }],
+            ssh_forward: vec![SshForwardRow {
+                name: "web".to_owned(),
+                local_bind: "127.0.0.1:0".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+                user: None,
+                keepalive_secs: None,
+            }],
+            ..Services::default()
+        };
+        let root = root_config(&config_with(services)).expect("build");
+        let error = root.validate().expect_err("a duplicate service name is refused");
+        assert!(format!("{error}").contains("duplicate service name"), "{error}");
+    }
+
+    /// The seam the app test reads: applying records exactly the tables the engine built, and an
+    /// apply that cannot start says why instead of pretending.
+    #[test]
+    fn an_apply_records_the_built_tables_and_rejects_an_incomplete_config() {
+        let identity = temp_identity("apply");
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::new();
+        engine.spy(Arc::clone(&sink));
+        engine.configure(EngineConfig {
+            identity_path: Some(identity),
+            ..EngineConfig::default()
+        });
+
+        // No control plane: nothing can go live, and the engine says so.
+        engine.apply_services(tables());
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert_eq!(engine.phase(), &Phase::Stopped);
+        assert!(engine.config_error().is_some_and(|message| message.contains("control plane")));
+        {
+            let recorded = sink.lock().expect("spy");
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].consume, ["web"]);
+            assert_eq!(recorded[0].ssh_forward, ["peer-shell"]);
+            assert!(!recorded[0].validated);
+        }
+
+        // With one, the same tables validate and the engine starts.
+        engine.configure(EngineConfig {
+            identity_path: engine.config().identity_path.clone(),
+            control: Some(ControlPlane {
+                server_node_id: node_id(Some(&temp_identity("apply-server"))).expect("server node id"),
+                group_token: "group".to_owned(),
+            }),
+            services: Services {
+                // Keep the test hermetic: one consumer row, no static root to check.
+                statics: Vec::new(),
+                ..tables()
+            },
+        });
+        engine.apply_services(engine.config().services.clone());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while sink.lock().map(|recorded| recorded.len()).unwrap_or(0) < 2 {
+            engine.poll();
+            assert!(Instant::now() < deadline, "the apply never built a config: {:?}", engine);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let recorded = sink.lock().expect("spy");
+            assert!(recorded[1].validated, "{:?}", recorded[1]);
+            assert_eq!(recorded[1].static_services, Vec::<String>::new());
+            assert_eq!(recorded[1].consume, ["web"]);
+        }
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(30)));
     }
 }

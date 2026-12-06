@@ -5,15 +5,19 @@ GPU-rendered, retained-mode, single-threaded-frame UI framework — and driving 
 **in process** for P2P tunnelling: no sidecar, no `status.json` polling, no hand-mirrored engine
 config.
 
-This is **M1: the engine and the Overview.** The shell, its four tabs, the theme and the i18n
+This is **M2: the Services tab.** The shell, its four tabs, the theme and the i18n
 catalogs are real; the engine now runs `meshly-core` on its own thread, loads this host's identity
 through it and shows the real NodeID. No dsh feature, no camera capture — both are fixed product
 decisions, see the umbrella plan.
 
-Still typed stubs, each with its milestone: meshly-web calls, local persistence and the service
-tables. [`docs/parity-checklist.md`](docs/parity-checklist.md) says exactly which is which.
+M2 adds the Services tab (direct connections, static and SSH publishing, per-service secrets,
+live status, Apply & Start), a real JSON store, and a self-hosted control plane section in
+Preferences — all of it working signed out.
 
-## The engine in M1
+Still typed stubs, each with its milestone: meshly-web calls and pairing import.
+[`docs/parity-checklist.md`](docs/parity-checklist.md) says exactly which is which.
+
+## The engine
 
 `crates/engine` is the only crate that names `meshly-core`. It owns a long-lived
 `rune::task::serve` thread with its own tokio runtime; the UI sends `Send` commands and `poll`
@@ -30,14 +34,68 @@ never reads a key file, opens a socket or awaits anything.
   are gone. Launch does not start the engine by itself: with no control plane there is nothing to
   join yet, and `cargo test` must not read the developer's own key. M4's sign-in starts it once it
   has a control plane to join.
-* **No control plane yet.** A control plane is a server NodeID plus a group token, and nothing in
-  M1 supplies one (sign-in is M4, settings M5). With none configured the engine loads the identity
-  and dials nothing, and the control line honestly reads "Control plane: not configured yet".
-  `EngineConfig::control` runs the full `meshly_core_client::run` loop in process when it is set —
-  the path M4's sign-in will use, and what the engine crate's own tests exercise.
+* **The control plane** is a server NodeID plus a group token. M2 supplies one from
+  **Preferences → Self-hosted control plane**: the NodeID goes into the settings document, the
+  group token into the system keychain. With none configured the engine loads the identity and
+  dials nothing, and the control line honestly reads "Control plane: not configured yet".
+  `EngineConfig::control` runs the full `meshly_core_client::run` loop in process when it is set.
+  Sign-in (M4) will supply a hosted one; the section is self-contained so M5 can restyle it.
 
 Status plumbing (control state, per-consumer phase / transport / bound port) is in `State` end to
-end; the Services rows that draw it are M2, so no screen fakes a consumer row to fill it.
+end, and the Services rows draw it from the engine's snapshots — no polling anywhere.
+
+## Services (M2)
+
+The Services tab is fully usable signed out.
+
+* **Direct connections** (consumer side): provider NodeID + service name + kind (`tcp` / `static` /
+  `ssh`) + SSH user + local bind, each with an enable switch. Rows live in `direct-connections`
+  and their switches in `enabled-services`, keyed by `serviceKey(id, service)` exactly as the
+  Tauri client keyed them.
+* **Publishing** (provider side): a static folder (folder picker, "list directory" flag) and an
+  SSH server (address, login hint, keep-alive).
+* **Consume**: the merged list — cloud rows (M4) plus direct rows, one row per service key, one
+  switch per row — with the live status the engine reports: phase, transport, the port it actually
+  bound, and the `ssh -p …` hint for a forwarded SSH row.
+* **Secrets**: one HMAC `shared_secret` per service, generated in the GUI, kept in the system
+  keychain behind a seam, never in the JSON document, with a copy button (it is the only way a
+  user gets the secret to another device).
+* **Apply & Start** builds the engine's config from the store and (re)starts the engine. Changing
+  a toggle or a field marks the configuration dirty and the button says so; a config the engine
+  will not accept comes back as a message instead of a half-started engine.
+
+### Store keys
+
+`<config_dir>/meshly-desktop/settings.json`, written atomically from the store crate's own worker
+thread:
+
+| key | holds |
+|---|---|
+| `enabled-services` | which consumer rows are on, keyed by `serviceKey(id, service)` |
+| `direct-connections` | direct rows: `id`, `service`, `kind`, `targetNodeId`, `localBind`, `user`, `keepaliveSecs`, `createdAt` |
+| `ssh-servers` | published SSH rows: `name`, `local_addr`, `user`, `keepalive_secs`, `enabled` |
+| `static-folders` | published folders: `name`, `root_dir`, `allow_directory_listing` |
+| `control-plane` | the self-hosted control plane's `server_node_id` (additive; the group token is in the keychain) |
+| `locale`, `theme`, `worker-url` | as before |
+
+Secrets are **not** in the document. They are filed in the OS keychain under the service name
+`meshly-desktop/<reference>` (Rune's credential store keeps one item per service name, so the row
+identity is part of the service name) with the account `shared_secret`. A Tauri-era document that
+still carries a plaintext `shared_secret` / `sharedSecret` is migrated into the keychain on load
+and the field is dropped on the next write.
+
+### The live test
+
+`crates/engine/tests/live_server.rs` starts a real `meshly-core-server`, points a provider engine
+(exposing a local TCP listener) and a consumer engine at it, and asserts the consumer reaches
+`Live` with transport `direct` on a port that really accepts a connection. It is `#[ignore]`d
+because it needs a server binary:
+
+```sh
+cargo build --manifest-path ../meshly-core/Cargo.toml -p meshly-core-server
+MESHLY_CORE_SERVER="$PWD/../meshly-core/target/debug/meshly-core-server" \
+  cargo test -p meshly-engine --test live_server -- --ignored --nocapture
+```
 
 Status of every feature the Tauri client has: [`docs/parity-checklist.md`](docs/parity-checklist.md).
 
@@ -89,12 +147,16 @@ cargo run -- --scene light --theme light      # light appearance
 cargo run -- --list-scenes                    # every named scene
 ```
 
-Named scenes: `overview`, `services`, `devices`, `preferences`, `light`, `dark`, `en`, `zh`.
+Named scenes: `overview`, `services`, `services-preview`, `devices`, `preferences`, `light`, `dark`,
+`en`, `zh`. `services-preview` seeds the Services rows **in memory only** (no file write, no
+engine thread, no secret leaves the process) so a reviewer can look at a populated page.
 (`en`/`zh` matter on a machine whose language is the other one: the app follows the OS on first
 launch.)
 
 The `overview` scene starts the engine and waits for its identity, so a snapshot of it shows this
 machine's real NodeID instead of "not connected yet"; every other scene leaves the engine stopped.
+A tooling run (`--snap`, `--tree`, `--script`) follows `--theme` rather than the stored preference
+and writes nothing to the settings document.
 `cargo run` with no scene starts stopped too — pressing **Start engine** on Overview is the same
 path the scene takes.
 
@@ -144,7 +206,7 @@ crates/
   theme/               meshly's design language as a Rune kit theme (light + dark)
   engine/              the only crate that names meshly-core: engine thread + typed events
   net/                 meshly-web client: reqwest + cookie jar              (M0: stub)
-  store/               local persistence + keychain secrets                 (M0: stub)
+  store/               local persistence + keychain secrets                 (M2: real)
 docs/ARCHITECTURE.md   crate layout, state model, threading
 docs/parity-checklist.md
 ```
@@ -164,6 +226,12 @@ cannot drift with the engine's history:
 |---|---|
 | Repository | `https://github.com/wms-why/meshly-core` |
 | **Pinned rev** | **`419f3cd611299ba7f0884552c36b67f5d8cbc28d`** (branch `feat/client-lib`) |
+
+`Cargo.lock` also pins the **iroh family to `1.0.3`** (`iroh`, `iroh-relay`, `iroh-dns`,
+`iroh-base`), the versions meshly-core's own lock uses. Cargo would otherwise resolve `iroh 1.6`,
+and a client on 1.6 cannot reach a `meshly-core-server` built on 1.0: every control-plane connect
+times out. If you `cargo update`, keep that family where it is — `crates/engine/tests/live_server.rs`
+is what notices when it drifts.
 
 That rev carries the `[lib]` target this repo needs (`meshly_core_client::run`, `node_id`,
 `load_identity`, `pair`) and installs no global tracing subscriber, so the app keeps its own

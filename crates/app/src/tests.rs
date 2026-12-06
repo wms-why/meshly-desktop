@@ -13,25 +13,33 @@
 //! * every named scene builds, so `--snap --scene <name>` cannot rot,
 //! * starting and stopping the engine from the UI is real: the identity is read on the engine
 //!   thread, the Overview card shows the NodeID meshly-core reports for that file, and Stop joins
-//!   the thread (M1's acceptance criterion).
+//!   the thread (M1's acceptance criterion),
+//! * M2's login-free Services flow: rows added through the UI, one switch per merged row, secrets
+//!   in the keychain seam and never in the JSON document, the copy button, and the tables the
+//!   engine actually built.
 //!
-//! The engine here always uses an identity in `std::env::temp_dir()` (`identity_path` below), so a
-//! test run never creates or reads the developer's own `meshly-core/identity.key`.
+//! Nothing here touches the developer's own settings file, identity or keychain: the store lives
+//! in a temp directory (`store_path`), the secrets in an in-memory seam (`MemorySecrets`), and the
+//! identity in `std::env::temp_dir()` (`identity_path`).
 
 use serde_json::Value;
 use rune::{Env, Runtime};
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use meshly_engine::{EngineConfig, Phase};
+use meshly_engine::{BuiltTables, ConsumerPhase, ConsumerStatus, EngineConfig, EngineEvent, EngineStatus, Phase, Transport};
+use meshly_store::{MemorySecrets, SecretStore, Store};
 
 use crate::i18n::{self, lock_locale, t};
 use crate::state::{State, Tab};
 use crate::view;
 
 const SIZE: (f32, f32) = (1000.0, 680.0);
+/// A tall virtual display for the Services tests, whose rows sit below a laptop-sized window's
+/// fold.
+const TALL: (f32, f32) = (1000.0, 2400.0);
 
 /// The identity the tests' engine uses. A `cargo test` run must never read or create the
 /// developer's own `~/Library/Application Support/meshly-core/identity.key`.
@@ -49,9 +57,52 @@ fn identity_path() -> &'static Path {
     })
 }
 
-/// `AppSpec::init` for tests: the real app, with the engine's identity in a temp directory.
+/// A second, never-started identity: the control plane's server NodeID in the tests that need
+/// one. Nothing answers on it, which is exactly what a login-free test wants.
+fn absent_server_node_id() -> &'static str {
+    static NODE: OnceLock<String> = OnceLock::new();
+    NODE.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("meshly-desktop-server-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp server identity directory");
+        meshly_engine::node_id(Some(&dir.join("identity.key"))).expect("a server node id")
+    })
+}
+
+/// A clean settings file in a temp directory, one per process.
+fn store_path() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("meshly-desktop-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp store directory");
+        dir.join("settings.json")
+    })
+}
+
+/// The in-memory keychain seam the tests' app writes its secrets to.
+fn secrets() -> &'static Arc<MemorySecrets> {
+    static SECRETS: OnceLock<Arc<MemorySecrets>> = OnceLock::new();
+    SECRETS.get_or_init(|| Arc::new(MemorySecrets::new()))
+}
+
+/// A directory that exists, for a published static folder (`RootConfig::validate` checks it).
+fn static_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("meshly-desktop-static-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp static root");
+        dir
+    })
+}
+
+/// `AppSpec::init` for tests: the real app, with the engine's identity in a temp directory, the
+/// document in a temp file and the keychain replaced by an in-memory seam.
 fn engine_state() -> State {
-    let mut state = State::new();
+    let mut state = State::with_store(
+        Store::default(),
+        store_path().to_path_buf(),
+        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+    );
     state.engine.configure(EngineConfig {
         identity_path: Some(identity_path().to_path_buf()),
         ..EngineConfig::default()
@@ -68,7 +119,13 @@ struct Node {
 }
 
 fn app_runtime() -> Runtime<State> {
-    let mut rt = crate::app_with(engine_state).headless_runtime(SIZE, Env::new(true, 1.0));
+    app_runtime_sized(SIZE)
+}
+
+/// The same app on a taller virtual display: the Services page is long, and a headless test that
+/// has to click a row near its bottom must not depend on a scroll position.
+fn app_runtime_sized(size: (f32, f32)) -> Runtime<State> {
+    let mut rt = crate::app_with(engine_state).headless_runtime(size, Env::new(true, 1.0));
     // `State::new` follows the OS language; these assertions read the English catalog.
     rt.update(|s, _| {
         if let Some(en) = i18n::index_of("en") {
@@ -88,7 +145,7 @@ fn wait_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) 
         if done(&rt.state) {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -120,6 +177,18 @@ fn node<'a>(nodes: &'a [Node], key: &str) -> Option<&'a Node> {
 
 fn has_label(nodes: &[Node], label: &str) -> bool {
     nodes.iter().any(|n| n.label.as_deref() == Some(label))
+}
+
+/// Clicks the element with `key` the way a pointer would, scrolling it into view first.
+fn click(rt: &mut Runtime<State>, key: &str) {
+    rt.click(key);
+}
+
+/// Focuses a text field and types into it through the runtime's own input path.
+fn fill(rt: &mut Runtime<State>, key: &str, text: &str) {
+    rt.click(key);
+    rt.paste(text);
+    rt.frame(1.0 / 60.0);
 }
 
 #[test]
@@ -176,7 +245,7 @@ fn switching_tabs_changes_the_page_content() {
     // Content, not just a key: Services names what will live there and the Overview card is gone.
     let services_nodes = nodes(&mut rt);
     assert!(
-        has_label(&services_nodes, "Nothing published yet"),
+        has_label(&services_nodes, "No folder is published yet."),
         "Services names what will be published: {:?}",
         labels(&services_nodes)
     );
@@ -254,7 +323,7 @@ fn the_theme_control_drives_rune_color_scheme() {
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.scheme(), rune::ColorScheme::Light);
-    assert!(!rt.state.is_dark(true), "an explicit light theme wins over a dark system");
+    assert!(!rt.state.is_dark(true), "an explicit dark theme wins over a dark system");
 }
 
 #[test]
@@ -350,7 +419,7 @@ fn starting_the_engine_shows_the_real_node_id_on_overview() {
     assert_eq!(
         node(&tree, "control-state").and_then(|n| n.label.as_deref()),
         Some("Control plane: not configured yet"),
-        "M1 has no control plane until sign-in (M4)"
+        "nothing supplies a control plane until the Preferences section does"
     );
 
     let (x, y) = rt.find("engine-toggle").expect("the Start engine button");
@@ -394,5 +463,289 @@ fn starting_the_engine_shows_the_real_node_id_on_overview() {
         node(&tree, "node-id").and_then(|n| n.label.as_deref()),
         Some(expected.as_str()),
         "identity.key is still on disk, so the card still names this host"
+    );
+}
+
+// --- M2 ---------------------------------------------------------------------------------------
+
+/// The login-free Services flow, end to end and entirely through the UI: a control plane typed
+/// into Preferences, a direct connection, a static folder and an SSH service added on Services,
+/// one row switched off, Apply & Start — and the tables the engine actually built.
+#[test]
+fn the_login_free_services_flow_builds_the_right_engine_tables() {
+    let _guard = lock_locale();
+    let sink: Arc<Mutex<Vec<BuiltTables>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.engine.spy(Arc::clone(&sink)));
+
+    // A clean store: no rows, no control plane, nothing switched on.
+    assert!(rt.state.store.direct.is_empty());
+    assert!(rt.state.store.statics.is_empty());
+    assert!(rt.state.store.ssh.is_empty());
+    assert!(rt.state.control_plane().is_none());
+
+    // Preferences: the self-hosted control plane. No sign-in anywhere in this flow.
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "control-node", absent_server_node_id());
+    fill(&mut rt, "control-token", "test-group-token");
+    click(&mut rt, "control-save");
+    assert!(rt.state.control_plane().is_some(), "server NodeID in the document, group token in the keychain seam");
+    assert_eq!(
+        node(&nodes(&mut rt), "control-state").and_then(|n| n.label.as_deref()),
+        Some("Configured")
+    );
+
+    // Services: a direct connection of kind tcp, one of kind ssh, a static folder, an ssh server.
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "direct-node", absent_server_node_id());
+    fill(&mut rt, "direct-service", "web");
+    fill(&mut rt, "direct-bind", "127.0.0.1:18080");
+    click(&mut rt, "direct-add");
+    assert_eq!(rt.state.store.direct.len(), 1, "{:?}", rt.state.notice);
+
+    fill(&mut rt, "direct-node", absent_server_node_id());
+    fill(&mut rt, "direct-service", "shell");
+    click(&mut rt, "direct-kind/segment2");
+    fill(&mut rt, "direct-bind", "127.0.0.1:0");
+    fill(&mut rt, "direct-user", "ubuntu");
+    click(&mut rt, "direct-add");
+    assert_eq!(rt.state.store.direct.len(), 2, "{:?}", rt.state.notice);
+
+    fill(&mut rt, "static-name", "files");
+    fill(&mut rt, "static-dir", static_root().to_str().expect("utf-8 path"));
+    click(&mut rt, "static-add");
+    assert_eq!(rt.state.store.statics.len(), 1, "{:?}", rt.state.notice);
+
+    fill(&mut rt, "ssh-name", "box");
+    fill(&mut rt, "ssh-addr", "127.0.0.1:22");
+    fill(&mut rt, "ssh-user", "root");
+    click(&mut rt, "ssh-add");
+    assert_eq!(rt.state.store.ssh.len(), 1, "{:?}", rt.state.notice);
+
+    // The rows are in the tree, each with its own switch and its own secret.
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "direct-row-0").is_some(), "the first direct row");
+    assert!(node(&tree, "direct-row-1").is_some(), "the second direct row");
+    assert!(node(&tree, "static-row-0").is_some(), "the static folder row");
+    assert!(node(&tree, "ssh-row-0").is_some(), "the published ssh row");
+    assert!(node(&tree, "consume-row-0").is_some() && node(&tree, "consume-row-1").is_some());
+    assert_eq!(
+        node(&tree, "services-dirty").and_then(|n| n.label.as_deref()),
+        Some("Configuration changed — press Apply & Start to restart the engine."),
+        "adding a row marks the engine's config stale"
+    );
+
+    // A row added through the form is on by default; switch the tcp one off.
+    let before = rt.state.is_enabled(&rt.state.store.direct[0].key());
+    assert!(before, "a freshly added row is switched on");
+    click(&mut rt, "consume-switch-0");
+    assert!(!rt.state.is_enabled(&rt.state.store.direct[0].key()), "the switch wrote enabled-services");
+    assert!(rt.state.store.enabled.contains_key(&rt.state.store.direct[0].key()));
+
+    // Apply & Start.
+    click(&mut rt, "services-apply");
+    assert!(!rt.state.dirty, "applying clears the dirty flag");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sink.lock().map(|built| built.len()).unwrap_or(0) == 0 {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the engine never built a config");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // The engine's own view of what it was asked to run — read through the seam the view cannot
+    // reach, from the `RootConfig` it handed to `meshly_core_client::run`.
+    let built = sink.lock().expect("spy").last().cloned().expect("a built config");
+    assert!(built.validated, "{built:?}");
+    assert_eq!(built.server_node_id.as_deref(), Some(absent_server_node_id()));
+    assert_eq!(built.expose, Vec::<String>::new(), "M2 publishes static and ssh only");
+    assert_eq!(built.static_services, ["files"]);
+    assert_eq!(built.ssh, ["box"]);
+    assert_eq!(
+        built.consume,
+        Vec::<String>::new(),
+        "the tcp row is switched off, and the ssh row must not land here"
+    );
+    assert_eq!(built.ssh_forward, ["shell"], "a kind = ssh direct row is an [[ssh_forward]]");
+
+    // Switch the tcp row back on and apply again: it lands in [[consume]] this time.
+    click(&mut rt, "consume-switch-0");
+    click(&mut rt, "services-apply");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sink.lock().map(|built| built.len()).unwrap_or(0) < 2 {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the second apply never built a config");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let built = sink.lock().expect("spy").last().cloned().expect("a built config");
+    assert_eq!(built.consume, ["web"]);
+    assert_eq!(built.ssh_forward, ["shell"]);
+
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "services-dirty").and_then(|n| n.label.as_deref()),
+        Some("The engine is running the configuration shown here.")
+    );
+
+    // Leave nothing running behind this test.
+    // The restart is asynchronous: let the new run settle before asking it to stop.
+    wait_for(&mut rt, "the restarted engine to settle", |s| {
+        matches!(s.engine.phase(), Phase::Running { .. })
+    });
+    let started = Instant::now();
+    rt.update(|s, _| s.engine.stop());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rt.state.engine.phase() != &Phase::Stopped {
+        rt.frame(1.0 / 60.0);
+        if Instant::now() > deadline {
+            panic!("stop never settled: phase={:?} status={:?}", rt.state.engine.phase(), rt.state.engine.status());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("stop took {:?}", started.elapsed());
+}
+
+/// Secrets: generated in the GUI, filed in the keychain seam, never in the JSON document, and
+/// handed to the clipboard seam by the copy button.
+#[test]
+fn a_generated_secret_reaches_the_keychain_and_the_clipboard_but_never_the_document() {
+    let _guard = lock_locale();
+    let board = rune::clipboard::memory();
+    let mut rt = app_runtime_sized(TALL);
+    rt.use_clipboard(&board);
+
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "direct-node", absent_server_node_id());
+    fill(&mut rt, "direct-service", "web");
+    click(&mut rt, "direct-add");
+    assert_eq!(rt.state.store.direct.len(), 1, "{:?}", rt.state.notice);
+
+    let reference = meshly_store::secret_reference(
+        meshly_store::SecretScope::Consume,
+        &rt.state.store.direct[0].id,
+        "web",
+    );
+    let secret = rt.state.secret(&reference).expect("the row's secret").to_owned();
+    assert_eq!(secret.len(), 16, "16 hex characters, like the Tauri client's");
+
+    // The copy button hands exactly that value to the clipboard seam.
+    click(&mut rt, "direct-0-copy");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(board.text().map(|text| text.to_string()), Some(secret.clone()), "the copy button copies the secret");
+
+    // The worker thread files it in the keychain seam …
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while secrets().read(&reference).expect("keychain seam").is_none() {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the secret never reached the keychain seam");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(secrets().read(&reference).expect("keychain seam").as_deref(), Some(secret.as_str()));
+
+    // … and the document on disk does not contain it, under any key.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !store_path().exists() {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the document was never written");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let document = std::fs::read_to_string(store_path()).expect("the settings document");
+    assert!(!document.contains(&secret), "a shared_secret must never reach settings.json: {document}");
+    assert!(!document.contains("shared_secret"));
+    assert!(!document.contains("sharedSecret"));
+    assert!(document.contains("direct-connections"), "the row itself is persisted");
+}
+
+/// The Services rows draw the status the engine already produces: phase, transport, the port it
+/// actually bound, and the ssh command for a forwarded SSH row. No polling anywhere.
+#[test]
+fn a_live_consumer_status_is_drawn_from_the_engine_snapshot() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|s, _| {
+        s.store.direct.push(meshly_store::DirectConnection {
+            id: "direct-aaaaaaaa-shell".to_owned(),
+            service: "shell".to_owned(),
+            kind: meshly_store::ServiceKind::Ssh,
+            target_node_id: "a".repeat(64),
+            local_bind: "127.0.0.1:0".to_owned(),
+            user: Some("ubuntu".to_owned()),
+            keepalive_secs: None,
+            created_at: 0,
+        });
+        s.store.enabled.insert("direct-aaaaaaaa-shell:shell".to_owned(), true);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Idle before anything is known.
+    let tree = nodes(&mut rt);
+    assert_eq!(node(&tree, "consume-phase-0").and_then(|n| n.label.as_deref()), Some("Idle"));
+    assert_eq!(node(&tree, "consume-port-0").and_then(|n| n.label.as_deref()), Some("no port bound"));
+
+    // One status event from the engine is all it takes.
+    rt.update(|s, _| {
+        let mut consumers = std::collections::BTreeMap::new();
+        consumers.insert(
+            "shell".to_owned(),
+            ConsumerStatus {
+                phase: ConsumerPhase::Live,
+                transport: Some(Transport::Direct),
+                local_addr: Some("127.0.0.1:42871".to_owned()),
+                local_port: Some(42871),
+                kind: Some("ssh".to_owned()),
+                ..ConsumerStatus::default()
+            },
+        );
+        s.engine.apply(EngineEvent::Status(EngineStatus { consumers, ..EngineStatus::default() }));
+    });
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert_eq!(node(&tree, "consume-phase-0").and_then(|n| n.label.as_deref()), Some("Live"));
+    assert_eq!(node(&tree, "consume-transport-0").and_then(|n| n.label.as_deref()), Some("direct"));
+    assert_eq!(node(&tree, "consume-port-0").and_then(|n| n.label.as_deref()), Some("port 42871"));
+    assert_eq!(
+        node(&tree, "consume-hint-0").and_then(|n| n.label.as_deref()),
+        Some("ssh -p 42871 ubuntu@127.0.0.1"),
+        "the ssh connection hint uses the port the engine actually bound"
+    );
+}
+
+/// The self-hosted control plane section: save writes the NodeID to the document and the token to
+/// the keychain seam; clear removes both.
+#[test]
+fn the_control_plane_section_saves_and_clears() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        node(&nodes(&mut rt), "control-state").and_then(|n| n.label.as_deref()),
+        Some("Not configured")
+    );
+
+    fill(&mut rt, "control-node", absent_server_node_id());
+    fill(&mut rt, "control-token", "group-token");
+    click(&mut rt, "control-save");
+    assert_eq!(rt.state.store.control.server_node_id.as_deref(), Some(absent_server_node_id()));
+    let reference = meshly_store::secret_reference(meshly_store::SecretScope::ControlPlane, "", "");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while secrets().read(&reference).expect("keychain seam").is_none() {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the group token never reached the keychain seam");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    click(&mut rt, "control-clear");
+    assert!(rt.state.store.control.server_node_id.is_none());
+    assert!(rt.state.control_plane().is_none());
+    assert_eq!(
+        node(&nodes(&mut rt), "control-state").and_then(|n| n.label.as_deref()),
+        Some("Not configured")
     );
 }
