@@ -24,18 +24,24 @@
 //! * **Theme switching goes through Rune.** `Tx::set_color_scheme` is what repaints native window
 //!   chrome; the three-state preference is resolved with `meshly_theme::resolve`.
 
-use rune::{Align, Color, Cx, El, Icon, ScrollSpec, Tx, col, el, icon, row, text};
+use std::time::Duration;
+
+use rune::{Align, Color, Cx, El, FileDialogOptions, Icon, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, Card, ControlSize, Kit, SegmentedControl,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, Card, ControlSize, Kit, SegmentedControl, Switch,
+    TextInput,
 };
 
-use meshly_engine::{ControlPhase, Phase};
-use meshly_store::Theme;
+use meshly_engine::{ConsumerPhase, ControlPhase, Phase, Transport};
+use meshly_store::{SecretScope, ServiceKind, Theme, secret_reference};
 use meshly_theme::{icons, tokens};
 
 use crate::i18n::{self, t, tf, tn};
-use crate::state::{State, Tab};
+use crate::state::{Candidate, State, Tab};
+
+/// How long a copied secret stays on the clipboard before Rune clears it.
+const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
 
 /// The window: wide enough for the widest page (Services) at its default sidebar, short enough to
 /// fit a laptop's 900 pt working area with the menu bar.
@@ -301,48 +307,642 @@ fn overview(s: &State, k: &Kit) -> El {
 }
 
 fn services(s: &State, k: &Kit) -> El {
-    // The engine's status is the source: M2's rows are built from these, so the count already is.
-    let consumers = s.engine.status().consumers.len() as u64;
+    let candidates = s.candidates();
+    // The engine's status is the source: a row's phase, transport and bound port are whatever the
+    // last snapshot said. Nothing here polls.
+    let consumers = candidates.len() as u64;
+
     page(
         Tab::Services,
         vec![
             page_intro(t!("services.subtitle"), k),
+            apply_bar(s, k),
             // Plural through the catalog: zh has one form, en has two.
             text(tn!("services.count", consumers))
                 .font(k.ty.caption())
                 .color(k.c.text_faint),
-            section(
-                t!("services.publish.title"),
-                empty_state(
-                    &icons::SERVICES,
-                    t!("services.publish.empty.title"),
-                    t!("services.publish.empty.body"),
-                    k,
-                ),
-                k,
-            ),
-            section(
-                t!("services.direct.title"),
-                empty_state(
-                    &icons::OVERVIEW,
-                    t!("services.direct.empty.title"),
-                    t!("services.direct.empty.body"),
-                    k,
-                ),
-                k,
-            ),
-            section(
-                t!("services.consume.title"),
-                empty_state(
-                    &icons::DEVICES,
-                    t!("services.consume.empty.title"),
-                    t!("services.consume.empty.body"),
-                    k,
-                ),
-                k,
-            ),
+            section(t!("services.publish.title"), publish_body(s, k), k),
+            section(t!("services.direct.title"), direct_body(s, k), k),
+            section(t!("services.consume.title"), consume_body(s, candidates, k), k),
         ],
     )
+}
+
+/// Apply & Start, what it will do, and whatever the engine or a form last refused.
+fn apply_bar(s: &State, k: &Kit) -> El {
+    let mut body = vec![
+        row()
+            .key("services-apply-row")
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                Button::new(t!("services.apply.button"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State| s.apply())
+                    .build(k)
+                    .key("services-apply"),
+            )
+            .child(
+                text(if s.dirty { t!("services.apply.dirty") } else { t!("services.apply.clean") })
+                    .key("services-dirty")
+                    .font(k.ty.caption())
+                    .color(if s.dirty { k.c.warning.icon } else { k.c.text_muted })
+                    .wrap()
+                    .grow(1.0),
+            ),
+    ];
+    if let Some(message) = s.engine.config_error() {
+        body.push(
+            text(tf!("services.apply.error", "message" => message))
+                .key("services-engine-error")
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if let Some(message) = s.notice.as_deref() {
+        body.push(
+            text(message.to_owned())
+                .key("services-notice")
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    surface(body, k).key("services-apply-bar")
+}
+
+/// The provider side: the static folders and SSH servers this device publishes.
+fn publish_body(s: &State, k: &Kit) -> El {
+    let mut body: Vec<El> = Vec::new();
+    body.push(
+        text(t!("services.publish.static.title"))
+            .key("publish-static-title")
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+    );
+    if s.store.statics.is_empty() {
+        body.push(muted(t!("services.publish.static.empty"), k).key("publish-static-empty"));
+    }
+    for (index, row) in s.store.statics.iter().enumerate() {
+        body.push(static_row(s, index, row, k));
+    }
+    body.push(static_form(s, k).key("static-form"));
+    body.push(el().key("publish-divider").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
+    body.push(
+        text(t!("services.publish.ssh.title"))
+            .key("publish-ssh-title")
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+    );
+    if s.store.ssh.is_empty() {
+        body.push(muted(t!("services.publish.ssh.empty"), k).key("publish-ssh-empty"));
+    }
+    for (index, row) in s.store.ssh.iter().enumerate() {
+        body.push(ssh_row(s, index, row, k));
+    }
+    body.push(ssh_form(s, k).key("ssh-form"));
+    surface(body, k).key("publish-body")
+}
+
+fn static_row(s: &State, index: usize, row: &meshly_store::StaticFolder, k: &Kit) -> El {
+    let reference = secret_reference(SecretScope::Static, "", &row.name);
+    row_shell(
+        format!("static-row-{index}"),
+        row.name.clone(),
+        vec![
+            text(row.root_dir.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .truncate_middle()
+                .w_full(),
+            text(if row.allow_directory_listing {
+                t!("services.publish.static.listing.on")
+            } else {
+                t!("services.publish.static.listing.off")
+            })
+            .font(k.ty.caption())
+            .color(k.c.text_faint),
+        ],
+        secret_controls(s, &reference, &format!("static-{index}"), k),
+        move |s: &mut State| s.remove_static(index),
+        k,
+    )
+}
+
+fn ssh_row(s: &State, index: usize, row: &meshly_store::SshServer, k: &Kit) -> El {
+    let reference = secret_reference(SecretScope::Ssh, "", &row.name);
+    let mut lines = vec![
+        text(row.local_addr.clone())
+            .font(k.ty.mono)
+            .color(k.c.text_muted)
+            .w_full(),
+    ];
+    if let Some(user) = row.user.as_deref() {
+        lines.push(muted(&tf!("services.publish.ssh.user.value", "user" => user), k));
+    }
+    if let Some(keepalive) = row.keepalive_secs {
+        lines.push(muted(&tf!("services.publish.ssh.keepalive.value", "seconds" => keepalive), k));
+    }
+    row_shell(
+        format!("ssh-row-{index}"),
+        row.name.clone(),
+        lines,
+        secret_controls(s, &reference, &format!("ssh-{index}"), k),
+        move |s: &mut State| s.remove_ssh(index),
+        k,
+    )
+}
+
+fn static_form(s: &State, k: &Kit) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.forms.static_name)
+                        .label(t!("services.publish.static.name"))
+                        .placeholder(t!("services.publish.static.name"))
+                        .width(Some(180.0))
+                        .on_edit(|s: &mut State| &mut s.forms.static_name)
+                        .build(k)
+                        .key("static-name"),
+                )
+                .child(
+                    TextInput::new(&s.forms.static_dir)
+                        .label(t!("services.publish.static.dir"))
+                        .placeholder(t!("services.publish.static.dir"))
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.forms.static_dir)
+                        .build(k)
+                        .key("static-dir")
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new(t!("services.publish.static.browse"))
+                        .variant(ButtonVariant::Neutral)
+                        .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                            // The dialog opens after this frame and answers on a later one; no
+                            // directory walk ever happens on the frame thread.
+                            tx.open_folder(
+                                FileDialogOptions { title: t!("services.publish.static.browse").to_owned(), ..FileDialogOptions::default() },
+                                |s: &mut State, answer, _| {
+                                    if let Ok(Some(path)) = answer {
+                                        s.forms.static_dir.text = path.display().to_string();
+                                    }
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("static-browse"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    Switch::new(s.forms.static_listing)
+                        .label(t!("services.publish.static.listing"))
+                        .on_toggle(|s: &mut State| s.forms.static_listing = !s.forms.static_listing)
+                        .build(k)
+                        .key("static-listing"),
+                )
+                .child(el().grow(1.0).a11y_hidden())
+                .child(
+                    Button::new(t!("services.publish.static.add"))
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| {
+                            s.add_static();
+                        })
+                        .build(k)
+                        .key("static-add"),
+                ),
+        )
+}
+
+fn ssh_form(s: &State, k: &Kit) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.forms.ssh_name)
+                        .label(t!("services.publish.ssh.name"))
+                        .placeholder(t!("services.publish.ssh.name"))
+                        .width(Some(140.0))
+                        .on_edit(|s: &mut State| &mut s.forms.ssh_name)
+                        .build(k)
+                        .key("ssh-name"),
+                )
+                .child(
+                    TextInput::new(&s.forms.ssh_addr)
+                        .label(t!("services.publish.ssh.addr"))
+                        .placeholder(t!("services.publish.ssh.addr"))
+                        .width(Some(160.0))
+                        .on_edit(|s: &mut State| &mut s.forms.ssh_addr)
+                        .build(k)
+                        .key("ssh-addr"),
+                )
+                .child(
+                    TextInput::new(&s.forms.ssh_user)
+                        .label(t!("services.publish.ssh.user"))
+                        .placeholder(t!("services.publish.ssh.user"))
+                        .width(Some(140.0))
+                        .on_edit(|s: &mut State| &mut s.forms.ssh_user)
+                        .build(k)
+                        .key("ssh-user"),
+                )
+                .child(
+                    TextInput::new(&s.forms.ssh_keepalive)
+                        .label(t!("services.publish.ssh.keepalive"))
+                        .placeholder(t!("services.publish.ssh.keepalive"))
+                        .width(Some(150.0))
+                        .on_edit(|s: &mut State| &mut s.forms.ssh_keepalive)
+                        .build(k)
+                        .key("ssh-keepalive"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(el().grow(1.0).a11y_hidden())
+                .child(
+                    Button::new(t!("services.publish.ssh.add"))
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| {
+                            s.add_ssh();
+                        })
+                        .build(k)
+                        .key("ssh-add"),
+                ),
+        )
+}
+
+/// The direct connections this device keeps entirely on this machine.
+fn direct_body(s: &State, k: &Kit) -> El {
+    let mut body: Vec<El> = Vec::new();
+    if s.store.direct.is_empty() {
+        body.push(muted(t!("services.direct.empty.body"), k).key("direct-empty"));
+    }
+    for (index, row) in s.store.direct.iter().enumerate() {
+        let reference = secret_reference(SecretScope::Consume, &row.id, &row.service);
+        let mut lines = vec![
+            text(row.target_node_id.clone())
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .truncate_middle()
+                .w_full(),
+            muted(
+                &tf!(
+                    "services.direct.summary",
+                    "kind" => kind_label(row.kind),
+                    "bind" => row.local_bind.clone()
+                ),
+                k,
+            ),
+        ];
+        if let Some(user) = row.user.as_deref() {
+            lines.push(muted(&tf!("services.publish.ssh.user.value", "user" => user), k));
+        }
+        body.push(row_shell(
+            format!("direct-row-{index}"),
+            row.service.clone(),
+            lines,
+            secret_controls(s, &reference, &format!("direct-{index}"), k),
+            move |s: &mut State| s.remove_direct(index),
+            k,
+        ));
+    }
+    body.push(direct_form(s, k).key("direct-form"));
+    surface(body, k).key("direct-body")
+}
+
+fn direct_form(s: &State, k: &Kit) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.forms.direct_node)
+                        .label(t!("services.direct.node"))
+                        .placeholder(t!("services.direct.node"))
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.forms.direct_node)
+                        .build(k)
+                        .key("direct-node")
+                        .grow(1.0),
+                )
+                .child(
+                    TextInput::new(&s.forms.direct_service)
+                        .label(t!("services.direct.service"))
+                        .placeholder(t!("services.direct.service"))
+                        .width(Some(140.0))
+                        .on_edit(|s: &mut State| &mut s.forms.direct_service)
+                        .build(k)
+                        .key("direct-service"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    SegmentedControl::new(
+                        &[t!("services.kind.tcp"), t!("services.kind.static"), t!("services.kind.ssh")],
+                        Some(s.forms.direct_kind),
+                    )
+                    .label(t!("services.direct.kind"))
+                    .on_pick(|s: &mut State, index: usize, _: &mut Tx| s.forms.direct_kind = index)
+                    .build(k)
+                    .key("direct-kind"),
+                )
+                .child(
+                    TextInput::new(&s.forms.direct_bind)
+                        .label(t!("services.direct.bind"))
+                        .placeholder(t!("services.direct.bind"))
+                        .width(Some(160.0))
+                        .on_edit(|s: &mut State| &mut s.forms.direct_bind)
+                        .build(k)
+                        .key("direct-bind"),
+                )
+                .child(
+                    TextInput::new(&s.forms.direct_user)
+                        .label(t!("services.direct.user"))
+                        .placeholder(t!("services.direct.user"))
+                        .width(Some(140.0))
+                        .on_edit(|s: &mut State| &mut s.forms.direct_user)
+                        .build(k)
+                        .key("direct-user"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(el().grow(1.0).a11y_hidden())
+                .child(
+                    Button::new(t!("services.direct.add"))
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| {
+                            s.add_direct();
+                        })
+                        .build(k)
+                        .key("direct-add"),
+                ),
+        )
+}
+
+/// The merged consume list: one row per service key, its switch, and the live status the engine
+/// last reported for that service name.
+fn consume_body(s: &State, candidates: Vec<Candidate>, k: &Kit) -> El {
+    if candidates.is_empty() {
+        return empty_state(
+            &icons::DEVICES,
+            t!("services.consume.empty.title"),
+            t!("services.consume.empty.body"),
+            k,
+        );
+    }
+    let mut body: Vec<El> = Vec::new();
+    for (index, row) in candidates.iter().enumerate() {
+        body.push(consume_row(s, index, row, k));
+    }
+    surface(body, k).key("consume-body")
+}
+
+fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
+    let status = s.engine.status().consumers.get(&candidate.service);
+    let enabled = s.is_enabled(&candidate.key);
+    let key = candidate.key.clone();
+
+    let phase = match status.map(|status| status.phase).unwrap_or_default() {
+        ConsumerPhase::Idle => t!("services.status.phase.idle"),
+        ConsumerPhase::Dialing => t!("services.status.phase.dialing"),
+        ConsumerPhase::Live => t!("services.status.phase.live"),
+        ConsumerPhase::Failed => t!("services.status.phase.failed"),
+    };
+    let transport = match status.and_then(|status| status.transport) {
+        Some(Transport::Direct) => t!("services.status.transport.direct"),
+        Some(Transport::Relay) => t!("services.status.transport.relay"),
+        None => t!("services.status.transport.none"),
+    };
+    let port = match status.and_then(|status| status.local_port) {
+        Some(port) => tf!("services.status.port", "port" => port),
+        None => t!("services.status.port.none").to_owned(),
+    };
+
+    let mut children = vec![
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(candidate.service.clone())
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            )
+            .child(Badge::new(kind_label(candidate.kind)).variant(BadgeVariant::Subtle).build(k))
+            .child(el().grow(1.0).a11y_hidden())
+            .child(
+                Switch::new(enabled)
+                    .label(t!("services.consume.enabled"))
+                    .hide_label()
+                    .on_toggle(move |s: &mut State| {
+                        let on = !s.is_enabled(&key);
+                        s.set_enabled(&key, on);
+                    })
+                    .build(k)
+                    .key(format!("consume-switch-{index}")),
+            ),
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                text(phase.to_owned())
+                    .key(format!("consume-phase-{index}"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+            )
+            .child(
+                text(transport.to_owned())
+                    .key(format!("consume-transport-{index}"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+            )
+            .child(
+                text(port)
+                    .key(format!("consume-port-{index}"))
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted),
+            ),
+    ];
+    if let Some(hint) = ssh_hint(candidate, status.and_then(|status| status.local_port)) {
+        children.push(
+            text(hint)
+                .key(format!("consume-hint-{index}"))
+                .font(k.ty.mono)
+                .color(k.c.text_faint),
+        );
+    }
+    if let Some(error) = status.and_then(|status| status.last_error.as_deref()) {
+        children.push(
+            text(error.to_owned())
+                .key(format!("consume-error-{index}"))
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    col()
+        .key(format!("consume-row-{index}"))
+        .w_full()
+        .gap(6.0)
+        .padding(12.0)
+        .fill(k.c.layer_02)
+        .radius(k.radius.sm)
+        .items_start()
+        .children(children)
+}
+
+/// The ssh command the Tauri client showed for a forwarded SSH row once the engine reported the
+/// port it actually bound.
+fn ssh_hint(row: &Candidate, port: Option<u16>) -> Option<String> {
+    if row.kind != ServiceKind::Ssh {
+        return None;
+    }
+    let port = port?;
+    Some(match row.user.as_deref() {
+        Some(user) => format!("ssh -p {port} {user}@127.0.0.1"),
+        None => format!("ssh -p {port} 127.0.0.1"),
+    })
+}
+
+fn kind_label(kind: ServiceKind) -> &'static str {
+    match kind {
+        ServiceKind::Tcp => t!("services.kind.tcp"),
+        ServiceKind::Static => t!("services.kind.static"),
+        ServiceKind::Ssh => t!("services.kind.ssh"),
+    }
+}
+
+/// One row's shell: its name, its detail lines, its secret controls and a Remove button.
+fn row_shell(
+    key: String,
+    name: String,
+    lines: Vec<El>,
+    controls: El,
+    remove: impl Fn(&mut State) + 'static,
+    k: &Kit,
+) -> El {
+    let mut children = vec![row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(name).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(el().grow(1.0).a11y_hidden())
+        .child(
+            Button::new(t!("services.remove"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(remove)
+                .build(k),
+        )];
+    children.extend(lines);
+    children.push(controls);
+    col()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .padding(12.0)
+        .fill(k.c.layer_02)
+        .radius(k.radius.sm)
+        .items_start()
+        .children(children)
+}
+
+/// The secret line: the value (or "none yet"), a generate/regenerate button, and the copy button
+/// that is not optional — it is how a user hands the secret to another device.
+fn secret_controls(s: &State, reference: &str, key: &str, k: &Kit) -> El {
+    let known = s.secret(reference).map(str::to_owned);
+    let owned = reference.to_owned();
+    let copy_reference = reference.to_owned();
+    let generate_key = format!("{key}-secret");
+    let copy_key = format!("{key}-copy");
+    let value_key = format!("{key}-value");
+
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(match known.as_deref() {
+                Some(secret) => secret.to_owned(),
+                None => t!("services.secret.none").to_owned(),
+            })
+            .key(value_key)
+            .font(k.ty.mono)
+            .color(if known.is_some() { k.c.text_base } else { k.c.text_faint })
+            .truncate_middle()
+            .grow(1.0),
+        )
+        .child(
+            Button::new(if known.is_some() {
+                t!("services.secret.regenerate")
+            } else {
+                t!("services.secret.generate")
+            })
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| s.generate_secret(&owned))
+            .build(k)
+            .key(generate_key),
+        )
+        .child(
+            Button::new(t!("services.secret.copy"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(known.is_none())
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(secret) = s.secret(&copy_reference) {
+                        let _ = tx.copy_secret(secret.to_owned(), SECRET_CLIPBOARD_TTL);
+                    }
+                })
+                .build(k)
+                .key(copy_key),
+        )
+}
+
+fn muted(body: &str, k: &Kit) -> El {
+    text(body.to_owned())
+        .font(k.ty.caption())
+        .color(k.c.text_muted)
+        .wrap()
+        .w_full()
 }
 
 fn devices(_s: &State, k: &Kit) -> El {
@@ -452,6 +1052,76 @@ fn preferences(s: &State, k: &Kit) -> El {
     )
     .key("preferences-about");
 
+    let control = surface(
+        vec![
+            text(t!("preferences.control.title"))
+                .font(meshly_theme::SECTION_TITLE)
+                .color(k.c.text_base),
+            text(t!("preferences.control.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.forms.control_node)
+                        .label(t!("preferences.control.node"))
+                        .placeholder(t!("preferences.control.node"))
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.forms.control_node)
+                        .build(k)
+                        .key("control-node")
+                        .grow(1.0),
+                )
+                .child(
+                    TextInput::new(&s.forms.control_token)
+                        .label(t!("preferences.control.token"))
+                        .placeholder(t!("preferences.control.token"))
+                        .secure()
+                        .width(Some(200.0))
+                        .on_edit(|s: &mut State| &mut s.forms.control_token)
+                        .build(k)
+                        .key("control-token"),
+                ),
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    Button::new(t!("preferences.control.save"))
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| {
+                            s.save_control_plane();
+                        })
+                        .build(k)
+                        .key("control-save"),
+                )
+                .child(
+                    Button::new(t!("preferences.control.clear"))
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.clear_control_plane())
+                        .build(k)
+                        .key("control-clear"),
+                )
+                .child(el().grow(1.0).a11y_hidden())
+                .child(
+                    text(if s.control_plane().is_some() {
+                        t!("preferences.control.state.configured")
+                    } else {
+                        t!("preferences.control.state.empty")
+                    })
+                    .key("control-state")
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+                ),
+        ],
+        k,
+    )
+    .key("preferences-control");
+
     // What M5 adds, named rather than mocked: an empty control that does nothing is worse than a
     // sentence that says when it arrives.
     let later = Callout::new()
@@ -465,6 +1135,7 @@ fn preferences(s: &State, k: &Kit) -> El {
         vec![
             page_intro(t!("preferences.subtitle"), k),
             appearance,
+            control,
             about,
             later,
         ],

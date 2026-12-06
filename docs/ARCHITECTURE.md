@@ -1,8 +1,9 @@
 # Architecture
 
-M1 is the shell plus a real engine: `meshly-core` runs in process, the Overview shows this host's
-NodeID, and the status plumbing that M2's service rows read is already live. This file records the
-shape the milestones grow into, so M2–M6 add code instead of re-deciding structure.
+M2 is the shell, a real engine and a real Services tab: `meshly-core` runs in process, the Overview
+shows this host's NodeID, the Services rows draw the engine's own status, and `meshly-store` writes
+a JSON document and the keychain. This file records the shape the milestones grow into, so M3–M6
+add code instead of re-deciding structure.
 
 ## Crates
 
@@ -23,7 +24,7 @@ shape the milestones grow into, so M2–M6 add code instead of re-deciding struc
 | `theme` | meshly's kit tokens for light/dark, the app's line icons | real |
 | `engine` | the **only** crate that names `meshly-core`: the engine thread, identity, typed commands and events | real (M1) |
 | `net` | `reqwest` + cookie jar, the loopback sign-in handoff | typed contract, no dependency (M4) |
-| `store` | one JSON document + keychain secrets | key schema, no I/O (M2) |
+| `store` | one JSON document + keychain secrets | real (M2): atomic JSON write, `SecretStore` seam, worker thread |
 
 Rules:
 
@@ -33,8 +34,10 @@ Rules:
   sides, plus a polled `status.json`).
 - **`theme` is the only place a colour, radius or type size is written.** A view that needs a colour
   the kit has no slot for reads `meshly_theme::tokens(dark)`, never a literal `#rrggbb`.
-- Stub crates (`net`, `store`) carry the API they will implement, with doc comments naming the
-  milestone, and still have **no dependencies**: `cargo build` pays only for what runs.
+- `store` is the only crate that touches the filesystem or the keychain. It exposes a blocking
+  `Store::load_from` / `save_to` pair plus the `StoreIo` handle (jobs out, events back through the
+  Rune waker) that the app actually uses, so no file write and no keychain call ever happens on the
+  frame thread. `net` stays a dependency-free contract until M4.
 - `engine` depends on `meshly-core` by pinned `rev` (`419f3cd…`, see `README.md`) and on `rune` for
   `task::serve`/`Waker`. It takes no dependency on the UI beyond those types: `app` cannot name
   `meshly_core_client`, and a test that compares the card's text with the identity file calls
@@ -113,9 +116,9 @@ UI thread ── Job::Start(config) ──▶ rune::task::serve thread `meshly-e
   generated and formatted in one place; the UI renders whatever it is given and never touches the
   file.
 
-What is still missing by design: no control plane is configured (sign-in, M4), so
-`EngineConfig::control` is `None` and the control phase is `NotConfigured`; no consumer tables exist
-until M2, so `EngineStatus::consumers` is empty — never filled with placeholders.
+What is still missing by design: without a control plane in Preferences `EngineConfig::control` is
+`None`, the control phase is `NotConfigured` and an Apply says so instead of dialling; with no
+services configured `EngineStatus::consumers` is empty — never filled with placeholders.
 
 ## Threading
 
@@ -171,10 +174,24 @@ one).
 Rune's own component labels (a dialog's Close, a field's Clear …) are English unless the app names
 them: `i18n::install_labels` maps the ones this UI can produce and leaves the rest to Rune.
 
-## What M2 changes
+## What M2 added
 
-- `engine` gains the service tables: `Apply` builds the engine's own `RootConfig` sections from the
-  stored rows (`expose` / `static` / `ssh` / `consume` / `ssh_forward`) and `SetConsumer` drives one
-  row; `EngineEvent::Consumer` and `Traffic` stop being no-ops.
-- `app` gains the Services rows, reading `EngineStatus::consumers` and the `ServiceKey` merge.
-- `store` starts writing `settings.json`; `shared_secret` moves to `rune::credentials`.
+- **`engine` owns the tables.** `EngineConfig::services` is a typed `Services` value (`expose`,
+  `statics`, `ssh`, `consume`, `ssh_forward`); `root_config` turns it into meshly-core's
+  `RootConfig`, calls `validate()` and surfaces the message as `EngineEvent::ConfigError` instead of
+  starting a half-configured engine. `Engine::apply_services` sends one job that tears the previous
+  run down (cancel, join, endpoint closed) before binding anything new.
+- **A test seam that the UI cannot reach.** `Engine::spy` records a `BuiltTables` read back out of
+  the `RootConfig` the engine actually handed to `run`; the app's login-free flow test asserts the
+  table shapes through it.
+- **`app` draws the rows.** `state::merge_rows` merges the cloud and direct sources by
+  `serviceKey(id, service)` (cloud rows first, as in the Tauri client); the Services page renders
+  one switch per merged row plus the phase / transport / bound port / ssh hint the last engine
+  snapshot reported. Secrets live in `State::secrets`, filled from the keychain by the store's
+  worker and never written to the document.
+- **`store` is real.** `<config_dir>/meshly-desktop/settings.json` with the Tauri client's own key
+  names and row shapes, an atomic temp-file + rename write, the `SecretStore` seam
+  (`KeychainSecrets` / `MemorySecrets`), and a migration of a Tauri-era plaintext secret into the
+  keychain.
+- **Preferences gained the self-hosted control plane** (server NodeID in the document, group token
+  in the keychain). It is one self-contained surface so M5 can restyle it.

@@ -29,20 +29,20 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 | [x] | NodeID shown on Overview | the identity card shows what `meshly_engine::node_id` returns for this host's identity file; the headless test compares the card's accessibility text with that string | M1 |
 | [x] | Identity at `<config_dir>/meshly-core/identity.key` | loaded through `meshly_core_client::node_id` on the engine thread (which generates and persists it); the UI never reads the file | M1 |
 | [x] | NodeID matches `meshly-core-client id` | the same library call the CLI makes, and upstream pins lib == CLI (`crates/client/tests/cli_id.rs`); our tests never shell out | M1 |
-| [~] | Consumer status: idle / dialing / live / failed, direct vs relay, bound port | `EngineStatus::consumers` carries phase, transport, bound port, last error and stream count from the engine's snapshots, once per actual change; the Services rows that draw it are M2 | M1 state / M2 rows |
+| [x] | Consumer status: idle / dialing / live / failed, direct vs relay, bound port | `EngineStatus::consumers` carries phase, transport, bound port, last error and stream count from the engine's snapshots, once per actual change; the Services rows draw all of it (`consume-phase-*`, `consume-transport-*`, `consume-port-*`, `consume-hint-*`). Verified live against a real `meshly-core-server`: `crates/engine/tests/live_server.rs` reaches `Live` / `direct` and connects to the reported port | M1 state / M2 rows |
 | [ ] | Core stdout/stderr in a log pane | `EngineEvent::Log` is declared | M5 |
 
 ## Services
 
 | | Feature | Rune client | M |
 |---|---|---|---|
-| [ ] | Direct connections: NodeID + service + kind (tcp/static/ssh) + user + local bind | purely local, no account | M2 |
-| [ ] | Static-folder publish: directory picker, list-directory flag | `Tx::open_files` + `native-file-dialog` | M2 |
-| [ ] | SSH publish: addr / user / keepalive | engine config types built directly | M2 |
-| [ ] | Consume toggles: cloud rows + direct rows merged by `serviceKey(id, service)` | `meshly_engine::ServiceKey`, one toggle per merged row | M2 |
-| [ ] | Apply & Start sends the right table shape (`consume` vs `ssh_forward`) | typed config, no mirrored TOML | M2 |
-| [ ] | Per-service HMAC `shared_secret`: generate + **copy button** (not removable) | `Tx::copy`; secret in the keychain, not the JSON | M2 |
-| [ ] | Live traffic counters per tunnel | `Live<T>` from `EngineEvent::Traffic` | M2 |
+| [x] | Direct connections: NodeID + service + kind (tcp/static/ssh) + user + local bind | purely local, no account; added and removed on the Services tab, stored under `direct-connections` | M2 |
+| [x] | Static-folder publish: directory picker, list-directory flag | `Tx::open_folder` (the folder-only dialog), `static-folders` | M2 |
+| [x] | SSH publish: addr / user / keepalive | engine config types built directly; `ssh-servers` | M2 |
+| [~] | Consume toggles: cloud rows + direct rows merged by `serviceKey(id, service)` | `meshly_store::service_key` + `state::merge_rows`; one toggle per merged row writing `enabled-services`. The cloud source arrives with M4 — the merge is written once and unit-tested against a fake cloud row that collides with a direct row | M2 |
+| [x] | Apply & Start sends the right table shape (`consume` vs `ssh_forward`) | typed `Services` → `RootConfig`; the app test reads the built tables through `Engine::spy` and asserts a `kind = ssh` row is in `ssh_forward` and a `tcp` row in `consume`. `[[expose]]` is wired and unit-tested but the UI publishes static and ssh only | M2 |
+| [x] | Per-service HMAC `shared_secret`: generate + **copy button** (not removable) | `Tx::copy_secret` (30 s TTL); secret in the keychain seam, never in the JSON — asserted by a test that reads the written document back | M2 |
+| [ ] | Live traffic counters per tunnel | `Live<T>` from `EngineEvent::Traffic` (still a no-op; M5) | M5 |
 
 ## Pairing
 
@@ -69,6 +69,7 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 | [x] | Three-state theme control (light / dark / system) wired to `ColorScheme` | `SegmentedControl` → `store.theme` → `Tx::set_color_scheme` | M0 |
 | [x] | About block: version, Rune rev, licence line | `preferences.about.*` | M0 |
 | [~] | Worker URL field | store key + `Endpoint::set_endpoint` exist; no control | M5 |
+| [x] | Self-hosted control plane (server NodeID + group token) | Preferences section; NodeID in the document, group token in the keychain. M5 restyles it — it is one self-contained surface | M2 |
 | [ ] | Launch at login | `rune::login_item` | M5 |
 | [ ] | Tray icon, single instance, notifications | `App::tray`, `App::single_instance`, `rune-notify` | M5 |
 
@@ -78,8 +79,8 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 |---|---|---|---|
 | [x] | i18n with `en` + `zh` catalogs | `rune-i18n` codegen, compile-time-checked keys, CLDR plurals | M0 |
 | [~] | meshly theme (ember + graphite, light/dark) | `meshly-theme`, derived from `meshly-web/src/styles/app.css` | M0 |
-| [~] | Local persistence: `enabled-services`, `direct-connections`, `ssh-servers`, `static-folders`, `locale`, `theme` | key schema in `meshly-store`; nothing is written yet | M2 |
-| [ ] | Secrets in the system keychain | `rune::credentials`, migrated out of the plaintext field | M2 |
+| [x] | Local persistence: `enabled-services`, `direct-connections`, `ssh-servers`, `static-folders`, `locale`, `theme` | `meshly-store` writes `<config_dir>/meshly-desktop/settings.json` (atomic temp + rename) from its own worker thread; plus the additive `control-plane` key | M2 |
+| [x] | Secrets in the system keychain | `rune::credentials` behind `SecretStore`; a Tauri-era plaintext `shared_secret` / `sharedSecret` is migrated into the keychain and dropped on the next write | M2 |
 | [ ] | App icon and `.app` bundle | `scripts/mac-app` + `rune-mac`; mind the embedded-SVG copy in `meshly-web/scripts/regen-brand-pngs.mjs` | M6 |
 | [ ] | Signing and notarisation | no bundler in Rune; built by hand | M6 |
 
