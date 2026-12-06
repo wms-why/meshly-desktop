@@ -3,6 +3,22 @@ name = "meshly-net"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "meshly-web HTTP client for the desktop app: reqwest + cookie jar (M0: contract only)."
+description = "meshly-web HTTP client for the desktop app: reqwest + cookie jar, the browser sign-in handoff."
 
 [dependencies]
+# The one HTTP client in the workspace. `cookies` is the session: a reqwest `Jar` is the only
+# place the session cookie lives, and every request goes through it. The default TLS backend of
+# reqwest 0.13 is rustls, which is already in the graph through iroh — no second TLS stack.
+reqwest = { version = "0.13", features = ["json", "cookies"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `rune::task::serve` (the worker thread) and `rune::Waker` (the frame wake-up), same seam as the
+# engine and store crates.
+rune = { workspace = true }
+# The worker's runtime: every request and the loopback wait run on tokio, never on a frame.
+# `net` for the loopback listener, `sync` for the cancellable handoff.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
+
+[dev-dependencies]
+# The fake meshly-web in `tests/` is a raw TCP listener: it needs its own runtime to drive it.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"] }

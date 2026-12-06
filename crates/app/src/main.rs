@@ -2,8 +2,8 @@
 //!
 //! The binary is deliberately thin: `main` builds the [`App`], [`state`] owns the one `State`,
 //! [`view`] draws it, [`i18n`] supplies every string. There is no window plumbing, no IPC layer and
-//! no sidecar channel in this file — the engine will be driven in process (M1) and meshly-web will
-//! be reached through `meshly-net` (M4), both by typed commands rather than by files and sockets.
+//! no sidecar channel in this file — the engine is driven in process and meshly-web is reached
+//! through `meshly-net`, both by typed commands rather than by files and sockets.
 //!
 //! Debug builds (so: `cargo run`, and `cargo build` by default) include Rune's headless tooling:
 //!

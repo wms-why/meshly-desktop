@@ -36,10 +36,11 @@ use meshly_engine::{
     BuiltTables, ConsumerPhase, ConsumerStatus, EngineConfig, EngineEvent, EngineStatus, PairOutcome,
     PairedService, Phase, Transport,
 };
+use meshly_net::{Account, Device, Event, ServiceRow, Session, SignInPhase};
 use meshly_store::{MemorySecrets, SecretStore, Store};
 
 use crate::i18n::{self, lock_locale, t};
-use crate::state::{PairState, State, Tab};
+use crate::state::{PairState, RowSource, State, Tab, session_reference};
 use crate::view;
 
 const SIZE: (f32, f32) = (1000.0, 680.0);
@@ -981,4 +982,290 @@ fn the_pairing_card_renders_from_the_chinese_catalog() {
         node(&tree, "pair-added").and_then(|n| n.label.as_deref()),
         Some("已导入 web。按“应用并启动”连接它。")
     );
+}
+
+// --- M4: the account (meshly-web) -------------------------------------------------------------
+
+/// The NodeID the tests' fake devices carry. Shaped like a real one: 56 lowercase alphanumerics.
+const FAKE_NODE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// One device as `/api/me/devices` reports it, with a date that formats to a known day.
+fn a_device(id: &str, name: &str, created_at: i64, last_seen_at: Option<i64>) -> Device {
+    Device { id: id.to_owned(), name: name.to_owned(), node_id: FAKE_NODE.to_owned(), created_at, last_seen_at }
+}
+
+/// One granted service as `/api/me/services` reports it.
+fn a_cloud_row(service: &str, kind: &str) -> ServiceRow {
+    ServiceRow {
+        device_id: "dev-home".to_owned(),
+        device_name: "home-server".to_owned(),
+        service: service.to_owned(),
+        kind: kind.to_owned(),
+        target_node_id: FAKE_NODE.to_owned(),
+        expires_at: None,
+    }
+}
+
+/// Puts a signed-in account in place the way the net thread would: session, devices, cloud rows,
+/// then the app's own `sync_net`. No network, no thread, no browser.
+fn signed_in(rt: &mut Runtime<State>, devices: Vec<Device>, services: Vec<ServiceRow>) {
+    rt.update(|s, _| {
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Ada Lovelace".to_owned(),
+            email: "ada@meshly.link".to_owned(),
+        })));
+        s.net.inject(Event::Services(services));
+        s.net.inject(Event::Devices(devices));
+        s.sync_net();
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+/// Waits for the keychain seam to hold `expected` at `reference` (the store worker files writes).
+fn wait_secret(rt: &mut Runtime<State>, reference: &str, expected: Option<&str>) {
+    let start = Instant::now();
+    while secrets().read(reference).expect("keychain seam").as_deref() != expected {
+        rt.frame(1.0 / 60.0);
+        assert!(start.elapsed() < Duration::from_secs(10), "the keychain seam never held {expected:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Without a session the Devices page is a sign-in card, not an empty table: the tab still renders
+/// (the shell is never gated), it just says what it would need.
+#[test]
+fn the_devices_page_asks_for_a_sign_in_when_signed_out() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| s.tab = Tab::Devices);
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "page-devices").is_some(), "the page mounts without an account");
+    assert!(has_label(&tree, "Sign in to see your devices"));
+    assert!(node(&tree, "devices-sign-in").is_some(), "a sign-in button, keyed for tests");
+    assert!(node(&tree, "devices-register").is_none(), "nothing to register into");
+    assert!(node(&tree, "devices-list").is_none());
+}
+
+/// Signing in from the Devices page really starts the handoff: a browser is opened at a loopback
+/// URL, the card shows that URL, and Cancel puts it back. The opener is a recorder, so a test run
+/// never launches a browser.
+#[test]
+fn signing_in_shows_the_handoff_and_cancel_returns_to_idle() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| s.tab = Tab::Devices);
+
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&opened);
+    rt.update(|s, _| {
+        s.net.opener(move |url: &str| recorded.lock().unwrap().push(url.to_owned()));
+    });
+    rt.frame(1.0 / 60.0);
+
+    click(&mut rt, "devices-sign-in");
+    wait_for(&mut rt, "the handoff to wait for a browser", |s| {
+        matches!(s.sign_in_phase(), SignInPhase::Waiting { .. })
+    });
+
+    let urls = opened.lock().unwrap().clone();
+    assert_eq!(urls.len(), 1, "the browser was opened once");
+    assert!(urls[0].contains("client=meshly-client"), "{}", urls[0]);
+    assert!(urls[0].contains("callback_port="), "{}", urls[0]);
+
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "devices-url").is_some(), "the card shows the login URL");
+    assert!(node(&tree, "devices-reopen").is_some());
+    assert!(node(&tree, "devices-copy-link").is_some());
+    assert!(node(&tree, "devices-sign-in").is_none(), "no second attempt while one is in flight");
+
+    click(&mut rt, "devices-cancel");
+    wait_for(&mut rt, "the cancel", |s| matches!(s.sign_in_phase(), SignInPhase::Idle));
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "devices-sign-in").is_some(), "the button comes back");
+    assert!(node(&tree, "devices-url").is_none());
+}
+
+/// The session cookie is a secret, so it is filed in the keychain and never in the document. A
+/// signed-out answer erases it again, which is what a dead server-side session produces.
+#[test]
+fn the_session_cookie_lives_in_the_keychain_not_the_document() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    let reference = session_reference();
+    let cookie = "better-auth.session_token=abc123; better-auth.session_data.a=dGVzdA==";
+
+    rt.update(|s, _| {
+        s.net.inject(Event::Cookie(Some(cookie.to_owned())));
+        s.sync_net();
+    });
+    wait_secret(&mut rt, &reference, Some(cookie));
+
+    // The document the store writes is settings.json: a session cookie must never appear in it.
+    if let Ok(document) = std::fs::read_to_string(store_path()) {
+        assert!(!document.contains("session_token"), "the cookie must not reach settings.json");
+    }
+
+    rt.update(|s, _| {
+        s.net.inject(Event::Cookie(None));
+        s.sync_net();
+    });
+    wait_secret(&mut rt, &reference, None);
+}
+
+/// Cloud rows fold into the one consume list: they merge ahead of typed rows, keep their own
+/// `serviceKey`, take the friendly local port for their kind, and get a "via cloud" badge and a
+/// secret control of their own (a cloud row has no form anywhere else).
+#[test]
+fn cloud_rows_merge_ahead_of_direct_rows_and_keep_their_secret() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    signed_in(&mut rt, Vec::new(), vec![a_cloud_row("photos", "static"), a_cloud_row("web", "tcp")]);
+
+    let candidates = rt.state.candidates();
+    assert_eq!(candidates.len(), 2, "two cloud rows, no typed ones");
+    assert_eq!(candidates[0].source, RowSource::Cloud);
+    assert_eq!(candidates[0].key, meshly_store::service_key("dev-home", "photos"));
+    assert_eq!(candidates[0].kind, meshly_store::ServiceKind::Static);
+    assert_eq!(candidates[0].local_bind, "127.0.0.1:19091", "the static default for `photos`");
+    assert_eq!(candidates[1].local_bind, "127.0.0.1:19090", "the tcp default for `web`");
+    assert_eq!(candidates[0].target_node_id, FAKE_NODE);
+
+    // A cloud row is consumable exactly like a typed one: on, with a secret, it becomes a
+    // `[[consume]]` row in the engine's tables.
+    let key = candidates[0].key.clone();
+    let reference = meshly_store::secret_reference(meshly_store::SecretScope::Consume, "dev-home", "photos");
+    rt.update(|s, _| {
+        s.set_enabled(&key, true);
+        s.generate_secret(&reference);
+    });
+    let services = rt.state.services();
+    assert_eq!(services.consume.len(), 1);
+    assert_eq!(services.consume[0].name, "photos");
+    assert_eq!(services.consume[0].local_bind, "127.0.0.1:19091");
+    assert!(!services.consume[0].shared_secret.is_empty(), "the generated secret went in");
+
+    // A typed row joins the list after the cloud ones, and it gets no cloud badge: the badge is
+    // what tells a reader where a row came from.
+    rt.update(|s, _| {
+        s.store.direct.push(meshly_store::DirectConnection {
+            id: "direct-abcdef01-lan-db".to_owned(),
+            service: "lan-db".to_owned(),
+            kind: meshly_store::ServiceKind::Tcp,
+            target_node_id: FAKE_NODE.to_owned(),
+            local_bind: "127.0.0.1:3307".to_owned(),
+            user: None,
+            keepalive_secs: None,
+            created_at: 0,
+        });
+        s.tab = Tab::Services;
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert_eq!(node(&tree, "consume-cloud-0").and_then(|n| n.label.as_deref()), Some("via cloud"));
+    assert!(node(&tree, "consume-row-2").is_some(), "the typed row is the third");
+    assert!(node(&tree, "consume-cloud-2").is_none(), "a typed row gets no cloud badge");
+    assert!(node(&tree, "consume-0-value").is_some(), "a cloud row shows its secret");
+    assert!(node(&tree, "consume-0-copy").is_some(), "and can copy it");
+    assert!(node(&tree, "consume-2-value").is_none(), "a typed row repeats no control here");
+}
+
+/// Devices are what the account is for: the page lists them with the day they were registered and
+/// when they were last seen, and offers "register this Host" with the engine's own NodeID.
+#[test]
+fn the_devices_page_lists_the_accounts_devices() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    signed_in(
+        &mut rt,
+        vec![
+            a_device("dev-home", "home-server", 1_764_547_200_000, Some(1_765_000_000_000)),
+            a_device("dev-laptop", "macbook", 1_765_000_000_000, None),
+        ],
+        Vec::new(),
+    );
+    rt.update(|s, _| s.tab = Tab::Devices);
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "devices-register").is_some());
+    assert!(node(&tree, "devices-list").is_some());
+    assert!(node(&tree, "devices-sign-in").is_none(), "signed in: no sign-in card");
+    assert_eq!(node(&tree, "device-name-0").and_then(|n| n.label.as_deref()), Some("home-server"));
+    assert_eq!(node(&tree, "device-name-1").and_then(|n| n.label.as_deref()), Some("macbook"));
+    assert!(has_label(&tree, "registered 2025-12-01"), "a registration day, from unix ms");
+    assert!(has_label(&tree, "last seen 2025-12-06"));
+    assert!(has_label(&tree, "never seen"), "a device that has never dialled says so");
+    assert!(node(&tree, "device-copy-1").is_some());
+    assert_eq!(node(&tree, "devices-node").map(|n| n.label.clone()), None, "no open form on a list row");
+}
+
+/// Registering this Host needs two things the app will not invent: the engine's identity and a
+/// name. Each missing one is a sentence, not a request to meshly.link.
+#[test]
+fn registering_this_host_needs_the_engine_and_a_name() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    signed_in(&mut rt, Vec::new(), Vec::new());
+    rt.update(|s, _| s.tab = Tab::Devices);
+
+    // No engine run yet: there is no NodeID to register, and the page says where it comes from.
+    rt.update(|s, _| assert!(!s.register_host()));
+    rt.update(|s, _| assert_eq!(s.register_notice.as_deref(), Some(t!("devices.register.node.missing"))));
+
+    rt.update(|s, _| s.engine.start());
+    wait_for(&mut rt, "the engine identity", |s| s.engine.node_id().is_some());
+
+    // The NodeID is there; the name is not. Still no request.
+    rt.update(|s, _| assert!(!s.register_host()));
+    rt.update(|s, _| assert_eq!(s.register_notice.as_deref(), Some(t!("devices.register.name.required"))));
+
+    // The card shows the real NodeID and an enabled Register button once both halves exist.
+    rt.update(|s, _| s.forms.register_name.text = "my-macbook".to_owned());
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "register-node").is_some(), "the engine's NodeID is on the card");
+    assert!(node(&tree, "register-submit").is_some());
+}
+
+/// The account block in Preferences: signed out it offers sign-in, signed in it names the account
+/// and offers sign-out, and either way it says which origin this build talks to.
+#[test]
+fn the_account_block_switches_between_signed_out_and_signed_in() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "preferences-account").is_some());
+    assert!(has_label(&tree, "Not signed in"));
+    assert!(node(&tree, "account-sign-in").is_some());
+    assert!(has_label(&tree, "Server: https://meshly.link"));
+
+    signed_in(&mut rt, Vec::new(), Vec::new());
+    let tree = nodes(&mut rt);
+    assert!(has_label(&tree, "Signed in as Ada Lovelace"));
+    assert!(has_label(&tree, "ada@meshly.link"));
+    assert!(node(&tree, "account-sign-out").is_some());
+    assert!(node(&tree, "account-sign-in").is_none());
+}
+
+/// The account surfaces speak Chinese too: a sign-in card is read by whoever is sitting there.
+#[test]
+fn the_devices_page_renders_from_the_chinese_catalog() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| {
+        if let Some(zh) = i18n::index_of("zh") {
+            s.set_locale(zh);
+        }
+        s.tab = Tab::Devices;
+    });
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert!(has_label(&tree, "登录后查看你的设备"), "{:?}", labels(&tree));
+    assert!(has_label(&tree, "登录…"));
 }

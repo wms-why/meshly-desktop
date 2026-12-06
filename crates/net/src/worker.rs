@@ -1,0 +1,519 @@
+//! The net thread: one tokio runtime, one cookie jar, one HTTP client, and the loopback handoff.
+//!
+//! Everything here runs off the frame thread, on the `rune::task::serve` thread this crate spawns
+//! (`NET_THREAD`). Ordinary commands (`refresh`, `sign_out`, `register`, …) run with
+//! `runtime.block_on`, because the thread is this crate's own and nothing else queues behind them.
+//! The handoff is the exception: it waits up to [`HANDOFF_TIMEOUT`] for a browser, so it runs as a
+//! task and the thread stays free to take `CancelSignIn` (or a second `SignIn`) in the meantime.
+//!
+//! The jar is the session. `Shared::emit_cookie` is the only writer of [`Event::Cookie`], and it
+//! only speaks when the header actually changed, so the app is not asked to rewrite the keychain on
+//! every probe.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rune::Waker;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Runtime;
+use tokio::task::JoinHandle;
+use reqwest::cookie::CookieStore;
+use tokio::time::timeout;
+
+use crate::api;
+use crate::browser::Opener;
+use crate::{ApiError, Command, Endpoint, Event, Session, SignInPhase, deliver};
+
+/// The serve thread's name (visible in a sampling profiler and in `sample`/`spindump`).
+pub(crate) const NET_THREAD: &str = "meshly-net";
+
+/// The net thread could not be spawned. The app shows it as a transport failure.
+pub(crate) const FAILED_THREAD: &str = "the network thread could not be started";
+/// The net thread is gone (the process is quitting).
+pub(crate) const FAILED_CHANNEL: &str = "the network thread is gone";
+
+/// How long a handoff waits for the browser to call back. meshly-web's handoff token expires at 60
+/// seconds, so waiting longer would only hand the exchange a dead token.
+pub(crate) const HANDOFF_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bound on the HTTP request the loopback server reads. A `GET` with a callback query fits well
+/// under 4 KiB; anything larger is malformed or hostile.
+const REQUEST_BUF_BYTES: usize = 4096;
+
+/// What the worker and the handoff task both need: the inbox, the waker, and the two pieces of
+/// state a spawned task has to report into.
+#[derive(Clone)]
+struct Shared {
+    inbox: Arc<Mutex<Vec<Event>>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    /// The `Cookie` header last reported to the app, so a probe that changes nothing is silent.
+    cookie: Arc<Mutex<Option<String>>>,
+    /// The login URL of the handoff in flight, so `Reopen` can point the browser at it again.
+    login_url: Arc<Mutex<Option<String>>>,
+}
+
+impl Shared {
+    fn emit(&self, event: Event) {
+        deliver(&self.inbox, &self.waker, event);
+    }
+
+    /// Reports the jar's header, if it is not the one the app already has.
+    fn emit_cookie(&self, header: Option<String>) {
+        let mut last = match self.cookie.lock() {
+            Ok(last) => last,
+            Err(_) => return,
+        };
+        if *last == header {
+            return;
+        }
+        *last = header.clone();
+        self.emit(Event::Cookie(header));
+    }
+
+    fn set_login_url(&self, url: Option<String>) {
+        if let Ok(mut slot) = self.login_url.lock() {
+            *slot = url;
+        }
+    }
+
+    fn login_url(&self) -> Option<String> {
+        self.login_url.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+
+/// Everything the net thread owns.
+pub(crate) struct Worker {
+    shared: Shared,
+    runtime: Option<Runtime>,
+    endpoint: Endpoint,
+    jar: Arc<reqwest::cookie::Jar>,
+    http: reqwest::Client,
+    opener: Opener,
+    handoff: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    pub(crate) fn new(
+        endpoint: Endpoint,
+        opener: Opener,
+        inbox: Arc<Mutex<Vec<Event>>>,
+        waker: Arc<Mutex<Option<Waker>>>,
+    ) -> Worker {
+        let jar = Arc::new(reqwest::cookie::Jar::default());
+        let http = api::http(Arc::clone(&jar)).expect("a reqwest client with no TLS overrides builds");
+        Worker {
+            shared: Shared { inbox, waker, cookie: Arc::new(Mutex::new(None)), login_url: Arc::new(Mutex::new(None)) },
+            runtime: None,
+            endpoint,
+            jar,
+            http,
+            opener,
+            handoff: None,
+        }
+    }
+
+    pub(crate) fn handle(&mut self, command: Command) {
+        match command {
+            Command::SetEndpoint(endpoint) => {
+                self.endpoint = endpoint;
+                // A cookie for one origin is not a cookie for another: the jar goes, and the app is
+                // told to forget the one it persisted.
+                self.forget_jar();
+                self.refresh();
+            }
+            Command::RestoreCookie(cookie) => {
+                restore_cookie(&self.jar, &self.endpoint, &cookie);
+                self.refresh();
+            }
+            Command::SignIn => self.sign_in(),
+            Command::CancelSignIn => {
+                self.abort_handoff();
+                self.shared.set_login_url(None);
+                self.shared.emit(Event::SignIn(SignInPhase::Idle));
+            }
+            Command::Reopen => {
+                if let Some(url) = self.shared.login_url() {
+                    self.open(&url);
+                }
+            }
+            Command::SignOut => self.sign_out(),
+            Command::Refresh => self.refresh(),
+            Command::Register { name, node_id } => self.register(&name, &node_id),
+        }
+    }
+
+    // --- Refresh ------------------------------------------------------------------------------
+
+    /// Probes the session and, when there is one, fetches both lists. A signed-out answer drops a
+    /// dead cookie from the jar, which is what keeps the account block from offering "sign out" to
+    /// a session the server already forgot.
+    fn refresh(&mut self) {
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let outcome = match self.block_on(async move {
+            match api::probe(&http, &endpoint).await? {
+                None => Ok(None),
+                Some(account) => {
+                    let services = api::services(&http, &endpoint).await?;
+                    let devices = api::devices(&http, &endpoint).await?;
+                    Ok(Some((account, services, devices)))
+                }
+            }
+        }) {
+            Ok(outcome) => outcome,
+            // The runtime could not be built: nothing was attempted.
+            Err(error) => return self.shared.emit(Event::Failed(error)),
+        };
+        match outcome {
+            Ok(Some((account, services, devices))) => {
+                self.shared.emit(Event::Session(Session::SignedIn(account)));
+                self.shared.emit_cookie(export_cookie(&self.jar, &self.endpoint));
+                self.shared.emit(Event::Services(services));
+                self.shared.emit(Event::Devices(devices));
+            }
+            Ok(None) => {
+                self.forget_jar();
+                self.shared.emit(Event::Session(Session::SignedOut));
+                self.shared.emit_cookie(None);
+                self.shared.emit(Event::Services(Vec::new()));
+                self.shared.emit(Event::Devices(Vec::new()));
+            }
+            Err(error) => self.shared.emit(Event::Failed(error)),
+        }
+    }
+
+    // --- Sign-in ------------------------------------------------------------------------------
+
+    fn sign_in(&mut self) {
+        self.abort_handoff();
+        let shared = self.shared.clone();
+        let endpoint = self.endpoint.clone();
+        let http = self.http.clone();
+        let jar = Arc::clone(&self.jar);
+        let opener = self.opener.clone();
+        // A `Handle` outlives the borrow of `self.runtime` and spawns just the same, so the task
+        // can be registered after every field it needs has been cloned out.
+        let runtime = match self.runtime() {
+            Ok(runtime) => runtime.handle().clone(),
+            Err(error) => {
+                self.shared.emit(Event::SignIn(SignInPhase::Failed(error.to_string())));
+                self.shared.emit(Event::Failed(error));
+                return;
+            }
+        };
+        self.handoff = Some(runtime.spawn(async move {
+            handoff(shared, endpoint, http, jar, opener).await;
+        }));
+    }
+
+    /// Opens the browser on the handoff URL. A failure is the handoff's to report: a browser that
+    /// did not launch would otherwise sit in `Waiting` until the 60 seconds ran out.
+    fn open(&self, url: &str) {
+        if let Err(error) = self.opener.open(url) {
+            let reason = format!("could not open the browser: {error}");
+            self.shared.emit(Event::SignIn(SignInPhase::Failed(reason.clone())));
+            self.shared.emit(Event::Failed(ApiError::Transport(reason)));
+        }
+    }
+
+    fn abort_handoff(&mut self) {
+        if let Some(handle) = self.handoff.take() {
+            handle.abort();
+        }
+    }
+
+    // --- Sign-out -----------------------------------------------------------------------------
+
+    fn sign_out(&mut self) {
+        self.abort_handoff();
+        self.shared.set_login_url(None);
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        // The local jar is what this app obeys, so it goes whether or not the server answered: a
+        // network failure must not leave a "signed in" card that cannot sign out.
+        let _ = self.block_on(async move { api::sign_out(&http, &endpoint).await });
+        self.forget_jar();
+        self.shared.emit(Event::Session(Session::SignedOut));
+        self.shared.emit_cookie(None);
+        self.shared.emit(Event::Services(Vec::new()));
+        self.shared.emit(Event::Devices(Vec::new()));
+    }
+
+    // --- Register -----------------------------------------------------------------------------
+
+    fn register(&mut self, name: &str, node_id: &str) {
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let name = name.to_owned();
+        let node_id = node_id.to_owned();
+        let outcome = match self.block_on(async move { api::register(&http, &endpoint, &name, &node_id).await }) {
+            Ok(outcome) => outcome,
+            Err(error) => return self.shared.emit(Event::Failed(error)),
+        };
+        match outcome {
+            Ok(id) => self.shared.emit(Event::Registered(id)),
+            Err(error) => {
+                if error == ApiError::Unauthorized {
+                    // The session died between the probe and this call: say so instead of leaving
+                    // the Devices tab looking signed in.
+                    self.shared.emit(Event::Session(Session::SignedOut));
+                }
+                self.shared.emit(Event::Failed(error));
+            }
+        }
+    }
+
+    // --- Plumbing -----------------------------------------------------------------------------
+
+    fn runtime(&mut self) -> Result<&Runtime, ApiError> {
+        if self.runtime.is_none() {
+            let runtime = Runtime::new()
+                .map_err(|error| ApiError::Transport(format!("could not start the network runtime: {error}")))?;
+            self.runtime = Some(runtime);
+        }
+        // `Some` was just ensured; the unwrap names that rather than looping.
+        Ok(self.runtime.as_ref().expect("runtime ensured above"))
+    }
+
+    fn block_on<T>(&mut self, future: impl Future<Output = T>) -> Result<T, ApiError> {
+        let runtime = self.runtime()?;
+        Ok(runtime.block_on(future))
+    }
+
+    /// Drops the jar and rebuilds the HTTP client around the new one.
+    fn forget_jar(&mut self) {
+        self.jar = Arc::new(reqwest::cookie::Jar::default());
+        match api::http(Arc::clone(&self.jar)) {
+            Ok(http) => self.http = http,
+            // Unreachable in practice (the same builder succeeded in `new`), and a stale client is
+            // still better than a panic on the net thread.
+            Err(error) => self.shared.emit(Event::Failed(error)),
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // The UI dropped the last `Client`: a handoff still waiting for the browser must not keep
+        // the thread (or the process) alive.
+        self.abort_handoff();
+    }
+}
+
+// --- The handoff ------------------------------------------------------------------------------
+
+/// Binds loopback, opens the browser, waits for the one-shot token, exchanges it, and fetches what
+/// a signed-in client wants. Every exit that is not a completed sign-in leaves a [`SignIn`] phase
+/// the UI can explain.
+async fn handoff(
+    shared: Shared,
+    endpoint: Endpoint,
+    http: reqwest::Client,
+    jar: Arc<reqwest::cookie::Jar>,
+    opener: Opener,
+) {
+    let listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(listener) => listener,
+        Err(error) => {
+            return fail(&shared, format!("could not listen on 127.0.0.1: {error}"));
+        }
+    };
+    let port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(error) => {
+            return fail(&shared, format!("could not read the loopback address: {error}"));
+        }
+    };
+    let url = format!("{}/login?client=meshly-client&callback_port={port}", endpoint.normalized());
+    shared.set_login_url(Some(url.clone()));
+    shared.emit(Event::SignIn(SignInPhase::Waiting { url: url.clone() }));
+
+    if let Err(error) = opener.open(&url) {
+        // The loopback stays bound but nothing will call it. Report, then let the port go.
+        return fail(&shared, format!("could not open the browser: {error}"));
+    }
+
+    let accepted = timeout(HANDOFF_TIMEOUT, listener.accept()).await;
+    let mut stream = match accepted {
+        Err(_) => return fail(&shared, "the browser did not come back in 60 seconds".to_owned()),
+        Ok(Err(error)) => return fail(&shared, format!("the loopback connection failed: {error}")),
+        Ok(Ok((stream, _))) => stream,
+    };
+
+    let token = read_token(&mut stream).await;
+    // The browser gets its answer either way: a "done" page it can read, or a 400 it can report.
+    let _ = write_page(&mut stream, if token.is_some() { 200 } else { 400 }).await;
+    let Some(token) = token else {
+        return fail(&shared, "the loopback request carried no handoff token".to_owned());
+    };
+
+    shared.emit(Event::SignIn(SignInPhase::Exchanging));
+    if let Err(error) = api::exchange(&http, &endpoint, &token).await {
+        shared.emit(Event::SignIn(SignInPhase::Failed(error.to_string())));
+        shared.emit(Event::Failed(error));
+        return;
+    }
+
+    // The exchange set the cookie on this jar; ask who we are and fetch the lists, exactly as a
+    // `Refresh` would, so a sign-in ends in the same state a launch does.
+    match api::probe(&http, &endpoint).await {
+        Ok(Some(account)) => {
+            shared.set_login_url(None);
+            shared.emit_cookie(export_cookie(&jar, &endpoint));
+            shared.emit(Event::Session(Session::SignedIn(account)));
+            shared.emit(Event::SignIn(SignInPhase::Idle));
+            fetch_lists(&shared, &http, &endpoint).await;
+        }
+        Ok(None) => {
+            shared.set_login_url(None);
+            shared.emit_cookie(None);
+            shared.emit(Event::Session(Session::SignedOut));
+            fail(&shared, "the handoff exchange set no session cookie".to_owned());
+        }
+        Err(error) => {
+            shared.set_login_url(None);
+            shared.emit(Event::SignIn(SignInPhase::Failed(error.to_string())));
+            shared.emit(Event::Failed(error));
+        }
+    }
+}
+
+async fn fetch_lists(shared: &Shared, http: &reqwest::Client, endpoint: &Endpoint) {
+    match api::services(http, endpoint).await {
+        Ok(services) => shared.emit(Event::Services(services)),
+        Err(error) => shared.emit(Event::Failed(error)),
+    }
+    match api::devices(http, endpoint).await {
+        Ok(devices) => shared.emit(Event::Devices(devices)),
+        Err(error) => shared.emit(Event::Failed(error)),
+    }
+}
+
+fn fail(shared: &Shared, message: String) {
+    shared.set_login_url(None);
+    shared.emit(Event::SignIn(SignInPhase::Failed(message)));
+}
+
+/// Pulls `?token=…` out of the request-target on the first request line.
+///
+/// We speak no more HTTP than that: the head is read up to its blank line (a `read` returns
+/// whatever arrived, and a browser may split one request across two packets), and then only the
+/// first line and one query parameter are looked at. No keep-alive, no body, no header validation.
+/// The token is generated by meshly-web as alphanumerics, so it needs no URL decoding.
+async fn read_token(stream: &mut TcpStream) -> Option<String> {
+    let mut buffer = vec![0u8; REQUEST_BUF_BYTES];
+    let mut filled = 0;
+    while filled < buffer.len() {
+        if find(&buffer[..filled], b"\r\n\r\n").is_some() {
+            break;
+        }
+        let read = stream.read(&mut buffer[filled..]).await.ok()?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    let request = std::str::from_utf8(&buffer[..filled]).ok()?;
+    let first_line = request.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    let _method = parts.next()?;
+    let target = parts.next()?;
+    let query = target.split_once('?').map(|(_, query)| query)?;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if key == "token" && !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+async fn write_page(stream: &mut TcpStream, status: u16) -> std::io::Result<()> {
+    let (reason, body) = match status {
+        200 => (
+            "OK",
+            "<!doctype html><meta charset=\"utf-8\"><title>Signed in</title>\
+             <body style=\"font:14px system-ui;text-align:center;padding-top:40vh;color:#222\">\
+             <p>Signed in to meshly.</p>\
+             <p style=\"opacity:.6\">You can close this tab.</p></body>",
+        ),
+        _ => (
+            "Bad Request",
+            "<!doctype html><meta charset=\"utf-8\"><title>Sign-in failed</title>\
+             <body style=\"font:14px system-ui;text-align:center;padding-top:40vh;color:#222\">\
+             <p>This sign-in link carried no token.</p>\
+             <p style=\"opacity:.6\">Close this tab and try again from meshly.</p></body>",
+        ),
+    };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {length}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        length = body.len(),
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await
+}
+
+// --- Cookies ----------------------------------------------------------------------------------
+
+/// The jar's `Cookie` header for this endpoint, or `None` when it holds nothing.
+fn export_cookie(jar: &reqwest::cookie::Jar, endpoint: &Endpoint) -> Option<String> {
+    let url = reqwest::Url::parse(&endpoint.url("/")).ok()?;
+    let header = jar.cookies(&url)?;
+    let header = header.to_str().ok()?.trim();
+    (!header.is_empty()).then(|| header.to_owned())
+}
+
+/// Puts a persisted `Cookie` header back into a fresh jar.
+///
+/// The cookies are added with `Path=/`, which is where every API path lives. A cookie whose value
+/// contains `=` (a baseline-encoded chunk) keeps it: only the first `=` separates name from value.
+fn restore_cookie(jar: &reqwest::cookie::Jar, endpoint: &Endpoint, header: &str) {
+    let Ok(url) = reqwest::Url::parse(&endpoint.url("/")) else {
+        return;
+    };
+    for pair in header.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() || !pair.contains('=') {
+            continue;
+        }
+        jar.add_cookie_str(&format!("{pair}; Path=/"), &url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cookie_header_round_trips_through_a_fresh_jar() {
+        let endpoint = Endpoint::new("https://meshly.link");
+        let jar = reqwest::cookie::Jar::default();
+        restore_cookie(&jar, &endpoint, "better-auth.session_token=abc123; better-auth.session_data.a=dGVzdA==");
+        let header = export_cookie(&jar, &endpoint).expect("the jar has the cookies back");
+        assert!(header.contains("better-auth.session_token=abc123"), "{header}");
+        assert!(header.contains("better-auth.session_data.a=dGVzdA=="), "a padded value keeps its =: {header}");
+    }
+
+    #[test]
+    fn a_cookie_for_another_origin_is_not_exported() {
+        let jar = reqwest::cookie::Jar::default();
+        restore_cookie(&jar, &Endpoint::new("https://meshly.link"), "session=abc");
+        assert_eq!(export_cookie(&jar, &Endpoint::new("https://staging.meshly.link")), None);
+    }
+
+    #[test]
+    fn an_empty_jar_exports_nothing() {
+        let jar = reqwest::cookie::Jar::default();
+        assert_eq!(export_cookie(&jar, &Endpoint::new("https://meshly.link")), None);
+    }
+}

@@ -1,9 +1,10 @@
 # Architecture
 
-M3 is the shell, a real engine, a real Services tab and pairing: `meshly-core` runs in process, the
-Overview shows this host's NodeID, the Services rows draw the engine's own status, a pairing code
-becomes a consumer row, and `meshly-store` writes a JSON document and the keychain. This file
-records the shape the milestones grow into, so M4–M6 add code instead of re-deciding structure.
+M4 is the shell, a real engine, a real Services tab, pairing and the meshly.link account:
+`meshly-core` runs in process, the Overview shows this host's NodeID, the Services rows draw the
+engine's own status, a pairing code becomes a consumer row, signing in adds the account's devices and
+cloud grants, and `meshly-store` writes a JSON document and the keychain. This file records the shape
+the milestones grow into, so M5–M6 add code instead of re-deciding structure.
 
 ## Crates
 
@@ -23,7 +24,7 @@ records the shape the milestones grow into, so M4–M6 add code instead of re-de
 | `app` (`meshly` binary) | `State`, `view`, scenes, i18n catalogs, window chrome | real |
 | `theme` | meshly's kit tokens for light/dark, the app's line icons | real |
 | `engine` | the **only** crate that names `meshly-core`: the engine thread, identity, the pairing codec, typed commands and events | real |
-| `net` | `reqwest` + cookie jar, the loopback sign-in handoff | typed contract, no dependency (M4) |
+| `net` | `reqwest` + cookie jar, the loopback sign-in handoff | real (M4): session, devices, cloud rows on its own thread |
 | `store` | one JSON document + keychain secrets | real (M2): atomic JSON write, `SecretStore` seam, worker thread |
 
 Rules:
@@ -37,7 +38,10 @@ Rules:
 - `store` is the only crate that touches the filesystem or the keychain. It exposes a blocking
   `Store::load_from` / `save_to` pair plus the `StoreIo` handle (jobs out, events back through the
   Rune waker) that the app actually uses, so no file write and no keychain call ever happens on the
-  frame thread. `net` stays a dependency-free contract until M4.
+  frame thread.
+- **`net` is the only crate that opens a socket to meshly-web.** It owns the cookie jar (so the
+  session has one home), the browser handoff and the four API calls; `app` maps its rows into the
+  document and writes the cookie through `store`'s keychain seam. `net` never writes a file.
 - `engine` depends on `meshly-core` by pinned `rev` (`419f3cd…`, see `README.md`) and on `rune` for
   `task::serve`/`Waker`. It takes no dependency on the UI beyond those types: `app` cannot name
   `meshly_core_client`, and a test that compares the card's text with the identity file calls
@@ -54,7 +58,7 @@ pub struct State {
     locale: usize,            // resolved index into the i18n catalog
     sidebar: PaneState,       // the leading pane's width / collapsed flag (owned by rune-kit)
     engine: Engine,           // the meshly-core handle: phase, NodeID, control + consumer status
-    net: Client,              // meshly.link client (M0: never called)
+    net: Client,              // meshly.link client: session, devices, cloud rows (M4)
     store: Store,             // persisted document; theme + locale live here
 }
 ```
@@ -72,17 +76,18 @@ pub struct State {
 ```text
 view            reads cached values only; never blocks, never awaits
   │
-handler (.on_press/.on_pick) → engine.start() / engine.stop() / engine.send(Command) / store.save()
+handler (.on_press/.on_pick) → engine.start() / net.sign_in() / store.save() …  (queue a job)
   │
-poll(s, t, tx) → drains engine events into State, returns true when something changed
+poll(s, t, tx) → drains engine + net events into State, files the cookie through store, true on change
   │
 next frame      view again
 ```
 
-`AppSpec::setup` hands the engine the Rune waker; `AppSpec::poll` is one line —
-`state.engine.poll()` — and returns whether anything changed. Starting the engine is a typed
-`Command` pushed onto a channel, never a call that waits: the Overview button changes the phase to
-`Starting`, and the frame after the engine answers shows the NodeID.
+`AppSpec::setup` hands each thread the Rune waker (engine, store worker, net); `AppSpec::poll`
+drains all three and returns whether anything changed. Every action is a typed `Command` pushed onto
+a channel, never a call that waits: the Overview button changes the phase to `Starting`, and the
+frame after the engine answers shows the NodeID; `net.sign_in()` changes the phase to `Waiting`, and
+the frame after the browser callback shows the account.
 
 ## The engine (M1)
 
@@ -215,3 +220,37 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
 - **The card is on Services, not a modal.** Field + Import, Choose image…, Paste image, and a drop
   target for both a picture and a payload dragged as text; the report renders under the controls.
 
+## What M4 added
+
+- **`net` is real, and it owns the session.** One `reqwest::Client` with one `cookie::Jar`, on a
+  `rune::task::serve` thread with its own tokio runtime. `Command`s go out (`SignIn`, `Refresh`,
+  `Register`, `RestoreCookie`, `SignOut`, …), `Event`s come back through the inbox + waker pair the
+  engine and store already use, and `Client::poll` applies each one to the cached mirror so a view
+  never reads an event queue.
+- **Sign-in is the loopback handoff, unchanged from the Tauri client's shape.** Bind
+  `127.0.0.1:0`, open `{base}/login?client=meshly-client&callback_port={port}`, read the one-shot
+  token off the browser's `GET /auth/callback`, exchange it for the session cookie at
+  `POST /api/auth/handoff/exchange`. The difference is *where the cookie lands*: in this client's
+  own jar, not in a WebView's.
+- **The handoff is a task, not a blocking command.** It waits up to 60 s for a browser, so it runs
+  on the runtime while the serve thread stays free to take `CancelSignIn` or a second `SignIn`. Every
+  request sets `Origin` (better-auth 403s a cookie-bearing POST without it) and every deadline is a
+  typed failure rather than a hang.
+- **The jar is persisted as a secret, not as a file.** `Client` exports the jar's `Cookie` header
+  when it changes; `State::sync_net` files it under `session/meshly-link` through the store worker.
+  The next launch hands it back with `Command::RestoreCookie` before the first probe, which is what
+  "session restore" means here — and sign-out (or a dead session) erases it.
+- **The app maps cloud rows, `net` does not.** `GET /api/me/services` yields
+  `deviceId/service/kind/targetNodeId`; `State::cloud_row` turns that into a `CloudRow` with the
+  friendly local port for its kind, and the existing merge puts it ahead of typed rows under the same
+  `serviceKey(id, service)` rule. `kind` is a string on the wire (a future provider kind must not
+  break the client): anything but `static`/`ssh` is consumed as `tcp`.
+- **Devices are a page, not a menu.** The Devices tab lists `GET /api/me/devices` (registration day
+  and last-seen day, formatted in `app` from unix ms — no date crate), and registers this Host with
+  the NodeID the **engine** loaded plus a typed name. Without a session the page is a sign-in card;
+  Preferences carries the account block (who is signed in, the origin, sign-out) and the same handoff
+  controls.
+- **The test seam is `Client::inject`.** The app's headless tests and the `--scene` previews put a
+  session, a device list and cloud rows in place as events, so the UI is exercised without a network;
+  the wire itself is covered by `crates/net/tests/wire.rs`, which runs the real client against a real
+  loopback HTTP server.

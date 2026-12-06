@@ -117,6 +117,9 @@ pub enum SecretScope {
     Ssh,
     /// The self-hosted control plane's group token.
     ControlPlane,
+    /// The meshly.link session cookie. Not a shared secret: an HTTP session the app persists so a
+    /// launch can restore the session without sending the user back to the browser.
+    Session,
 }
 
 /// The stable reference of one row's secret, as filed in the keychain and as the key of the
@@ -127,6 +130,7 @@ pub fn secret_reference(scope: SecretScope, id: &str, service: &str) -> String {
         SecretScope::Static => format!("static/{service}"),
         SecretScope::Ssh => format!("ssh/{service}"),
         SecretScope::ControlPlane => "control-plane/group-token".to_owned(),
+        SecretScope::Session => "session/meshly-link".to_owned(),
     }
 }
 

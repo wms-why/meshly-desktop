@@ -37,8 +37,10 @@ use meshly_engine::{ConsumerPhase, ControlPhase, Phase, Transport};
 use meshly_store::{SecretScope, ServiceKind, Theme, secret_reference};
 use meshly_theme::{icons, tokens};
 
+use meshly_net::{Session, SignInPhase};
+
 use crate::i18n::{self, t, tf, tn};
-use crate::state::{Candidate, PairImage, PairState, State, Tab};
+use crate::state::{Candidate, PairImage, PairState, RowSource, State, Tab, format_day};
 
 /// How long a copied secret stays on the clipboard before Rune clears it.
 const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
@@ -908,17 +910,25 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
         None => t!("services.status.port.none").to_owned(),
     };
 
-    let mut children = vec![
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(candidate.service.clone())
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_base),
-            )
-            .child(Badge::new(kind_label(candidate.kind)).variant(BadgeVariant::Subtle).build(k))
+    let mut header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(candidate.service.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
+        .child(Badge::new(kind_label(candidate.kind)).variant(BadgeVariant::Subtle).build(k));
+    if candidate.source == RowSource::Cloud {
+        header = header.child(
+            Badge::new(t!("services.consume.cloud"))
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key(format!("consume-cloud-{index}")),
+        );
+    }
+    let mut children = vec![header
             .child(el().grow(1.0).a11y_hidden())
             .child(
                 Switch::new(enabled)
@@ -971,6 +981,12 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
                 .wrap()
                 .w_full(),
         );
+    }
+    // A cloud row has no form of its own, so this is where its secret can be set and copied. A
+    // typed row already shows the same control in its own section.
+    if candidate.source == RowSource::Cloud {
+        let reference = secret_reference(SecretScope::Consume, &candidate.id, &candidate.service);
+        children.push(secret_controls(s, &reference, &format!("consume-{index}"), k));
     }
     col()
         .key(format!("consume-row-{index}"))
@@ -1099,19 +1115,366 @@ fn muted(body: &str, k: &Kit) -> El {
         .w_full()
 }
 
-fn devices(_s: &State, k: &Kit) -> El {
-    page(
-        Tab::Devices,
-        vec![
-            page_intro(t!("devices.subtitle"), k),
-            empty_state(
-                &icons::DEVICES,
-                t!("devices.empty.title"),
-                t!("devices.empty.body"),
+fn devices(s: &State, k: &Kit) -> El {
+    let mut body = vec![page_intro(t!("devices.subtitle"), k)];
+    if s.session().signed_in() {
+        body.push(register_surface(s, k));
+        body.push(device_list(s, k));
+    } else {
+        body.push(
+            surface(
+                std::iter::once(
+                    text(t!("devices.sign_in.title"))
+                        .font(meshly_theme::SECTION_TITLE)
+                        .color(k.c.text_base),
+                )
+                .chain(std::iter::once(
+                    text(t!("devices.sign_in.body"))
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ))
+                .chain(account_state(s, k, "devices"))
+                .chain(std::iter::once(
+                    text(t!("devices.empty.body"))
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .wrap()
+                        .w_full(),
+                ))
+                .collect(),
                 k,
+            )
+            .key("devices-sign-in-card"),
+        );
+    }
+    page(Tab::Devices, body)
+}
+
+/// The session line and, while a handoff is in flight, its URL and controls. One implementation for
+/// both places that draw it: the Devices page (where devices are useless without a session) and
+/// Preferences (where the account lives).
+fn account_state(s: &State, k: &Kit, key: &str) -> Vec<El> {
+    let mut out: Vec<El> = Vec::new();
+    match s.session() {
+        Session::SignedIn(account) => out.push(
+            row()
+                .key(format!("{key}-session"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(tf!("preferences.account.signed_in", "who" => account.label()))
+                        .key(format!("{key}-who"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(account.email.clone())
+                        .key(format!("{key}-email"))
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint),
+                )
+                .child(el().grow(1.0).a11y_hidden())
+                .child(
+                    Button::new(t!("preferences.account.sign_out"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.sign_out())
+                        .build(k)
+                        .key(format!("{key}-sign-out")),
+                ),
+        ),
+        Session::SignedOut => {
+            let mut entry = row()
+                .key(format!("{key}-session"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(t!("preferences.account.signed_out"))
+                        .key(format!("{key}-signed-out"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(el().grow(1.0).a11y_hidden());
+            // While a browser is being waited for, the handoff's own Cancel is the only button that
+            // makes sense; a second "sign in" would just abort the attempt in flight.
+            match s.sign_in_phase() {
+                SignInPhase::Idle => entry = entry.child(sign_in_button(false, k, key)),
+                SignInPhase::Failed(_) => entry = entry.child(sign_in_button(true, k, key)),
+                SignInPhase::Waiting { .. } | SignInPhase::Exchanging => {}
+            }
+            out.push(entry);
+        }
+    }
+    match s.sign_in_phase() {
+        SignInPhase::Idle => {}
+        SignInPhase::Waiting { url } => {
+            out.push(
+                text(t!("devices.account.waiting"))
+                    .key(format!("{key}-waiting"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+            );
+            out.push(
+                text(t!("devices.account.url"))
+                    .key(format!("{key}-url-label"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint),
+            );
+            let copy = url.clone();
+            out.push(
+                row()
+                    .key(format!("{key}-controls"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(url.clone())
+                            .key(format!("{key}-url"))
+                            .font(k.ty.mono)
+                            .color(k.c.text_faint)
+                            .truncate_middle()
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new(t!("devices.account.reopen"))
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.reopen_sign_in())
+                            .build(k)
+                            .key(format!("{key}-reopen")),
+                    )
+                    .child(
+                        Button::new(t!("devices.account.copy"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone()))
+                            .build(k)
+                            .key(format!("{key}-copy-link")),
+                    )
+                    .child(
+                        Button::new(t!("devices.account.cancel"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.cancel_sign_in())
+                            .build(k)
+                            .key(format!("{key}-cancel")),
+                    ),
+            );
+        }
+        SignInPhase::Exchanging => out.push(
+            text(t!("devices.account.exchanging"))
+                .key(format!("{key}-exchanging"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+        ),
+        SignInPhase::Failed(reason) => out.push(
+            text(tf!("devices.account.failed", "reason" => reason.clone()))
+                .key(format!("{key}-failed"))
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        ),
+    }
+    if let Some(error) = s.account_error() {
+        out.push(
+            text(tf!("devices.account.failed", "reason" => error))
+                .key(format!("{key}-error"))
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    out
+}
+
+/// The sign-in button: "Sign in…" for a fresh attempt, "Try again" after one failed.
+fn sign_in_button(retry: bool, k: &Kit, key: &str) -> El {
+    Button::new(if retry {
+        t!("devices.account.retry")
+    } else {
+        t!("devices.sign_in.button")
+    })
+    .variant(ButtonVariant::Submit)
+    .control_size(ControlSize::Regular)
+    .on_press(|s: &mut State| s.start_sign_in())
+    .build(k)
+    .key(format!("{key}-sign-in"))
+}
+
+/// "Register this Host": this Host's NodeID (the engine's own) and a name.
+fn register_surface(s: &State, k: &Kit) -> El {
+    let node = s.engine.node_id().map(|id| id.as_str().to_owned());
+    let mut children = vec![
+        text(t!("devices.register.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        text(t!("devices.register.body"))
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+        text(t!("devices.register.node"))
+            .font(k.ty.caption())
+            .color(k.c.text_faint),
+    ];
+    match node.clone() {
+        Some(node) => children.push(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(node.clone())
+                        .key("register-node")
+                        .font(k.ty.mono)
+                        .color(k.c.text_base)
+                        .truncate_middle()
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new(t!("devices.row.copy"))
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(node.clone()))
+                        .build(k)
+                        .key("register-copy"),
+                ),
+        ),
+        None => children.push(
+            text(t!("devices.register.node.missing"))
+                .key("register-node-missing")
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        ),
+    }
+    children.push(
+        text(t!("devices.register.name"))
+            .font(k.ty.caption())
+            .color(k.c.text_faint),
+    );
+    children.push(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                TextInput::new(&s.forms.register_name)
+                    .label(t!("devices.register.name"))
+                    .placeholder(t!("devices.register.name.placeholder"))
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.forms.register_name)
+                    .build(k)
+                    .key("register-name")
+                    .grow(1.0),
+            )
+            .child(
+                Button::new(t!("devices.register.button"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
+                    .disabled(s.engine.node_id().is_none())
+                    .on_press(|s: &mut State| {
+                        s.register_host();
+                    })
+                    .build(k)
+                    .key("register-submit"),
             ),
-        ],
-    )
+    );
+    if let Some(notice) = s.register_notice.as_deref() {
+        children.push(
+            text(notice.to_owned())
+                .key("register-notice")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+    surface(children, k).key("devices-register")
+}
+
+/// The devices meshly.link lists for this account.
+fn device_list(s: &State, k: &Kit) -> El {
+    let mut children = vec![
+        text(t!("devices.list.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+    ];
+    if s.devices().is_empty() {
+        children.push(empty_state(
+            &icons::DEVICES,
+            t!("devices.list.empty.title"),
+            t!("devices.list.empty.body"),
+            k,
+        ));
+    } else {
+        for (index, device) in s.devices().iter().enumerate() {
+            let node = device.node_id.clone();
+            let seen = match device.last_seen_at {
+                Some(ms) => tf!("devices.row.seen", "date" => format_day(ms)),
+                None => t!("devices.row.never_seen").to_owned(),
+            };
+            children.push(
+                col()
+                    .key(format!("device-row-{index}"))
+                    .w_full()
+                    .gap(4.0)
+                    .padding(12.0)
+                    .fill(k.c.layer_02)
+                    .radius(k.radius.sm)
+                    .items_start()
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(device.name.clone())
+                                    .key(format!("device-name-{index}"))
+                                    .font(k.ty.ui_medium)
+                                    .color(k.c.text_base),
+                            )
+                            .child(
+                                text(tf!("devices.row.registered", "date" => format_day(device.created_at)))
+                                    .key(format!("device-created-{index}"))
+                                    .font(k.ty.caption())
+                                    .color(k.c.text_faint),
+                            )
+                            .child(el().grow(1.0).a11y_hidden())
+                            .child(
+                                Button::new(t!("devices.row.copy"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(node.clone()))
+                                    .build(k)
+                                    .key(format!("device-copy-{index}")),
+                            ),
+                    )
+                    .child(
+                        text(device.node_id.clone())
+                            .key(format!("device-node-{index}"))
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .truncate_middle()
+                            .w_full(),
+                    )
+                    .child(
+                        text(seen)
+                            .key(format!("device-seen-{index}"))
+                            .font(k.ty.caption())
+                            .color(k.c.text_faint),
+                    ),
+            );
+        }
+    }
+    surface(children, k).key("devices-list")
 }
 
 fn preferences(s: &State, k: &Kit) -> El {
@@ -1180,6 +1543,31 @@ fn preferences(s: &State, k: &Kit) -> El {
         k,
     )
     .key("preferences-appearance");
+
+    let account = surface(
+        std::iter::once(
+            text(t!("preferences.account.title"))
+                .font(meshly_theme::SECTION_TITLE)
+                .color(k.c.text_base),
+        )
+        .chain(std::iter::once(
+            text(t!("preferences.account.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        ))
+        .chain(account_state(s, k, "account"))
+        .chain(std::iter::once(
+            text(tf!("preferences.account.server", "url" => s.net.endpoint().normalized()))
+                .key("account-server")
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        ))
+        .collect(),
+        k,
+    )
+    .key("preferences-account");
 
     let about = surface(
         vec![
@@ -1289,6 +1677,7 @@ fn preferences(s: &State, k: &Kit) -> El {
         vec![
             page_intro(t!("preferences.subtitle"), k),
             appearance,
+            account,
             control,
             about,
             later,

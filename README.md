@@ -5,17 +5,21 @@ GPU-rendered, retained-mode, single-threaded-frame UI framework — and driving 
 **in process** for P2P tunnelling: no sidecar, no `status.json` polling, no hand-mirrored engine
 config.
 
-This is **M3: pairing.** The shell, its four tabs, the theme and the i18n catalogs are real; the
-engine runs `meshly-core` on its own thread, loads this host's identity through it and shows the real
-NodeID; the Services tab publishes, consumes and draws the engine's live status. No dsh feature, no
-camera capture — both are fixed product decisions, see the umbrella plan.
+This is **M4: the meshly.link account.** The shell, its four tabs, the theme and the i18n catalogs are
+real; the engine runs `meshly-core` on its own thread, loads this host's identity through it and
+shows the real NodeID; the Services tab publishes, consumes and draws the engine's live status; a
+pairing code becomes a consumer row; and signing in through the browser adds this account's devices
+and the services other people shared with it. No dsh feature, no camera capture — both are fixed
+product decisions, see the umbrella plan.
 
-M3 adds pairing: a `meshly1…` payload pasted as text, or an image of its QR code — picked, dropped,
-or pasted straight from the clipboard — becomes a direct-connection row, with its shared secret in
-the keychain. A first pairing also fills in the control plane the payload carries, so one code is
-enough to go from nothing to a working consumer.
+M4 adds the account: `crates/net` is a real client for meshly-web — one `reqwest` cookie jar, the
+loopback sign-in handoff, and the four calls the UI needs. Signing in happens in the system browser;
+what comes back is a session cookie, which is filed in the keychain like any other secret so the next
+launch restores the session without a browser round-trip. The Devices tab lists and registers hosts,
+and cloud grants fold into the one consume list.
 
-Still a typed stub, with its milestone: the meshly-web client (sign-in, devices, cloud service rows).
+Still typed stubs, with their milestones: the Worker URL control, launch at login, tray and
+notifications (M5), and the `.app` bundle with signing (M6).
 [`docs/parity-checklist.md`](docs/parity-checklist.md) says exactly which is which.
 
 ## The engine
@@ -33,14 +37,17 @@ never reads a key file, opens a socket or awaits anything.
 * **Start / Stop** is the button in the identity card. Starting loads the identity and reports it;
   stopping joins the engine thread, which returns only after every task it spawned and its endpoint
   are gone. Launch does not start the engine by itself: with no control plane there is nothing to
-  join yet, and `cargo test` must not read the developer's own key. M4's sign-in starts it once it
-  has a control plane to join.
+  join yet, and `cargo test` must not read the developer's own key. Signing in (M4) is an account,
+  not a control plane, so it does not start the engine either: Apply & Start and the identity card
+  are the two ways in.
 * **The control plane** is a server NodeID plus a group token. M2 supplies one from
   **Preferences → Self-hosted control plane**: the NodeID goes into the settings document, the
   group token into the system keychain. With none configured the engine loads the identity and
   dials nothing, and the control line honestly reads "Control plane: not configured yet".
   `EngineConfig::control` runs the full `meshly_core_client::run` loop in process when it is set.
-  Sign-in (M4) will supply a hosted one; the section is self-contained so M5 can restyle it.
+  A meshly.link session is **not** a control plane: it grants devices and services, not a server
+  NodeID to dial. So this section (or a pairing code) is the only source, and M5 restyles it rather
+  than replacing it.
 
 Status plumbing (control state, per-consumer phase / transport / bound port) is in `State` end to
 end, and the Services rows draw it from the engine's snapshots — no polling anywhere.
@@ -55,9 +62,10 @@ The Services tab is fully usable signed out.
   Tauri client keyed them.
 * **Publishing** (provider side): a static folder (folder picker, "list directory" flag) and an
   SSH server (address, login hint, keep-alive).
-* **Consume**: the merged list — cloud rows (M4) plus direct rows, one row per service key, one
-  switch per row — with the live status the engine reports: phase, transport, the port it actually
-  bound, and the `ssh -p …` hint for a forwarded SSH row.
+* **Consume**: the merged list — cloud rows from the account plus direct rows, one row per service
+  key, one switch per row — with the live status the engine reports: phase, transport, the port it
+  actually bound, and the `ssh -p …` hint for a forwarded SSH row. A cloud row also gets the
+  secret control, because it has no form of its own anywhere else.
 * **Secrets**: one HMAC `shared_secret` per service, generated in the GUI, kept in the system
   keychain behind a seam, never in the JSON document, with a copy button (it is the only way a
   user gets the secret to another device).
@@ -89,6 +97,43 @@ press Paste — and all four go to the same decoder.
 * **No dsh.** A payload for a `dsh` host still becomes a row — it is an ordinary tunnel — but this
   client has no session window to offer, and the card says so. That is the whole dsh story here.
 
+## The account (M4)
+
+`crates/net` is the client for meshly-web (`meshly.link`) and the only place a socket to it is
+opened. It owns a `rune::task::serve` thread with its own tokio runtime, one `reqwest::Client` and
+one cookie jar; the UI sends `Command`s and drains `Event`s in `poll`, exactly like the engine.
+
+* **Sign-in is a browser round-trip.** `Command::SignIn` binds `127.0.0.1:0`, opens
+  `{base}/login?client=meshly-client&callback_port={port}` in the system browser, and waits up to 60
+  seconds for the browser to land on the loopback with a one-shot handoff token. That token is
+  exchanged at `POST /api/auth/handoff/exchange`, which sets the session cookie **on this client's
+  jar**. The card shows the phase (waiting / exchanging / failed) and keeps the login URL, so "open
+  the browser again" and "copy the link" work when the tab is lost. No password field exists in this
+  app, by design.
+* **The jar is the session.** There is no token in a settings file. `GET /api/auth/get-session` is
+  the probe, and its answer is what [`meshly_net::Session`] reflects. A 401 is "signed out", not an
+  error banner.
+* **Session restore** is the keychain: the jar's `Cookie` header is filed under
+  `session/meshly-link`, handed back with `Command::RestoreCookie` on the next launch, and erased on
+  sign-out (or when the probe says the session is gone). That is the same `SecretStore` seam the
+  service secrets use — no new storage, and nothing in `settings.json`.
+* **Devices.** `GET /api/me/devices` lists them; `POST /api/devices/register` registers this Host
+  with the NodeID the **engine** loaded (never re-typed) and a name. A refusal with a reason
+  (`duplicate-iroh-node-id`) is shown as the server's own sentence.
+* **Cloud rows** from `GET /api/me/services` are mapped to consume candidates by
+  `State::cloud_row` (`deviceId`/`service` is the key, the kind picks the friendly local port) and
+  merged ahead of typed rows by the same `(id, service)` rule. They carry a "via cloud" badge and a
+  secret control of their own — the cloud grants *access*, the shared secret still travels out of
+  band, exactly as it does for a typed row.
+
+Without a session the Devices tab is a sign-in card, the Services tab simply has no cloud rows, and
+every other surface is unchanged: the shell is never gated on sign-in.
+
+`crates/net/tests/wire.rs` runs the real client against a fake meshly-web — a real HTTP listener
+that mints a session cookie, serves both lists, refuses a duplicate NodeID and 401s a reused
+handoff token — so the handoff, the cookie, the probe and the mapping are exercised without a
+network.
+
 ### Store keys
 
 `<config_dir>/meshly-desktop/settings.json`, written atomically from the store crate's own worker
@@ -105,7 +150,9 @@ thread:
 
 Secrets are **not** in the document. They are filed in the OS keychain under the service name
 `meshly-desktop/<reference>` (Rune's credential store keeps one item per service name, so the row
-identity is part of the service name) with the account `shared_secret`. A Tauri-era document that
+identity is part of the service name) with the account `shared_secret`. The one non-shared secret is
+the meshly.link session cookie at `session/meshly-link`: it is there so a launch can restore the
+session, and it is erased on sign-out. A Tauri-era document that
 still carries a plaintext `shared_secret` / `sharedSecret` is migrated into the keychain on load
 and the field is dropped on the next write.
 
@@ -233,7 +280,7 @@ crates/
   app/                 the binary `meshly`: State, view, scenes, i18n catalogs (locales/)
   theme/               meshly's design language as a Rune kit theme (light + dark)
   engine/              the only crate that names meshly-core: engine thread + typed events
-  net/                 meshly-web client: reqwest + cookie jar              (M0: stub)
+  net/                 meshly-web client: reqwest + cookie jar, browser handoff (M4: real)
   store/               local persistence + keychain secrets                 (M2: real)
 docs/ARCHITECTURE.md   crate layout, state model, threading
 docs/parity-checklist.md
@@ -241,8 +288,8 @@ docs/parity-checklist.md
 
 ## Not in this repo (yet)
 
-Sign-in, meshly-web calls, the service tables, packaging/signing and anything dsh-related. Each has
-a milestone and an owner in the umbrella plan,
+Packaging/signing (M6), launch at login, the tray and the Worker URL control (M5), and anything
+dsh-related. Each has a milestone and an owner in the umbrella plan,
 `../docs/meshly-client-rune-plan.md`.
 
 ## The meshly-core pin

@@ -10,7 +10,9 @@
 //! * [`State::engine`] — the typed engine handle. It owns the only channel to the engine thread;
 //!   `poll` below drains what that thread produced, so the tabs read cached values and nothing
 //!   else.
-//! * [`State::net`] — the meshly-web client. M0: constructed, never called.
+//! * [`State::net`] — the meshly-web client: the browser sign-in handoff, the session, the devices
+//!   and the cloud rows, all on its own thread. [`sync_net`] is where its news lands in this state
+//!   (the cookie into the keychain, the cloud rows into `cloud`).
 //! * [`State::store`] — the persisted document (theme, locale, worker URL, the service tables and
 //!   the self-hosted control plane's server NodeID). The UI reads the theme and locale from here
 //!   so there is exactly one source of truth.
@@ -39,14 +41,14 @@ use meshly_engine::{
     Command, ConsumeRow, ControlPlane, Engine, EngineConfig, PairOutcome, PairedService, Services, SshForwardRow,
     SshRow, StaticRow,
 };
-use meshly_net::{Client, Endpoint};
+use meshly_net::{Client, Device, Endpoint, ServiceRow, Session, SignInPhase};
 use meshly_store::{
     ControlPlaneSettings, DirectConnection, MemorySecrets, SecretScope, SecretStore, ServiceKind, SshServer,
     StaticFolder, Store, StoreEvent, StoreIo, Theme, generate_secret, is_valid_addr, is_valid_node_id,
     is_valid_service_name, secret_reference, service_key,
 };
 
-use crate::i18n::{self, t};
+use crate::i18n::{self, t, tf};
 
 /// How long the `overview` scene waits for the engine to load the identity. `--snap` and `--tree`
 /// capture frame 0, where the read would still be in flight; a scene is startup code, not a frame.
@@ -124,6 +126,8 @@ pub struct Forms {
     /// The pairing card's payload field. Cleared when a payload imports, kept when it does not: a
     /// failed decode must not cost the user the paste.
     pub pair_payload: TextEdit,
+    /// The name the Devices page registers this Host under.
+    pub register_name: TextEdit,
 }
 
 /// Where a pairing image came from. The clipboard hands bytes; a picker or a drop hands a path, and
@@ -248,6 +252,26 @@ pub fn merge_rows(cloud: &[CloudRow], direct: &[DirectConnection]) -> Vec<Candid
     out
 }
 
+/// One `/api/me/services` row as a consume row: the cloud carries the identity, this device picks
+/// the local address (the same friendly defaults a typed row gets) and the keychain holds the
+/// secret.
+pub fn cloud_row(row: &ServiceRow) -> CloudRow {
+    let kind = match row.kind.as_str() {
+        "static" => ServiceKind::Static,
+        "ssh" => ServiceKind::Ssh,
+        // The engine's data plane is a byte bridge for every kind, so a kind this build does not
+        // know is still consumable as plain tcp.
+        _ => ServiceKind::Tcp,
+    };
+    CloudRow {
+        device_id: row.device_id.clone(),
+        service: row.service.clone(),
+        kind,
+        target_node_id: row.target_node_id.clone(),
+        local_bind: default_local_bind(&row.service, kind),
+    }
+}
+
 /// Everything the app knows. Cheap to construct (`State::new`), never sent anywhere.
 pub struct State {
     pub tab: Tab,
@@ -269,8 +293,16 @@ pub struct State {
     /// What the pairing card last said: the row it added, or why it could not.
     pub pair: PairState,
     pub forms: Forms,
-    /// Cloud rows, empty until M4 fills them. Kept as a field so the merge has a real source.
+    /// Cloud rows from `/api/me/services`, rebuilt whenever the net thread's list changes. The
+    /// merge in [`State::candidates`] treats them exactly like typed rows.
     pub cloud: Vec<CloudRow>,
+    /// What the Devices page says about the last registration (the new id, or the server's
+    /// refusal). Cleared by the next attempt.
+    pub register_notice: Option<String>,
+    /// Whether the keychain's stored session cookie has been handed to the net client. It is
+    /// handed over once per launch: a later read (after the cloud rows appear) must not restart a
+    /// session that is already running.
+    pub session_restored: bool,
 }
 
 impl State {
@@ -309,13 +341,19 @@ impl State {
         if let Some(node) = store.control.server_node_id.as_deref() {
             forms.control_node.text = node.to_owned();
         }
+        // The Worker URL is a document key, not a constant: a build that points at staging says so
+        // in its settings, and the account surfaces only need the endpoint's text.
+        let endpoint = match store.worker_url.as_deref() {
+            Some(url) if !url.trim().is_empty() => Endpoint::new(url.trim()),
+            _ => Endpoint::default(),
+        };
         State {
             tab: Tab::Overview,
             locale,
             // Wide enough for "Preferences" plus its icon, and never narrower than the word.
             sidebar: PaneState::new(232.0).range(196.0, 360.0),
             engine: Engine::new(),
-            net: Client::new(Endpoint::default()),
+            net: Client::new(endpoint),
             io: StoreIo::new(path, secrets),
             store,
             secrets: BTreeMap::new(),
@@ -324,6 +362,8 @@ impl State {
             pair: PairState::Quiet,
             forms,
             cloud: Vec::new(),
+            register_notice: None,
+            session_restored: false,
         }
     }
 
@@ -399,6 +439,7 @@ impl State {
         out.extend(self.store.statics.iter().map(|row| secret_reference(SecretScope::Static, "", &row.name)));
         out.extend(self.store.ssh.iter().map(|row| secret_reference(SecretScope::Ssh, "", &row.name)));
         out.push(secret_reference(SecretScope::ControlPlane, "", ""));
+        out.push(session_reference());
         out
     }
 
@@ -675,6 +716,119 @@ impl State {
         PairEdit { service, refreshed: existing, adopted, mismatch, dsh }
     }
 
+    // --- Account (meshly-web) -----------------------------------------------------------------
+
+    /// The session, as the last probe settled it.
+    pub fn session(&self) -> &Session {
+        self.net.session()
+    }
+
+    /// Where the browser handoff is.
+    pub fn sign_in_phase(&self) -> &SignInPhase {
+        self.net.sign_in_phase()
+    }
+
+    /// The devices meshly.link knows about, for the Devices page.
+    pub fn devices(&self) -> &[Device] {
+        self.net.devices()
+    }
+
+    /// The last call's failure, in the words the account blocks show.
+    pub fn account_error(&self) -> Option<String> {
+        self.net.error().map(ToString::to_string)
+    }
+
+    /// The keychain reference the session cookie is filed under.
+    pub fn session_secret(&self) -> Option<&str> {
+        self.secret(&session_reference())
+    }
+
+    /// Opens the browser and starts the loopback handoff. Nothing in this app draws a password
+    /// field: sign-in happens where the password and the OAuth consent live.
+    pub fn start_sign_in(&mut self) {
+        self.register_notice = None;
+        self.net.sign_in();
+    }
+
+    /// Abandons a handoff that is waiting for the browser.
+    pub fn cancel_sign_in(&mut self) {
+        self.net.cancel_sign_in();
+    }
+
+    /// Points the browser at the login URL again (a closed tab, the wrong browser).
+    pub fn reopen_sign_in(&mut self) {
+        self.net.reopen();
+    }
+
+    /// Signs out on the server, drops the jar and erases the stored cookie.
+    ///
+    /// The cloud rows and the devices list go with the session; the switches in
+    /// `enabled-services` stay, keyed by `serviceKey`, so signing back in restores the same rows.
+    pub fn sign_out(&mut self) {
+        self.register_notice = None;
+        self.net.sign_out();
+    }
+
+    /// Asks meshly.link again for the session, the devices and the cloud rows.
+    pub fn refresh_account(&mut self) {
+        self.net.refresh();
+    }
+
+    /// Registers this Host under the name typed on the Devices page. The NodeID is the engine's
+    /// own, never re-typed: the identity the engine loaded is the one the engine dials with.
+    pub fn register_host(&mut self) -> bool {
+        self.register_notice = None;
+        let Some(node) = self.engine.node_id().map(|id| id.as_str().to_owned()) else {
+            self.register_notice = Some(t!("devices.register.node.missing").to_owned());
+            return false;
+        };
+        let name = trimmed(&self.forms.register_name);
+        if name.is_empty() {
+            self.register_notice = Some(t!("devices.register.name.required").to_owned());
+            return false;
+        }
+        self.net.register(name, node);
+        true
+    }
+
+    /// Moves the net thread's news into this state: the session cookie into the keychain, the cloud
+    /// rows into [`State::cloud`], a registration into [`State::register_notice`].
+    ///
+    /// Called from [`poll`], so it runs between frames and does no I/O of its own: both writes go
+    /// out as jobs to the store worker.
+    pub fn sync_net(&mut self) -> bool {
+        let mut changed = self.net.poll();
+        if let Some(cookie) = self.net.take_cookie() {
+            let reference = session_reference();
+            match cookie {
+                Some(header) => {
+                    self.secrets.insert(reference.clone(), header.clone());
+                    self.io.write_secret(&reference, &header);
+                }
+                None => {
+                    self.secrets.remove(&reference);
+                    self.io.delete_secret(&reference);
+                }
+            }
+            changed = true;
+        }
+        let cloud: Vec<CloudRow> = self.net.services().iter().map(cloud_row).collect();
+        if cloud != self.cloud {
+            self.cloud = cloud;
+            // A row that just arrived may already have a secret in the keychain (shared out of
+            // band); the read is a job, and it is what makes the row usable without a click.
+            let references = self.secret_references();
+            self.io.read_secrets(references);
+            changed = true;
+        }
+        if let Some(id) = self.net.take_registered() {
+            self.register_notice = Some(tf!("devices.register.done", "id" => id));
+            self.forms.register_name.text.clear();
+            changed = true;
+        }
+        changed
+    }
+
     // --- Control plane (Preferences) ---------------------------------------------------------
 
     /// The control plane the engine should join, when both halves are present: the server NodeID
@@ -795,6 +949,27 @@ fn tooling_run() -> bool {
     rune::tooling::headless_run().is_some()
 }
 
+/// The keychain reference of the meshly.link session cookie.
+pub fn session_reference() -> String {
+    secret_reference(SecretScope::Session, "", "")
+}
+
+/// A Device row's registration time, `YYYY-MM-DD` in UTC, for the Devices list.
+pub fn format_day(unix_ms: i64) -> String {
+    let days = unix_ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 fn trimmed(edit: &TextEdit) -> String {
     edit.text.trim().to_owned()
 }
@@ -840,7 +1015,8 @@ pub fn init() -> State {
 /// twice only replaces the waker, so the same threads keep running.
 pub fn setup(state: &mut State, waker: Waker) {
     state.engine.attach(waker.clone());
-    state.io.attach(waker);
+    state.io.attach(waker.clone());
+    state.net.attach(waker);
     // The keychain is read here, on the worker thread — never in `init`, where a prompt would
     // delay the first frame.
     state.io.read_secrets(state.secret_references());
@@ -856,10 +1032,17 @@ pub fn poll(state: &mut State, _seconds: f64, _tx: &mut Tx) -> bool {
     if let Some(outcome) = state.engine.take_paired() {
         changed |= state.apply_pair_report(outcome);
     }
+    changed |= state.sync_net();
     for event in state.io.poll() {
         match event {
             StoreEvent::Secret { reference, secret } => {
                 if let Some(secret) = secret {
+                    if !state.session_restored && reference == session_reference() {
+                        // The cookie this app persisted last launch goes into a fresh jar, and the
+                        // probe it asks for is what turns "we have a cookie" into "signed in".
+                        state.session_restored = true;
+                        state.net.restore_cookie(secret.clone());
+                    }
                     changed |= state.secrets.insert(reference, secret).is_none();
                 }
             }
@@ -955,6 +1138,20 @@ fn services_preview(s: &mut State) {
         consumers,
         ..meshly_engine::EngineStatus::default()
     }));
+    // One row the account sees at meshly.link: it arrives as a net event and `sync_net` maps it, so
+    // the scene exercises the same path a real fetch takes. The merge puts it first, and its "via
+    // cloud" badge and secret control only exist for cloud rows.
+    s.net.inject(meshly_net::Event::Services(vec![ServiceRow {
+        device_id: "dev-home".to_owned(),
+        device_name: "home-server".to_owned(),
+        service: "photos".to_owned(),
+        kind: "static".to_owned(),
+        target_node_id: node.to_owned(),
+        expires_at: None,
+    }]));
+    s.sync_net();
+    s.store.enabled.insert(service_key("dev-home", "photos"), true);
+    s.secrets.insert(secret_reference(SecretScope::Consume, "dev-home", "photos"), "89abcdef01234567".to_owned());
     // A pairing import that had just landed: the card's success line, plus the sentence a code that
     // carried the control plane adds to it.
     s.pair = PairState::Added(PairEdit {
@@ -969,6 +1166,56 @@ fn services_preview(s: &mut State) {
 
 fn devices(s: &mut State) {
     s.tab = Tab::Devices;
+}
+
+/// The Devices page as a signed-in account with two devices sees it, and the consume list with one
+/// cloud row in it.
+///
+/// Both are injected as events, exactly as the net thread would deliver them: the scene proves the
+/// page's layout without a network, and `net.inject` is the seam the app's tests use too.
+fn account_preview(s: &mut State) {
+    s.tab = Tab::Devices;
+    s.net.inject(meshly_net::Event::Session(Session::SignedIn(meshly_net::Account {
+        name: "Ada Lovelace".to_owned(),
+        email: "ada@meshly.link".to_owned(),
+    })));
+    s.net.inject(meshly_net::Event::Services(vec![ServiceRow {
+        device_id: "dev-home".to_owned(),
+        device_name: "home-server".to_owned(),
+        service: "photos".to_owned(),
+        kind: "static".to_owned(),
+        target_node_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        expires_at: None,
+    }]));
+    s.net.inject(meshly_net::Event::Devices(vec![
+        Device {
+            id: "dev-home".to_owned(),
+            name: "home-server".to_owned(),
+            node_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            created_at: 1_764_547_200_000,
+            last_seen_at: Some(1_765_000_000_000),
+        },
+        Device {
+            id: "dev-laptop".to_owned(),
+            name: "macbook".to_owned(),
+            node_id: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned(),
+            created_at: 1_765_000_000_000,
+            last_seen_at: None,
+        },
+    ]));
+    s.sync_net();
+    s.engine.start();
+    s.engine.wait_settled(ENGINE_SETTLE);
+}
+
+/// The handoff mid-flight: the login URL, the buttons that move it along, and nothing else that
+/// needs a browser to look at.
+fn account_waiting(s: &mut State) {
+    s.tab = Tab::Preferences;
+    s.net.inject(meshly_net::Event::SignIn(SignInPhase::Waiting {
+        url: "https://meshly.link/login?client=meshly-client&callback_port=52143".to_owned(),
+    }));
+    s.sync_net();
 }
 
 fn preferences(s: &mut State) {
@@ -1002,7 +1249,9 @@ pub static SCENES: &[(&str, fn(&mut State))] = &[
     ("services", services),
     ("services-preview", services_preview),
     ("devices", devices),
+    ("devices-account", account_preview),
     ("preferences", preferences),
+    ("preferences-waiting", account_waiting),
     ("light", light),
     ("dark", dark),
     ("en", en),
@@ -1029,6 +1278,18 @@ mod tests {
             assert!(tab.page_key().starts_with("page-"));
             assert!(tab.nav_key().starts_with("nav-"));
         }
+    }
+
+    #[test]
+    fn a_device_date_is_a_utc_day() {
+        let _guard = crate::i18n::lock_locale();
+        assert_eq!(format_day(0), "1970-01-01");
+        assert_eq!(format_day(1_764_547_200_000), "2025-12-01");
+        assert_eq!(format_day(1_765_000_000_000), "2025-12-06");
+        // 2024 was a leap year: the day after 28 February is the 29th.
+        assert_eq!(format_day(1_709_164_800_000), "2024-02-29");
+        // And a time of day does not move the day: 23:59:59Z is still that day.
+        assert_eq!(format_day(1_764_547_200_000 + 86_399_000), "2025-12-01");
     }
 
     #[test]

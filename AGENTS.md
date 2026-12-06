@@ -9,6 +9,7 @@ what is still a stub.
 
 ```sh
 cargo build && cargo test          # both must pass before you hand anything over
+cargo run -- --list-scenes          # every scene the binary offers
 cargo run -- --scene services       # 1000x680 window on one tab
 cargo run -- --snap /tmp/x.png --scene services --size 1000x680 --scale 2
 cargo run -- --tree /tmp/t.json --scene services
@@ -54,13 +55,23 @@ Bumping:
   A copy button for it is not optional — it is the only way a user gets the secret to another device.
 - **`{id}/{service}` is the service key.** Cloud rows and direct rows merge by it; do not invent a
   second identity.
+- **The meshly.link session is the cookie jar**, and the jar's cookie is a keychain secret
+  (`session/meshly-link`), not a document field. No token file, no refresh-token logic, no password
+  field: sign-in happens in the system browser, through the loopback handoff.
+- **`net` opens the only socket to meshly-web**, and `store` owns every keychain and file call. A
+  view or a handler that wants either queues a command; it never does the I/O.
 
 ## Threading
 
 The UI thread runs one frame at a time and must never block: no `.await`, no socket, no keychain
 call, no directory walk inside `view`, a handler or `poll`. Anything slow goes to
-`rune::task::serve` (long-lived: the engine) or `rune::task::spawn` (one-off), each with its own
-tokio runtime, and comes back as `Send` events plus a wake. `Live<T>` is for per-frame values only.
+`rune::task::serve` (long-lived: the engine, the store worker, `net`) or `rune::task::spawn`
+(one-off), each with its own tokio runtime, and comes back as `Send` events plus a wake. `Live<T>` is
+for per-frame values only.
+
+`meshly-net` is the pattern to copy if a fourth thread ever appears: `Command` in, `Event` out, a
+cached mirror the view reads, `poll` applies what arrived, and one `take_*` per value the app owns
+(the session cookie, a registration id).
 
 ## Text, colours, icons
 

@@ -1,40 +1,55 @@
 //! The desktop app's client for meshly-web (`meshly.link`).
 //!
-//! **M0 is a contract only.** There is no `reqwest` dependency yet, no request is made, and
-//! `app` never calls into this crate. It exists so the parts of the real client have a home.
+//! One `reqwest::Client` with a cookie jar, the loopback sign-in handoff, and the four API calls
+//! the UI needs. Everything slow runs on a thread of this crate's own (`rune::task::serve`, with
+//! its own tokio runtime): the frame thread sends [`Command`]s and drains [`Event`]s in `poll`,
+//! and never awaits, resolves a name or touches a socket.
 //!
-//! # What this crate will own (M4+)
+//! # The session is the cookie jar
 //!
-//! * **One `reqwest::Client` with a `cookie_store::CookieStore`**, built on the engine thread
-//!   (`rune::task::serve`, its own tokio runtime) — never on the UI thread. The store is the
-//!   session: there is no token in a JSON file, and nothing to hand-parse.
-//! * **The browser sign-in handoff.** The Tauri client's loopback flow is plain `tokio::net`
-//!   TCP: bind `127.0.0.1:0`, open the system browser at meshly-web's sign-in URL with the
-//!   loopback port as the return address, wait for the redirect carrying the session cookie,
-//!   drop the cookie into the jar. It ports over unchanged; the app's job is only to show the
-//!   phase and offer "open again / copy the URL".
-//! * **The API surface the UI needs**, one typed method each:
+//! There is no token in a settings file and no refresh logic: better-auth issues the session as
+//! cookies, [`Jar`] holds them, and every request carries whichever it has. [`Client::session`] is
+//! a projection of the jar (the last `GET /api/auth/get-session` answer), and signing out drops the
+//! jar.
 //!
-//!   | call | used by |
-//!   |---|---|
-//!   | `GET /api/me/services` | Services tab: cloud rows merged with direct rows by `ServiceKey` |
-//!   | `GET /api/me/devices` | Devices tab |
-//!   | `POST /api/devices/register` | Devices tab: register this Host |
-//!   | session probe / sign-out | Preferences: account block |
-//! * **A runtime-configurable Worker URL** (`--worker-url`, Preferences, default from the
-//!   build) replacing the Tauri client's compile-time injection.
+//! A jar lives in memory, so the app persists the `Cookie` header through `meshly-store`'s
+//! keychain seam and hands it back with [`Command::RestoreCookie`] on the next launch: the cookie
+//! is a secret, and the keychain is where this tree puts secrets. `net` itself never writes a file.
 //!
-//! # Rules that outlive M0
+//! # Sign-in
 //!
-//! * Cookie jar, never a token in local storage.
-//! * Every failure is a typed [`ApiError`] the UI can render; no stringly errors, no panics on
-//!   a 401 (a 401 means "signed out", which is a normal state).
+//! [`Command::SignIn`] binds `127.0.0.1:0`, opens the system browser at
+//! `{base}/login?client=meshly-client&callback_port={port}`, and waits up to 60 seconds for the
+//! browser to land on the loopback with a one-shot handoff token. That token is exchanged at
+//! `POST /api/auth/handoff/exchange`, which sets the session cookie **on this client's jar**.
+//! [`SignIn`] is the phase the UI draws; [`browser::open`] is the only thing that touches the
+//! desktop, and tests replace it through [`Client::opener`].
+//!
+//! # What the app owns
+//!
+//! `net` caches what it fetched; `app` decides what to persist and what to merge. A cloud service
+//! row becomes a consume row in `app` (which owns `ServiceKind` and the local-port defaults); a
+//! device row is drawn and nothing else.
+//!
+//! # Rules
+//!
 //! * The shell is **never** gated on sign-in: this crate's answers decorate tabs, they do not
 //!   unlock them.
+//! * Every failure is a typed [`ApiError`]; a 401 is [`ApiError::Unauthorized`] and means "signed
+//!   out", which is a normal state, not an error banner.
 
 #![forbid(unsafe_code)]
 
+mod api;
+mod browser;
+mod worker;
+
 use std::fmt;
+use std::sync::{Arc, Mutex, mpsc};
+
+use rune::Waker;
+
+pub use browser::open as open_browser;
 
 /// The meshly-web origin this client talks to, overridable at run time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,13 +60,20 @@ pub struct Endpoint {
 
 impl Default for Endpoint {
     fn default() -> Self {
-        // M0 placeholder: the production origin. M1+ lets Preferences override it and remembers
-        // the choice in `meshly-store` under the worker-URL key.
         Endpoint { base: "https://meshly.link".into() }
     }
 }
 
 impl Endpoint {
+    /// An endpoint for `base`, with a trailing slash removed so joins are single-slashed.
+    pub fn new(base: impl Into<String>) -> Endpoint {
+        let mut base: String = base.into();
+        while base.ends_with('/') {
+            base.pop();
+        }
+        Endpoint { base }
+    }
+
     /// `base` without a trailing slash, ready to join an API path.
     pub fn normalized(&self) -> &str {
         self.base.trim_end_matches('/')
@@ -61,33 +83,85 @@ impl Endpoint {
     pub fn url(&self, path: &str) -> String {
         format!("{}{}", self.normalized(), path)
     }
+
+    /// The origin a browser request from this endpoint carries, which better-auth's origin check
+    /// compares against. `net` sets it on every request it sends.
+    pub fn origin(&self) -> &str {
+        self.normalized()
+    }
+}
+
+/// Who is signed in, as `/api/auth/get-session` reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Account {
+    /// The display name (a Google profile name, or empty).
+    pub name: String,
+    /// The address the account signed in with.
+    pub email: String,
+}
+
+impl Account {
+    /// What an account row says: the name when there is one, else the address.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() { &self.email } else { &self.name }
+    }
 }
 
 /// The session the cookie jar currently holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Session {
-    /// No `meshly.link` cookie: the client is anonymous. Every tab still renders.
+    /// No valid `meshly.link` session: the client is anonymous. Every tab still renders.
     #[default]
     SignedOut,
-    /// A cookie is present. `account` is whatever the session probe reported, for the
-    /// Preferences account block.
-    SignedIn { account: Option<String> },
+    /// The probe answered with a session.
+    SignedIn(Account),
 }
 
 impl Session {
     pub fn signed_in(&self) -> bool {
-        matches!(self, Session::SignedIn { .. })
+        matches!(self, Session::SignedIn(_))
     }
+
+    pub fn account(&self) -> Option<&Account> {
+        match self {
+            Session::SignedIn(account) => Some(account),
+            Session::SignedOut => None,
+        }
+    }
+}
+
+/// Where the browser handoff is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SignInPhase {
+    /// Nothing in flight.
+    #[default]
+    Idle,
+    /// The loopback server is bound and the browser has been pointed at `url`. The UI keeps the URL
+    /// so "open the browser again" and "copy the link" work after the tab is lost.
+    Waiting { url: String },
+    /// The browser came back with a token; it is being exchanged for the session cookie.
+    Exchanging,
+    /// It broke, in this crate's own words (the browser could not be opened, the loopback could not
+    /// bind, the exchange was refused, or the 60 seconds ran out).
+    Failed(String),
 }
 
 /// One cloud-published service row, as `/api/me/services` returns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceRow {
-    /// The host/device id the row belongs to (half of the `ServiceKey`).
-    pub id: String,
-    /// The service name on that host (the other half).
+    /// The device the row belongs to (half of the `ServiceKey`).
+    pub device_id: String,
+    /// That device's name, for prose ("web on my-macbook").
+    pub device_name: String,
+    /// The service name on that device (the other half of the `ServiceKey`).
     pub service: String,
-    pub display_name: Option<String>,
+    /// `tcp`, `static` or `ssh`; anything else is the provider's future kind and the app falls back
+    /// to `tcp` (the engine's data plane is a byte bridge for every kind).
+    pub kind: String,
+    /// The provider's NodeID, ready for a consume row's `target_node_id`.
+    pub target_node_id: String,
+    /// When the grant stops being valid, as the API sent it. `None` is "no expiry".
+    pub expires_at: Option<String>,
 }
 
 /// One registered device, as `/api/me/devices` returns it.
@@ -95,16 +169,25 @@ pub struct ServiceRow {
 pub struct Device {
     pub id: String,
     pub name: String,
-    pub last_seen: Option<String>,
+    /// `irohNodeId`: the NodeID this device's meshly-core prints.
+    pub node_id: String,
+    /// Registration time, unix milliseconds.
+    pub created_at: i64,
+    /// Last time meshly-web saw it, unix milliseconds, if ever.
+    pub last_seen_at: Option<i64>,
 }
 
 /// Why a call failed, in the shape the UI can render without parsing text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApiError {
-    /// No session cookie. The UI shows the sign-in affordance, not an error banner.
+    /// No session cookie (or the jar's one is dead). The UI shows the sign-in affordance, not an
+    /// error banner.
     Unauthorized,
     /// The endpoint answered, but not with what we asked for.
     Status(u16),
+    /// The endpoint answered with a refusal that has its own reason (`{ok:false, reason}`), e.g. a
+    /// device that is already registered.
+    Refused { status: u16, reason: String },
     /// The transport failed before an answer (offline, DNS, TLS, timeout).
     Transport(String),
     /// The answer was not the JSON the contract promised.
@@ -116,57 +199,352 @@ impl fmt::Display for ApiError {
         match self {
             ApiError::Unauthorized => f.write_str("signed out"),
             ApiError::Status(code) => write!(f, "meshly.link answered {code}"),
+            ApiError::Refused { reason, .. } => f.write_str(reason),
             ApiError::Transport(reason) => write!(f, "network unavailable: {reason}"),
             ApiError::Decode(reason) => write!(f, "unexpected answer: {reason}"),
         }
     }
 }
 
-/// The client handle the app will hold in its `State`.
+/// What the app asks the net thread to do. `Send`, no references.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Point the client at another origin. Drops the session: a cookie for one origin is not a
+    /// cookie for another.
+    SetEndpoint(Endpoint),
+    /// The `Cookie` header this app persisted last launch. Applied to a fresh jar, then probed.
+    RestoreCookie(String),
+    /// Bind loopback, open the browser, and exchange what comes back.
+    SignIn,
+    /// Abandon a handoff that is waiting for the browser.
+    CancelSignIn,
+    /// Open the login URL of a handoff that is still waiting (a closed tab, a wrong browser).
+    Reopen,
+    /// Drop the session, locally and on the server.
+    SignOut,
+    /// Probe the session and, when signed in, fetch services and devices.
+    Refresh,
+    /// `POST /api/devices/register` with this Host's NodeID.
+    Register { name: String, node_id: String },
+}
+
+/// What the net thread reports. The app drains these in `poll`; each is also applied to the cached
+/// mirror, so a view reads [`Client::session`] rather than a stored event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The session the last probe settled on.
+    Session(Session),
+    /// The jar's new `Cookie` header: `Some` to persist, `None` to forget. Sent whenever the jar
+    /// changes (exchange, restore-to-dead-cookie, sign-out).
+    Cookie(Option<String>),
+    /// `/api/me/services`, in full.
+    Services(Vec<ServiceRow>),
+    /// `/api/me/devices`, in full.
+    Devices(Vec<Device>),
+    /// A registration landed; the string is the new device's id.
+    Registered(String),
+    /// The handoff changed phase.
+    SignIn(SignInPhase),
+    /// A call failed. The next success clears it.
+    Failed(ApiError),
+}
+
+/// The channel pair between the UI thread and the net thread, created on the first command.
+struct Link {
+    jobs: mpsc::Sender<Command>,
+    inbox: Arc<Mutex<Vec<Event>>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Link {
+    fn send(&self, command: Command) -> bool {
+        self.jobs.send(command).is_ok()
+    }
+}
+
+/// Queues one event and asks for a frame. The waker is cloned out before it is called: it belongs
+/// to the app, and calling into foreign code with our own lock held is how a deadlock starts.
+fn deliver(inbox: &Mutex<Vec<Event>>, waker: &Mutex<Option<Waker>>, event: Event) {
+    if let Ok(mut queued) = inbox.lock() {
+        queued.push(event);
+    }
+    let wake = waker.lock().ok().and_then(|slot| slot.clone());
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+/// The client handle the app holds in its `State`.
 ///
-/// M0: constructed, never called. The methods below are the M4 surface, declared so the UI can
-/// be wired against them without a rewrite; each TODO names what fills it in.
-#[derive(Debug, Default)]
+/// Cheap to construct: the thread, the jar and the HTTP client appear on the first command, so a
+/// `State` that never signs in costs nothing and a headless test never opens a socket.
 pub struct Client {
     endpoint: Endpoint,
     session: Session,
+    sign_in: SignInPhase,
+    services: Vec<ServiceRow>,
+    devices: Vec<Device>,
+    /// The last registration's device id, until the UI says it showed it.
+    registered: Option<String>,
+    /// The last failure, cleared by the next success.
+    error: Option<ApiError>,
+    /// The jar export the app still has to persist. `Some(None)` means "forget it".
+    cookie: Option<Option<String>>,
+    link: Option<Link>,
+    /// How the browser is opened. A test seam: nothing in `app` sets it.
+    opener: browser::Opener,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("endpoint", &self.endpoint)
+            .field("session", &self.session)
+            .field("sign_in", &self.sign_in)
+            .field("services", &self.services.len())
+            .field("devices", &self.devices.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Client::new(Endpoint::default())
+    }
 }
 
 impl Client {
     pub fn new(endpoint: Endpoint) -> Client {
-        Client { endpoint, session: Session::SignedOut }
+        Client {
+            endpoint,
+            session: Session::SignedOut,
+            sign_in: SignInPhase::Idle,
+            services: Vec::new(),
+            devices: Vec::new(),
+            registered: None,
+            error: None,
+            cookie: None,
+            link: None,
+            opener: browser::Opener::default(),
+        }
     }
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
     }
 
-    /// Changing the Worker URL at run time drops the session: a cookie for one origin is not a
-    /// cookie for another.
-    pub fn set_endpoint(&mut self, endpoint: Endpoint) {
-        self.endpoint = endpoint;
-        self.session = Session::SignedOut;
-    }
-
     pub fn session(&self) -> &Session {
         &self.session
     }
 
-    /// TODO(net): ask the jar what it holds and probe the session; today, always anonymous.
-    pub fn refresh_session(&mut self) -> Result<(), ApiError> {
+    pub fn sign_in_phase(&self) -> &SignInPhase {
+        &self.sign_in
+    }
+
+    pub fn services(&self) -> &[ServiceRow] {
+        &self.services
+    }
+
+    pub fn devices(&self) -> &[Device] {
+        &self.devices
+    }
+
+    pub fn registered(&self) -> Option<&str> {
+        self.registered.as_deref()
+    }
+
+    pub fn error(&self) -> Option<&ApiError> {
+        self.error.as_ref()
+    }
+
+    /// Replaces how the browser is opened (a test seam: the default runs the platform's opener).
+    pub fn opener(&mut self, open: impl Fn(&str) + Send + Sync + 'static) {
+        self.opener.record(open);
+    }
+
+    /// Takes the jar export the app has to persist, if the jar changed since the last call.
+    pub fn take_cookie(&mut self) -> Option<Option<String>> {
+        self.cookie.take()
+    }
+
+    /// Attaches the waker `AppSpec::setup` hands the app, so a delivered event asks for a frame.
+    /// Idempotent: `rune dev` re-runs `setup` after a live edit.
+    pub fn attach(&mut self, waker: Waker) {
+        self.ensure_link();
+        if let Some(link) = self.link.as_ref()
+            && let Ok(mut slot) = link.waker.lock()
+        {
+            *slot = Some(waker);
+        }
+    }
+
+    /// Sends a command. A thread that could not start is an answer too: the caller sees a failure
+    /// instead of a phase that never advances.
+    pub fn send(&mut self, command: Command) {
+        if !self.send_job(command) {
+            self.error = Some(if self.link.is_none() {
+                ApiError::Transport(worker::FAILED_THREAD.to_owned())
+            } else {
+                ApiError::Transport(worker::FAILED_CHANNEL.to_owned())
+            });
+        }
+    }
+
+    /// Points the client at `endpoint` and starts over: new jar, no session, a fresh probe.
+    pub fn set_endpoint(&mut self, endpoint: Endpoint) {
+        self.endpoint = endpoint.clone();
         self.session = Session::SignedOut;
-        Ok(())
+        self.services.clear();
+        self.devices.clear();
+        self.send(Command::SetEndpoint(endpoint));
     }
 
-    /// TODO(net): `GET /api/me/services`, mapped to [`ServiceRow`]s, merged with direct rows by
-    /// `(id, service)` upstream in `app`.
-    pub fn services(&self) -> Result<Vec<ServiceRow>, ApiError> {
-        Err(ApiError::Unauthorized)
+    /// Hands back the persisted cookie and asks for a probe, which is how a launch restores a
+    /// session without a browser round-trip.
+    pub fn restore_cookie(&mut self, cookie: impl Into<String>) {
+        self.send(Command::RestoreCookie(cookie.into()));
     }
 
-    /// TODO(net): `GET /api/me/devices`.
-    pub fn devices(&self) -> Result<Vec<Device>, ApiError> {
-        Err(ApiError::Unauthorized)
+    /// Opens the browser and waits for the loopback callback (see [`Command::SignIn`]).
+    pub fn sign_in(&mut self) {
+        self.error = None;
+        self.send(Command::SignIn);
+    }
+
+    pub fn cancel_sign_in(&mut self) {
+        self.send(Command::CancelSignIn);
+    }
+
+    /// Opens the browser at the login URL of a handoff that is still waiting.
+    pub fn reopen(&mut self) {
+        self.send(Command::Reopen);
+    }
+
+    pub fn sign_out(&mut self) {
+        self.send(Command::SignOut);
+    }
+
+    pub fn refresh(&mut self) {
+        self.send(Command::Refresh);
+    }
+
+    pub fn register(&mut self, name: impl Into<String>, node_id: impl Into<String>) {
+        self.send(Command::Register { name: name.into(), node_id: node_id.into() });
+    }
+
+    /// Takes the registration id once the UI has shown it.
+    pub fn take_registered(&mut self) -> Option<String> {
+        self.registered.take()
+    }
+
+    /// Applies everything the net thread produced since the last call. Returns whether anything a
+    /// view draws changed.
+    ///
+    /// Never blocks: the thread has already built every value this reads, and the drain is a `Vec`
+    /// swap plus a handful of assignments.
+    pub fn poll(&mut self) -> bool {
+        let Some(link) = self.link.as_ref() else {
+            return false;
+        };
+        let events = {
+            let Ok(mut queued) = link.inbox.lock() else {
+                return false;
+            };
+            std::mem::take(&mut *queued)
+        };
+        let mut changed = false;
+        for event in events {
+            changed |= self.apply(event);
+        }
+        changed
+    }
+
+    /// Applies one event. A test seam as well as `poll`'s engine: `app`'s tests and the `--scene`
+    /// previews put a session in place with it, without a network and without a net thread.
+    #[doc(hidden)]
+    pub fn inject(&mut self, event: Event) -> bool {
+        self.apply(event)
+    }
+
+    fn apply(&mut self, event: Event) -> bool {
+        match event {
+            Event::Session(session) => {
+                let changed = self.session != session;
+                self.session = session;
+                // A probe that answers "signed out" is not a failure, and it is not something
+                // the account block should keep showing as one.
+                self.error = None;
+                changed
+            }
+            Event::Cookie(cookie) => {
+                self.cookie = Some(cookie);
+                // The app has to write or erase the keychain entry, so this always counts as a
+                // change even when the header repeats.
+                true
+            }
+            Event::Services(services) => {
+                let changed = self.services != services;
+                self.services = services;
+                self.error = None;
+                changed
+            }
+            Event::Devices(devices) => {
+                let changed = self.devices != devices;
+                self.devices = devices;
+                self.error = None;
+                changed
+            }
+            Event::Registered(id) => {
+                self.registered = Some(id);
+                self.error = None;
+                true
+            }
+            Event::SignIn(phase) => {
+                let changed = self.sign_in != phase;
+                if matches!(phase, SignInPhase::Idle | SignInPhase::Waiting { .. } | SignInPhase::Exchanging) {
+                    // A new attempt is not a leftover failure.
+                    self.error = None;
+                }
+                self.sign_in = phase;
+                changed
+            }
+            Event::Failed(error) => {
+                let changed = self.error.as_ref() != Some(&error);
+                if matches!(self.sign_in, SignInPhase::Exchanging) {
+                    // A failed exchange must not leave the card spinning forever.
+                    self.sign_in = SignInPhase::Failed(error.to_string());
+                }
+                self.error = Some(error);
+                changed
+            }
+        }
+    }
+
+    fn send_job(&mut self, command: Command) -> bool {
+        self.ensure_link();
+        self.link.as_ref().is_some_and(|link| link.send(command))
+    }
+
+    fn ensure_link(&mut self) {
+        if self.link.is_some() {
+            return;
+        }
+        let (jobs, jobs_rx) = mpsc::channel();
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let waker = Arc::new(Mutex::new(None));
+        let mut worker = worker::Worker::new(
+            self.endpoint.clone(),
+            self.opener.clone(),
+            Arc::clone(&inbox),
+            Arc::clone(&waker),
+        );
+        let served = rune::task::serve(worker::NET_THREAD, jobs_rx, move |command: Command| {
+            worker.handle(command);
+            std::ops::ControlFlow::Continue(())
+        });
+        if served.is_ok() {
+            self.link = Some(Link { jobs, inbox, waker });
+        }
     }
 }
 
@@ -176,8 +554,9 @@ mod tests {
 
     #[test]
     fn a_new_client_is_anonymous() {
-        let client = Client::new(Endpoint::default());
+        let mut client = Client::new(Endpoint::default());
         assert!(!client.session().signed_in());
+        assert!(!client.poll(), "a client without a thread has nothing to drain");
     }
 
     #[test]
@@ -185,13 +564,23 @@ mod tests {
         let endpoint = Endpoint { base: "https://meshly.link/".into() };
         assert_eq!(endpoint.normalized(), "https://meshly.link");
         assert_eq!(endpoint.url("/api/me/services"), "https://meshly.link/api/me/services");
+        assert_eq!(Endpoint::new("https://meshly.link//").url("/x"), "https://meshly.link/x");
     }
 
     #[test]
     fn changing_the_endpoint_drops_the_session() {
         let mut client = Client::new(Endpoint::default());
-        client.session = Session::SignedIn { account: Some("me@meshly.link".into()) };
-        client.set_endpoint(Endpoint { base: "https://staging.meshly.link".into() });
+        client.session = Session::SignedIn(Account { name: "Ada".into(), email: "ada@example.com".into() });
+        assert!(client.session().signed_in());
+        client.set_endpoint(Endpoint::new("https://staging.meshly.link"));
         assert!(!client.session().signed_in(), "a cookie for one origin is not a cookie for another");
+    }
+
+    #[test]
+    fn an_account_labels_itself_with_the_name_then_the_address() {
+        let named = Account { name: "Ada".into(), email: "ada@example.com".into() };
+        assert_eq!(named.label(), "Ada");
+        let unnamed = Account { name: String::new(), email: "ada@example.com".into() };
+        assert_eq!(unnamed.label(), "ada@example.com");
     }
 }
