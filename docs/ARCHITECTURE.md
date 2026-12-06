@@ -1,9 +1,9 @@
 # Architecture
 
-M2 is the shell, a real engine and a real Services tab: `meshly-core` runs in process, the Overview
-shows this host's NodeID, the Services rows draw the engine's own status, and `meshly-store` writes
-a JSON document and the keychain. This file records the shape the milestones grow into, so M3–M6
-add code instead of re-deciding structure.
+M3 is the shell, a real engine, a real Services tab and pairing: `meshly-core` runs in process, the
+Overview shows this host's NodeID, the Services rows draw the engine's own status, a pairing code
+becomes a consumer row, and `meshly-store` writes a JSON document and the keychain. This file
+records the shape the milestones grow into, so M4–M6 add code instead of re-deciding structure.
 
 ## Crates
 
@@ -22,7 +22,7 @@ add code instead of re-deciding structure.
 |---|---|---|
 | `app` (`meshly` binary) | `State`, `view`, scenes, i18n catalogs, window chrome | real |
 | `theme` | meshly's kit tokens for light/dark, the app's line icons | real |
-| `engine` | the **only** crate that names `meshly-core`: the engine thread, identity, typed commands and events | real (M1) |
+| `engine` | the **only** crate that names `meshly-core`: the engine thread, identity, the pairing codec, typed commands and events | real |
 | `net` | `reqwest` + cookie jar, the loopback sign-in handoff | typed contract, no dependency (M4) |
 | `store` | one JSON document + keychain secrets | real (M2): atomic JSON write, `SecretStore` seam, worker thread |
 
@@ -195,3 +195,23 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   keychain.
 - **Preferences gained the self-hosted control plane** (server NodeID in the document, group token
   in the keychain). It is one self-contained surface so M5 can restyle it.
+
+## What M3 added
+
+- **Pairing decodes on the engine thread.** `Command::PairText` carries a pasted payload;
+  `PairImage` carries clipboard bytes; `PairFile` carries a path, and the engine opens it (no file
+  read on a frame). All three go to `meshly_core_client::pair` — the codec the CLI's `pair decode`
+  runs — and come back as one `EngineEvent::Paired(PairOutcome)`: either a `PairedService` (the
+  payload's fields plus `dsh`) or the codec's own message. `Engine::take_paired` is how `app`'s
+  `poll` collects it, the same way `config_error` is collected.
+- **Pairing needs no engine run.** The job decodes next to the identity read: no control plane, no
+  endpoint, no runtime. A user with a fresh install and one code gets a row and a control plane.
+- **The app owns the write.** `State::apply_pair_report` turns a `PairedService` into a
+  `direct-connections` row (`direct-{server[:8]}-{service}`, kind `tcp`, the payload's bind or the
+  service default), files the secret through `StoreIo` into the keychain, switches the row on and
+  adopts the payload's control plane when none is configured — never over an existing one, which is
+  reported as a mismatch instead. `PairEdit` is the sentence the card says afterwards, so "refreshed"
+  and "adopted" are visible rather than inferred.
+- **The card is on Services, not a modal.** Field + Import, Choose image…, Paste image, and a drop
+  target for both a picture and a payload dragged as text; the report renders under the controls.
+

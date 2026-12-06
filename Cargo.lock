@@ -3240,6 +3240,7 @@ dependencies = [
 name = "meshly-engine"
 version = "0.0.0"
 dependencies = [
+ "image",
  "meshly-core-client",
  "meshly-core-common",
  "rune",

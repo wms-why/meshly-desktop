@@ -18,8 +18,10 @@
 //!   [`meshly_store::secret_reference`]. Secrets are **never** written into the document.
 //! * [`State::io`] — the handle to the store's worker thread: every file write and every keychain
 //!   call goes out as a job, and the answers come back through `poll`.
-//! * [`State::forms`] — the text fields' [`TextEdit`]s and the two toggles the Services and
-//!   Preferences forms own.
+//! * [`State::forms`] — the text fields' [`TextEdit`]s and the toggles the Services and Preferences
+//!   forms own.
+//! * [`State::pair`] — what the pairing card last reported. The decode runs on the engine thread;
+//!   [`poll`] turns the answer into a direct row and the card's sentence.
 //!
 //! Threading: everything in here is touched on the UI thread only. `Engine` and `StoreIo` hold
 //! `Send` handles whose worker threads live in `rune::task::serve`; the values they hand back
@@ -33,7 +35,10 @@ use std::time::Duration;
 use rune::{ColorScheme, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
-use meshly_engine::{ConsumeRow, ControlPlane, Engine, EngineConfig, Services, SshForwardRow, SshRow, StaticRow};
+use meshly_engine::{
+    Command, ConsumeRow, ControlPlane, Engine, EngineConfig, PairOutcome, PairedService, Services, SshForwardRow,
+    SshRow, StaticRow,
+};
 use meshly_net::{Client, Endpoint};
 use meshly_store::{
     ControlPlaneSettings, DirectConnection, MemorySecrets, SecretScope, SecretStore, ServiceKind, SshServer,
@@ -116,6 +121,51 @@ pub struct Forms {
     pub ssh_keepalive: TextEdit,
     pub control_node: TextEdit,
     pub control_token: TextEdit,
+    /// The pairing card's payload field. Cleared when a payload imports, kept when it does not: a
+    /// failed decode must not cost the user the paste.
+    pub pair_payload: TextEdit,
+}
+
+/// Where a pairing image came from. The clipboard hands bytes; a picker or a drop hands a path, and
+/// the engine reads those bytes itself so no frame does file I/O.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairImage {
+    Bytes(Vec<u8>),
+    Path(PathBuf),
+}
+
+/// What the pairing card says under its controls. `Quiet` is the fresh state: an idle card shows its
+/// own hint and nothing else.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PairState {
+    #[default]
+    Quiet,
+    /// The engine thread is decoding.
+    Reading,
+    /// The payload became a row. `edit` is what changed on the way.
+    Added(PairEdit),
+    /// Import was pressed with neither a payload nor an image.
+    Empty,
+    /// It did not decode: the message is the engine's codec's own, shown as-is.
+    Failed(String),
+}
+
+/// What one pairing import changed, so the card can say each part in its own sentence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairEdit {
+    pub service: String,
+    /// A row for this `(server, service)` already existed: its secret was replaced and the address
+    /// this user already chose was kept.
+    pub refreshed: bool,
+    /// This app had no control plane at all, so the payload's server and group token were adopted:
+    /// the code alone was enough to make the row usable.
+    pub adopted: bool,
+    /// A control plane is configured, but for a **different** server than the payload names: the row
+    /// will look for its provider on the payload's server, and this app dials the configured one.
+    pub mismatch: bool,
+    /// The payload publishes a dsh host. The row is a plain tunnel, and no session window is offered
+    /// for it — this client has none, by decision.
+    pub dsh: bool,
 }
 
 /// Where a merged consume row came from. M2 has direct rows only; M4 adds the cloud source, and
@@ -216,6 +266,8 @@ pub struct State {
     pub dirty: bool,
     /// The last thing a form refused to do, in the engine's or this crate's own words.
     pub notice: Option<String>,
+    /// What the pairing card last said: the row it added, or why it could not.
+    pub pair: PairState,
     pub forms: Forms,
     /// Cloud rows, empty until M4 fills them. Kept as a field so the merge has a real source.
     pub cloud: Vec<CloudRow>,
@@ -269,6 +321,7 @@ impl State {
             secrets: BTreeMap::new(),
             dirty: false,
             notice: None,
+            pair: PairState::Quiet,
             forms,
             cloud: Vec::new(),
         }
@@ -531,6 +584,97 @@ impl State {
         self.touch();
     }
 
+    // --- Pairing ------------------------------------------------------------------------------
+
+    /// The pairing card's Import button: the codec lives on the engine thread, so the payload goes
+    /// out as a command and the answer arrives through [`poll`].
+    pub fn import_pair_text(&mut self) {
+        let payload = trimmed(&self.forms.pair_payload);
+        self.import_pair_payload(payload);
+    }
+
+    /// A payload dropped on the card as text: the same path as the field, without a trip through it.
+    pub fn import_pair_payload(&mut self, payload: String) {
+        if payload.is_empty() {
+            self.pair = PairState::Empty;
+            return;
+        }
+        self.pair = PairState::Reading;
+        self.engine.send(Command::PairText { payload });
+    }
+
+    /// A pairing image the user pasted, picked or dropped. Bytes come from the clipboard, a path
+    /// from a picker or a drop; either way the engine does the decoding and any file read.
+    pub fn import_pair_image(&mut self, image: PairImage) {
+        self.pair = PairState::Reading;
+        match image {
+            PairImage::Bytes(png) => self.engine.send(Command::PairImage { png }),
+            PairImage::Path(path) => self.engine.send(Command::PairFile { path }),
+        }
+    }
+
+    /// Turns the engine's pairing answer into a row and the card's sentence. Called from [`poll`],
+    /// between frames: no I/O happens here beyond queueing the keychain write.
+    pub fn apply_pair_report(&mut self, outcome: PairOutcome) -> bool {
+        self.pair = match outcome {
+            PairOutcome::Failed(message) => PairState::Failed(message),
+            PairOutcome::Entry(service) => PairState::Added(self.add_paired(service)),
+        };
+        // A report is always news, even when it says the same thing as last time: a re-pairing that
+        // replaced a rotated secret is a change the card has to redraw.
+        true
+    }
+
+    /// Writes one decoded payload into the document and the keychain.
+    ///
+    /// The row is keyed by the payload's control-plane server and its service name, so a second scan
+    /// of the same code lands on the same row — and a re-pairing after a rotation replaces the secret
+    /// without repointing an address a running tunnel may already be bound to.
+    fn add_paired(&mut self, service: PairedService) -> PairEdit {
+        let PairedService { server, group, service, secret, bind, dsh, .. } = service;
+        let id = DirectConnection::make_id(&server, &service);
+        let existing = self.store.direct.iter().any(|row| row.id == id);
+        if !existing {
+            self.store.direct.push(DirectConnection {
+                id: id.clone(),
+                service: service.clone(),
+                // A payload carries no kind: a pairing code is a tcp service, the same default the
+                // Tauri client used. An ssh forward has a user and a keepalive, so it is added by
+                // hand.
+                kind: ServiceKind::Tcp,
+                target_node_id: server.clone(),
+                local_bind: bind.unwrap_or_else(|| default_local_bind(&service, ServiceKind::Tcp)),
+                user: None,
+                keepalive_secs: None,
+                created_at: 0,
+            });
+        }
+        // The consume pipeline reads a row's secret from the keychain, not from the document: an
+        // imported one lands there too, which is what actually changes when a provider rotates it.
+        let reference = secret_reference(SecretScope::Consume, &id, &service);
+        self.io.write_secret(&reference, &secret);
+        self.secrets.insert(reference, secret);
+
+        // A payload carries the control plane as well (the server's NodeID and the group token).
+        // With nothing configured that is what makes the row usable without typing anything into
+        // Preferences; a configured one is never overwritten, only reported as a mismatch.
+        let control = secret_reference(SecretScope::ControlPlane, "", "");
+        let configured = self.store.control.server_node_id.clone();
+        let adopted = configured.is_none() && !self.secrets.contains_key(&control);
+        if adopted {
+            self.store.control = ControlPlaneSettings { server_node_id: Some(server.clone()) };
+            self.io.write_secret(&control, &group);
+            self.secrets.insert(control, group);
+        }
+        let mismatch = configured.is_some_and(|node| node != server);
+
+        // Last, so the write it queues holds the row, the secret reference's state and the adopted
+        // control plane in one document.
+        self.set_enabled(&service_key(&id, &service), true);
+        self.forms.pair_payload.text.clear();
+        PairEdit { service, refreshed: existing, adopted, mismatch, dsh }
+    }
+
     // --- Control plane (Preferences) ---------------------------------------------------------
 
     /// The control plane the engine should join, when both halves are present: the server NodeID
@@ -709,6 +853,9 @@ pub fn setup(state: &mut State, waker: Waker) {
 /// `Vec` swap plus a handful of assignments.
 pub fn poll(state: &mut State, _seconds: f64, _tx: &mut Tx) -> bool {
     let mut changed = state.engine.poll();
+    if let Some(outcome) = state.engine.take_paired() {
+        changed |= state.apply_pair_report(outcome);
+    }
     for event in state.io.poll() {
         match event {
             StoreEvent::Secret { reference, secret } => {
@@ -808,6 +955,15 @@ fn services_preview(s: &mut State) {
         consumers,
         ..meshly_engine::EngineStatus::default()
     }));
+    // A pairing import that had just landed: the card's success line, plus the sentence a code that
+    // carried the control plane adds to it.
+    s.pair = PairState::Added(PairEdit {
+        service: "web".to_owned(),
+        refreshed: false,
+        adopted: true,
+        mismatch: false,
+        dsh: false,
+    });
     s.dirty = true;
 }
 

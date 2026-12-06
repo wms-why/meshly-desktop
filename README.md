@@ -5,16 +5,17 @@ GPU-rendered, retained-mode, single-threaded-frame UI framework — and driving 
 **in process** for P2P tunnelling: no sidecar, no `status.json` polling, no hand-mirrored engine
 config.
 
-This is **M2: the Services tab.** The shell, its four tabs, the theme and the i18n
-catalogs are real; the engine now runs `meshly-core` on its own thread, loads this host's identity
-through it and shows the real NodeID. No dsh feature, no camera capture — both are fixed product
-decisions, see the umbrella plan.
+This is **M3: pairing.** The shell, its four tabs, the theme and the i18n catalogs are real; the
+engine runs `meshly-core` on its own thread, loads this host's identity through it and shows the real
+NodeID; the Services tab publishes, consumes and draws the engine's live status. No dsh feature, no
+camera capture — both are fixed product decisions, see the umbrella plan.
 
-M2 adds the Services tab (direct connections, static and SSH publishing, per-service secrets,
-live status, Apply & Start), a real JSON store, and a self-hosted control plane section in
-Preferences — all of it working signed out.
+M3 adds pairing: a `meshly1…` payload pasted as text, or an image of its QR code — picked, dropped,
+or pasted straight from the clipboard — becomes a direct-connection row, with its shared secret in
+the keychain. A first pairing also fills in the control plane the payload carries, so one code is
+enough to go from nothing to a working consumer.
 
-Still typed stubs, each with its milestone: meshly-web calls and pairing import.
+Still a typed stub, with its milestone: the meshly-web client (sign-in, devices, cloud service rows).
 [`docs/parity-checklist.md`](docs/parity-checklist.md) says exactly which is which.
 
 ## The engine
@@ -64,6 +65,30 @@ The Services tab is fully usable signed out.
   a toggle or a field marks the configuration dirty and the button says so; a config the engine
   will not accept comes back as a message instead of a half-started engine.
 
+## Pairing (M3)
+
+A pairing code is the no-account way to become a consumer: it carries one service, that service's
+shared secret, and the control plane's server NodeID and group token. The Services page accepts it
+four ways — paste the text, pick the screenshot, drop the picture on the card, or copy an image and
+press Paste — and all four go to the same decoder.
+
+* **One codec.** Decoding is `meshly_core_client::pair`, the same code the CLI's `pair decode` runs,
+  so there is one payload version and one set of validation rules (including "the suggested bind
+  must stay on loopback"). The engine crate is where that call lives; `app` never names it.
+* **Off the frame thread.** Text, clipboard bytes or a path go to the engine thread as a `Command`;
+  the QR is detected there, and the answer comes back as `EngineEvent::Paired`. A photograph of a
+  code costs the engine a few milliseconds and the window no frame.
+* **The row.** `direct-{server[:8]}-{service}`, kind `tcp`, the payload's suggested bind or the
+  service's default, and the secret filed in the keychain — never in the document. An existing row
+  for the same `(server, service)` keeps the address the user already chose and gets the new secret,
+  which is what makes re-pairing after a rotation work without re-pointing a live tunnel.
+* **The control plane.** With nothing configured, the payload's `srv`/`grp` are adopted (NodeID in the
+  document, token in the keychain), so a fresh install works from the code alone. A configured
+  control plane is never overwritten: a code for another server is imported and the card says the two
+  disagree. (The Tauri client dropped the payload's group token and relied on its own control plane.)
+* **No dsh.** A payload for a `dsh` host still becomes a row — it is an ordinary tunnel — but this
+  client has no session window to offer, and the card says so. That is the whole dsh story here.
+
 ### Store keys
 
 `<config_dir>/meshly-desktop/settings.json`, written atomically from the store crate's own worker
@@ -93,9 +118,12 @@ because it needs a server binary:
 
 ```sh
 cargo build --manifest-path ../meshly-core/Cargo.toml -p meshly-core-server
-MESHLY_CORE_SERVER="$PWD/../meshly-core/target/debug/meshly-core-server" \
-  cargo test -p meshly-engine --test live_server -- --ignored --nocapture
+cargo test -p meshly-engine --test live_server -- --ignored --nocapture
 ```
+
+The server binary is found at `../meshly-core/target/debug/meshly-core-server` (relative to this
+crate, which is where a test binary's working directory points); set `MESHLY_CORE_SERVER` to use one
+from anywhere else.
 
 Status of every feature the Tauri client has: [`docs/parity-checklist.md`](docs/parity-checklist.md).
 
