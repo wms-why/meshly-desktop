@@ -45,6 +45,9 @@ fn main() {
     if !rune::is_headless() && !rune::single_instance(system::APP_ID) {
         return;
     }
+    // Chain the process's panic hook so a crash is recorded with the same scrubber every other
+    // free-text field goes through (diagnostics only; the previous hook still runs).
+    meshly_telemetry::install_panic_hook();
     // Start the GPU/shader work before the event loop builds the first window (macOS: the
     // precompiled Metal shaders). A no-op elsewhere.
     rune::prewarm_gpu();

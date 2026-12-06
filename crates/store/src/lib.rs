@@ -19,6 +19,8 @@
 //! | [`keys::LOCALE`] | `en` / `zh`, or absent to follow the OS |
 //! | [`keys::THEME`] | `light` / `dark` / `system` |
 //! | [`keys::CONTROL_PLANE`] | the self-hosted control plane's server NodeID (M2) |
+//! | [`keys::INSTALL_ID`] | the random per-install id diagnostics telemetry dedupes by (never derived) |
+//! | [`keys::DIAGNOSTICS`] | `true` / `false`: whether diagnostics may be sent (`None` = yes) |
 //!
 //! Row shapes mirror the Tauri client's own (`id` / `service` / `kind` / `targetNodeId` /
 //! `localBind` / `user` / `keepaliveSecs` / `createdAt` for a direct row, `name` / `root_dir` /
@@ -71,6 +73,11 @@ pub mod keys {
     pub const GROUPS: &str = "groups";
     /// Added by the updater: whether launch checks for updates (`None` = true).
     pub const CHECK_UPDATES: &str = "check-updates";
+    /// Added by diagnostics telemetry: a random UUID v4, created once. This is the **only**
+    /// persistent identifier in the whole system; see the note on [`Store::install_id`].
+    pub const INSTALL_ID: &str = "install-id";
+    /// Added by diagnostics telemetry: whether crash and error reports may be sent (`None` = yes).
+    pub const DIAGNOSTICS: &str = "diagnostics";
 }
 
 /// Every key this client knows, for the migration test and for a future "reset" action.
@@ -85,6 +92,8 @@ pub const ALL_KEYS: &[&str] = &[
     keys::CONTROL_PLANE,
     keys::GROUPS,
     keys::CHECK_UPDATES,
+    keys::INSTALL_ID,
+    keys::DIAGNOSTICS,
 ];
 
 /// The keychain service-name prefix every secret is filed under.
@@ -360,12 +369,37 @@ pub struct Store {
         skip_serializing_if = "Option::is_none"
     )]
     pub check_updates: Option<bool>,
+    /// The random per-install id diagnostics telemetry deduplicates version distribution by.
+    ///
+    /// It is a UUID v4, generated once by [`Store::ensure_install_id`] when a document that lacks
+    /// it is loaded, and never derived from the Iroh NodeID, the identity key, the machine or the
+    /// account. It is the **only** persistent identifier in the system, and it exists so the
+    /// server can count *devices* rather than sessions. A document that opts out of diagnostics
+    /// still carries it; nothing is sent when the user opts out, so it never leaves the disk.
+    #[serde(default, rename = "install-id", skip_serializing_if = "Option::is_none")]
+    pub install_id: Option<String>,
+    /// Whether diagnostics may be sent (`None` = enabled). Written by the Preferences toggle; the
+    /// `MESHLY_DIAGNOSTICS=0` environment variable is checked separately at startup.
+    #[serde(default, rename = "diagnostics", skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<bool>,
 }
 
 impl Store {
     /// Whether launch-time background update checks are enabled (defaults to `true`).
     pub fn auto_check_updates(&self) -> bool {
         self.check_updates.unwrap_or(true)
+    }
+
+    /// Whether diagnostics telemetry may be sent (defaults to `true`).
+    pub fn diagnostics_enabled(&self) -> bool {
+        self.diagnostics.unwrap_or(true)
+    }
+
+    /// The install id, generated on first use. A document written before this key existed gets
+    /// one here, and the next save writes it; nothing else is ever derived from it, and nothing
+    /// else may replace it — a new id would count one device twice.
+    pub fn ensure_install_id(&mut self) -> &str {
+        self.install_id.get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
     }
 }
 
@@ -453,8 +487,11 @@ impl Store {
             }
         };
         let legacy = legacy_secrets(&raw);
-        let store: Store = serde_json::from_value(raw)
+        let mut store: Store = serde_json::from_value(raw)
             .map_err(|error| StoreError(format!("{}: {error}", path.display())))?;
+        // Backwards compatible: a document from before the key existed gets its install id here,
+        // and carries it from the next save on.
+        store.ensure_install_id();
         Ok((store, legacy))
     }
 
@@ -788,10 +825,20 @@ struct Worker {
 impl Worker {
     fn handle(&mut self, job: Job) {
         match job {
-            Job::Save(store) => match store.save_to(&self.path) {
-                Ok(()) => self.emit(StoreEvent::Saved),
-                Err(error) => self.emit(StoreEvent::Failed(error.to_string())),
-            },
+            Job::Save(store) => {
+                let started = std::time::Instant::now();
+                let outcome = store.save_to(&self.path);
+                meshly_telemetry::record_timing(
+                    meshly_telemetry::kinds::Timing::StoreSave,
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    outcome.is_ok(),
+                    None,
+                );
+                match outcome {
+                    Ok(()) => self.emit(StoreEvent::Saved),
+                    Err(error) => self.emit(StoreEvent::Failed(error.to_string())),
+                }
+            }
             Job::ReadSecrets(references) => {
                 for reference in references {
                     let secret = match self.secrets.read(&reference) {
@@ -994,6 +1041,8 @@ mod tests {
             enabled: true,
         });
         store.control.server_node_id = Some("b".repeat(64));
+        // The app always has an install id by the time it writes (load or `with_store` makes one).
+        store.ensure_install_id();
         store.save_to(&path).expect("save");
 
         let text = std::fs::read_to_string(&path).expect("read");
@@ -1054,6 +1103,54 @@ mod tests {
 
         // `Debug` is what a log line or a panic message would print.
         assert!(!format!("{back:?}").contains(UUID), "a uuid is never debug-printed");
+    }
+
+    #[test]
+    fn the_install_id_is_generated_once_and_survives_a_round_trip() {
+        let dir = temp_dir("install-id");
+        let path = dir.join("settings.json");
+        let mut store = Store::default();
+        let first = store.ensure_install_id().to_owned();
+        assert_eq!(first.len(), 36, "a UUID v4 in its canonical spelling");
+        assert_eq!(store.ensure_install_id(), first, "asking twice returns the same id");
+        store.save_to(&path).expect("save");
+
+        let (back, _) = Store::load_from(&path).expect("load");
+        assert_eq!(back.install_id.as_deref(), Some(first.as_str()));
+
+        // A second load does not replace it.
+        let (again, _) = Store::load_from(&path).expect("load");
+        assert_eq!(again.install_id.as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn a_document_that_never_had_an_install_id_gets_one_on_load_and_writes_it_on_save() {
+        let dir = temp_dir("install-id-legacy");
+        let path = dir.join("settings.json");
+        let raw = serde_json::json!({ "theme": "dark" });
+        std::fs::write(&path, raw.to_string()).expect("write");
+        let text_before = std::fs::read_to_string(&path).expect("read");
+        assert!(!text_before.contains("install-id"), "the old document really has no id");
+
+        let (mut store, _) = Store::load_from(&path).expect("load");
+        let generated = store.install_id.clone().expect("an id is generated on load");
+        // Still absent from the file until the next save.
+        assert!(!std::fs::read_to_string(&path).expect("read").contains("install-id"));
+
+        store.diagnostics = Some(false);
+        store.save_to(&path).expect("save");
+        let (back, _) = Store::load_from(&path).expect("load");
+        assert_eq!(back.install_id.as_deref(), Some(generated.as_str()));
+        assert!(!back.diagnostics_enabled(), "the opt-out flag round-trips");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("install-id"));
+        assert!(text.contains("diagnostics"));
+    }
+
+    #[test]
+    fn diagnostics_default_to_enabled() {
+        assert!(Store::default().diagnostics_enabled());
+        assert!(!Store { diagnostics: Some(false), ..Store::default() }.diagnostics_enabled());
     }
 
     #[test]

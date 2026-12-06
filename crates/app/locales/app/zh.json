@@ -145,6 +145,8 @@
   "preferences.about.id": "应用 ID",
   "preferences.update.auto.label": "自动检查更新",
   "preferences.update.auto.help": "启动 meshly 时在后台静默检查 GitHub Releases。",
+  "preferences.diagnostics.label": "发送崩溃与错误报告",
+  "preferences.diagnostics.help": "发送匿名的崩溃与错误报告；不包含账号、服务、地址或隧道数据。",
   "preferences.update.check": "检查更新",
   "preferences.update.checking": "正在检查…",
   "preferences.update.install": "安装并重启",

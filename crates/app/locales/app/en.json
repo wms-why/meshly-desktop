@@ -147,6 +147,8 @@
   "preferences.about.id": "App ID",
   "preferences.update.auto.label": "Check for updates automatically",
   "preferences.update.auto.help": "Silently checks GitHub Releases when meshly opens.",
+  "preferences.diagnostics.label": "Send crash and error reports",
+  "preferences.diagnostics.help": "Sends anonymous crash and error reports. No account, service, address or tunnel data is included.",
   "preferences.update.check": "Check for updates",
   "preferences.update.checking": "Checking…",
   "preferences.update.install": "Install & Relaunch",

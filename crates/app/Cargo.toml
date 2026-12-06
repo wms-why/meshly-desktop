@@ -26,6 +26,7 @@ serde_json = "1"
 meshly-engine = { workspace = true }
 meshly-net = { workspace = true }
 meshly-store = { workspace = true }
+meshly-telemetry = { workspace = true }
 meshly-theme = { workspace = true }
 meshly-updater = { workspace = true }
 rune = { workspace = true }
