@@ -46,6 +46,14 @@
 //! The status plumbing is real end to end even though the Services rows that draw it are M2:
 //! [`EngineStatus`] carries the control-plane session and one row per consumer with its phase,
 //! transport, bound port and last error.
+//!
+//! # Pairing
+//!
+//! [`Command::PairText`], [`Command::PairImage`] and [`Command::PairFile`] hand a payload to the
+//! engine thread, decode it with `meshly_core_client::pair` — the codec the CLI's `pair decode`
+//! runs — and answer with [`EngineEvent::Paired`]. The decode is a [`Job`] of its own, not a step
+//! of `Start`: a fresh install has no control plane and no services yet, and pairing is exactly how
+//! it gets them.
 
 #![forbid(unsafe_code)]
 
@@ -217,10 +225,13 @@ pub enum Command {
     Apply(Services),
     /// Turn one consumer row on or off.
     SetConsumer { key: ServiceKey, enabled: bool },
-    /// Decode a pairing payload (pasted text or a decoded image) into direct-connection rows.
+    /// Decode a pasted pairing payload. Answered by one [`EngineEvent::Paired`].
     PairText { payload: String },
-    /// Decode a pairing image (file picker, drag-and-drop, or clipboard).
+    /// Decode a pairing image the clipboard handed us: PNG or JPEG bytes, exactly as copied.
     PairImage { png: Vec<u8> },
+    /// Decode a pairing image from a file the user picked or dropped. The engine opens the file,
+    /// so a frame never does that I/O.
+    PairFile { path: PathBuf },
 }
 
 /// Events the engine pushes to the UI. Batched per frame.
@@ -236,9 +247,9 @@ pub enum EngineEvent {
     /// The config could not be built or did not validate, so nothing was started. The string is
     /// meshly-core's own message.
     ConfigError(String),
-    /// A decoded pairing payload. `ignored` counts entries dropped because they described a dsh
-    /// host, which this client deliberately does not offer (a fixed product decision).
-    Paired { direct: usize, ignored: usize },
+    /// The answer to a [`Command::PairText`], [`Command::PairImage`] or [`Command::PairFile`]:
+    /// either the row to add or the codec's own message.
+    Paired(PairOutcome),
     /// A line for the log pane, already formatted by the engine.
     Log { level: LogLevel, line: String },
 }
@@ -249,6 +260,92 @@ pub enum LogLevel {
     Info,
     Warn,
     Error,
+}
+
+// --- Pairing ----------------------------------------------------------------------------------
+
+/// The service name a dsh host publishes under. Such a payload is a perfectly good tunnel — a
+/// browser on this machine talks to dsh through it — but the **session window** the Tauri client
+/// offered alongside it is out of scope here (a fixed product decision: no dsh), so the row comes
+/// through with [`PairedService::dsh`] set and the app offers no launch entry for it.
+pub const DSH_SERVICE: &str = "dsh";
+
+/// One decoded pairing payload, in the shape a direct-connection row needs.
+///
+/// The codec is `meshly_core_client::pair`'s — the same one `meshly-core-client pair decode`
+/// runs — so there is one implementation of the payload version and its validation rules, not a
+/// second one in this tree. It is decoded on the engine thread: a QR photograph costs a few
+/// milliseconds of CPU and must never cost a frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedService {
+    /// The **control plane's** server NodeID, not the provider's: the engine resolves the provider
+    /// by service name, so this is the row's identity anchor and the pair of `group_token`.
+    pub server: String,
+    /// The group token every client in the group shares. A payload carries it so that a consumer
+    /// with nothing configured yet can be set up from the code alone.
+    pub group: String,
+    /// The service to consume, already validated as a legal service name.
+    pub service: String,
+    /// The per-service shared secret. This is what a re-pairing after a rotation actually changes.
+    pub secret: String,
+    /// The payload's suggested `local_bind`, when it carried one. The codec refused any suggestion
+    /// that would leave loopback, so this is safe to use as-is.
+    pub bind: Option<String>,
+    /// Free-text hint for the human, e.g. `"macbook dsh"`.
+    pub label: Option<String>,
+    /// The payload publishes [`DSH_SERVICE`]: the row is a plain tunnel, and no launch entry is
+    /// offered for it.
+    pub dsh: bool,
+}
+
+impl From<core_client::PairingPayload> for PairedService {
+    fn from(payload: core_client::PairingPayload) -> PairedService {
+        PairedService {
+            dsh: payload.svc == DSH_SERVICE,
+            server: payload.srv,
+            group: payload.grp,
+            service: payload.svc,
+            secret: payload.sec,
+            bind: payload.bind,
+            label: payload.label,
+        }
+    }
+}
+
+/// What a pairing command decoded to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairOutcome {
+    /// A payload that decodes to exactly one service: the row the app adds.
+    Entry(PairedService),
+    /// It did not decode. The message is the codec's own, or the file's own for a picked file,
+    /// and is shown to the user as-is.
+    Failed(String),
+}
+
+/// Everything a pairing command can hand the engine thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PairInput {
+    Text(String),
+    Image(Vec<u8>),
+    File(PathBuf),
+}
+
+/// Decodes one pairing input. Runs on the engine thread; never on a frame.
+fn decode_pairing(input: PairInput) -> PairOutcome {
+    // Both decoders return `PairError`, whose message is already the sentence a user can act on
+    // ("not a meshly pairing payload", "no QR code could be decoded from the image"); a picked
+    // file can fail before that, and then the read's own error is the message.
+    let decoded = match input {
+        PairInput::Text(text) => core_client::decode(&text).map_err(|error| error.to_string()),
+        PairInput::Image(png) => core_client::decode_image(&png).map_err(|error| error.to_string()),
+        PairInput::File(path) => std::fs::read(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))
+            .and_then(|bytes| core_client::decode_image(&bytes).map_err(|error| error.to_string())),
+    };
+    match decoded {
+        Ok(payload) => PairOutcome::Entry(payload.into()),
+        Err(message) => PairOutcome::Failed(message),
+    }
 }
 
 // --- Status -----------------------------------------------------------------------------------
@@ -458,6 +555,9 @@ pub struct Engine {
     status: EngineStatus,
     /// The last config rejection, shown on the Services page until the next apply.
     config_error: Option<String>,
+    /// The last pairing answer, until [`Engine::take_paired`] hands it to the app. A pairing
+    /// command always produces exactly one, so the field is a slot rather than a queue.
+    paired: Option<PairOutcome>,
     /// Test seam: every [`BuiltTables`] the engine thread built, in order.
     spy: Option<SpySink>,
     link: Option<Link>,
@@ -484,6 +584,9 @@ enum Job {
     /// Stop whatever is running, then start with these tables.
     Apply(EngineConfig),
     Stop,
+    /// Decode a pairing payload, pasted or in an image, and answer with [`EngineEvent::Paired`].
+    /// Independent of [`Job::Start`]: pairing needs no engine and no control plane to decode.
+    Pair(PairInput),
 }
 
 impl Default for Engine {
@@ -511,6 +614,7 @@ impl Engine {
             node_id: None,
             status: EngineStatus::default(),
             config_error: None,
+            paired: None,
             spy: None,
             link: None,
         }
@@ -530,6 +634,14 @@ impl Engine {
     /// The last config rejection, if the last apply could not start.
     pub fn config_error(&self) -> Option<&str> {
         self.config_error.as_deref()
+    }
+
+    /// Takes the last pairing answer, if one arrived since the previous call.
+    ///
+    /// The app's `poll` calls this right after [`Engine::poll`]: a decoded payload is state the app
+    /// owns (a row, a keychain write), not something the engine can cache for it.
+    pub fn take_paired(&mut self) -> Option<PairOutcome> {
+        self.paired.take()
     }
 
     /// Replaces the service tables and (re)starts the engine with them. (`Engine::apply` stays
@@ -617,16 +729,18 @@ impl Engine {
         }
     }
 
-    /// Sends a command. `Start`, `Stop` and `Apply` are real; M3's pairing commands have no
-    /// engine-side handler yet and are dropped rather than half-applied. `SetConsumer` is a
-    /// toggle the store owns: M2 applies the whole table with [`Engine::apply`] instead of
-    /// mutating one row of a running engine.
+    /// Sends a command. `Start`, `Stop`, `Apply` and the three pairing commands are real;
+    /// `SetConsumer` is a toggle the store owns, and M2 applies the whole table with
+    /// [`Engine::apply_services`] instead of mutating one row of a running engine.
     pub fn send(&mut self, command: Command) {
         match command {
             Command::Start => self.start(),
             Command::Stop => self.stop(),
             Command::Apply(services) => self.apply_services(services),
-            Command::SetConsumer { .. } | Command::PairText { .. } | Command::PairImage { .. } => {}
+            Command::SetConsumer { .. } => {}
+            Command::PairText { payload } => self.pair(PairInput::Text(payload)),
+            Command::PairImage { png } => self.pair(PairInput::Image(png)),
+            Command::PairFile { path } => self.pair(PairInput::File(path)),
         }
     }
 
@@ -712,6 +826,12 @@ impl Engine {
                 }
                 changed
             }
+            EngineEvent::Paired(outcome) => {
+                // Always a change, even for the same payload twice: a re-paired row is a state the
+                // app has to write (a rotated secret), not a value the engine can dedupe.
+                self.paired = Some(outcome);
+                true
+            }
             // Traffic counts are per-frame `Live<T>` values (M2) and the rest arrive with the
             // milestones that render them; dropping them here keeps the state honest.
             EngineEvent::ConfigError(message) => {
@@ -719,13 +839,21 @@ impl Engine {
                 self.config_error = Some(message);
                 changed
             }
-            EngineEvent::Traffic { .. } | EngineEvent::Paired { .. } | EngineEvent::Log { .. } => false,
+            EngineEvent::Traffic { .. } | EngineEvent::Log { .. } => false,
         }
     }
 
     fn send_job(&mut self, job: Job) -> bool {
         self.ensure_link();
         self.link.as_ref().is_some_and(|link| link.send(job))
+    }
+
+    /// Queues a pairing decode. A dead engine thread is an answer too: the card says so instead of
+    /// waiting forever for a payload nobody will read.
+    fn pair(&mut self, input: PairInput) {
+        if !self.send_job(Job::Pair(input)) {
+            self.paired = Some(PairOutcome::Failed(FAILED_THREAD.to_owned()));
+        }
     }
 
     fn ensure_link(&mut self) {
@@ -797,6 +925,7 @@ impl Worker {
                 self.start(config, true);
             }
             Job::Stop => self.stop(),
+            Job::Pair(input) => self.emit(EngineEvent::Paired(decode_pairing(input))),
         }
     }
 
@@ -1595,5 +1724,142 @@ mod tests {
         }
         engine.stop();
         assert!(engine.wait_settled(Duration::from_secs(30)));
+    }
+
+    // --- M3: pairing ---------------------------------------------------------------------------
+
+    /// The payload a provider's QR code carries, built by the engine's own codec — the same one
+    /// `meshly-core-client pair decode` runs, so this is not a fixture this crate made up.
+    fn sample() -> core_client::PairingPayload {
+        core_client::PairingPayload::new(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "group-token",
+            "web",
+            "per-service-secret",
+            Some("127.0.0.1:19090".into()),
+            Some("macbook web".into()),
+        )
+        .expect("a legal payload")
+    }
+
+    /// What the payload becomes once decoded: every field carried over, `dsh` false for `web`.
+    fn sample_row() -> PairedService {
+        PairedService {
+            server: sample().srv,
+            group: sample().grp,
+            service: "web".to_owned(),
+            secret: sample().sec,
+            bind: Some("127.0.0.1:19090".to_owned()),
+            label: Some("macbook web".to_owned()),
+            dsh: false,
+        }
+    }
+
+    /// A PNG of the payload's QR code, byte-for-byte what a clipboard paste or a screenshot holds.
+    fn png(payload: &core_client::PairingPayload) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        payload
+            .to_image()
+            .expect("a QR code")
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("PNG encoding");
+        bytes.into_inner()
+    }
+
+    /// Drains the engine until it answers a pairing command.
+    fn wait_paired(engine: &mut Engine) -> PairOutcome {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            engine.poll();
+            if let Some(outcome) = engine.take_paired() {
+                return outcome;
+            }
+            assert!(Instant::now() < deadline, "no pairing answer: {engine:?}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Pairing needs no engine, no identity and no control plane: a payload decodes into the row a
+    /// consumer needs, on the engine thread, from text alone.
+    #[test]
+    fn a_pasted_payload_decodes_into_a_consumer_row() {
+        let mut engine = Engine::new();
+        engine.send(Command::PairText { payload: sample().encode().expect("encode") });
+        assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
+    }
+
+    /// The image path and the text path agree: a photographed QR is the same payload, decoded by
+    /// the same rules (M3's own acceptance criterion).
+    #[test]
+    fn an_image_decodes_to_the_same_row_as_the_text() {
+        let mut engine = Engine::new();
+        engine.send(Command::PairImage { png: png(&sample()) });
+        assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
+    }
+
+    /// A file the user picked or dropped is read on the engine thread, never on a frame — and a
+    /// path that cannot be read says so instead of failing silently.
+    #[test]
+    fn a_picked_file_is_read_on_the_engine_thread() {
+        let path = std::env::temp_dir().join(format!("meshly-engine-pair-{}.png", std::process::id()));
+        std::fs::write(&path, png(&sample())).expect("write the QR");
+
+        let mut engine = Engine::new();
+        engine.send(Command::PairFile { path: path.clone() });
+        assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
+
+        let missing = path.with_extension("missing.png");
+        engine.send(Command::PairFile { path: missing.clone() });
+        match wait_paired(&mut engine) {
+            PairOutcome::Failed(message) => {
+                assert!(message.contains(&missing.display().to_string()), "{message}")
+            }
+            other => panic!("a missing file must fail: {other:?}"),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A payload for a dsh host still becomes a row — the tunnel is real — but it is marked, so the
+    /// app offers no launch entry for it. That is the whole of this client's dsh story.
+    #[test]
+    fn a_dsh_payload_is_a_row_with_no_launch_entry() {
+        let payload = core_client::PairingPayload::new(
+            sample().srv,
+            sample().grp,
+            DSH_SERVICE,
+            sample().sec,
+            None,
+            Some("macbook dsh".into()),
+        )
+        .expect("a legal payload");
+
+        let mut engine = Engine::new();
+        engine.send(Command::PairText { payload: payload.encode().expect("encode") });
+        match wait_paired(&mut engine) {
+            PairOutcome::Entry(row) => {
+                assert!(row.dsh, "the app needs to know not to offer a session window");
+                assert_eq!(row.service, DSH_SERVICE);
+                assert_eq!(row.bind, None, "the payload suggested no address");
+            }
+            other => panic!("a dsh payload is still a row: {other:?}"),
+        }
+    }
+
+    /// Anything that is not a payload is the codec's own message, not a guess: the prefix check and
+    /// the QR check are the ones `meshly-core-client` makes.
+    #[test]
+    fn a_payload_that_is_not_one_says_why() {
+        let mut engine = Engine::new();
+        engine.send(Command::PairText { payload: "hello".to_owned() });
+        match wait_paired(&mut engine) {
+            PairOutcome::Failed(message) => assert!(message.contains("meshly1."), "{message}"),
+            other => panic!("a stray string is not a payload: {other:?}"),
+        }
+
+        engine.send(Command::PairImage { png: b"not a png".to_vec() });
+        match wait_paired(&mut engine) {
+            PairOutcome::Failed(message) => assert!(!message.is_empty(), "the codec's message"),
+            other => panic!("bytes that are not an image are not a payload: {other:?}"),
+        }
     }
 }

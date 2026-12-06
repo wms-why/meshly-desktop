@@ -19,3 +19,9 @@ rune = { workspace = true }
 # The engine's own runtime: `meshly_core_client::run` runs on the caller's tokio, and never on the
 # frame thread. Version/features are unified with meshly-core's own tokio.
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time"] }
+
+[dev-dependencies]
+# The pairing test has to hand the engine a real QR photograph, not a hand-written PNG: a clipboard
+# paste is exactly these bytes. Same version and features as meshly-core's own `image`, so this adds
+# a dev-only dependency and no second copy of the crate to the graph.
+image = { version = "0.25.10", default-features = false, features = ["png"] }

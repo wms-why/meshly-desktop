@@ -38,7 +38,7 @@ use meshly_store::{SecretScope, ServiceKind, Theme, secret_reference};
 use meshly_theme::{icons, tokens};
 
 use crate::i18n::{self, t, tf, tn};
-use crate::state::{Candidate, State, Tab};
+use crate::state::{Candidate, PairImage, PairState, State, Tab};
 
 /// How long a copied secret stays on the clipboard before Rune clears it.
 const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
@@ -323,6 +323,7 @@ fn services(s: &State, k: &Kit) -> El {
                 .color(k.c.text_faint),
             section(t!("services.publish.title"), publish_body(s, k), k),
             section(t!("services.direct.title"), direct_body(s, k), k),
+            section(t!("services.pair.title"), pair_body(s, k), k),
             section(t!("services.consume.title"), consume_body(s, candidates, k), k),
         ],
     )
@@ -713,6 +714,159 @@ fn direct_form(s: &State, k: &Kit) -> El {
                         .key("direct-add"),
                 ),
         )
+}
+
+/// The consumer's no-account path in: a pairing code, pasted, picked, dropped or copied as a picture.
+///
+/// Nothing slow happens here. The field holds text; the buttons hand the engine thread either bytes
+/// (clipboard) or a path (picker, drop), and the codec — the same one `meshly-core-client pair
+/// decode` runs — decides there. The card's own answer arrives through `poll`, so a QR photograph
+/// costs a few milliseconds of the engine thread and no frame at all.
+fn pair_body(s: &State, k: &Kit) -> El {
+    let mut body = vec![
+        text(t!("services.pair.body"))
+            .key("pair-body")
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                TextInput::new(&s.forms.pair_payload)
+                    .label(t!("services.pair.payload"))
+                    .placeholder(t!("services.pair.payload"))
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.forms.pair_payload)
+                    .build(k)
+                    .key("pair-payload")
+                    .grow(1.0),
+            )
+            .child(
+                Button::new(t!("services.pair.import"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State| s.import_pair_text())
+                    .build(k)
+                    .key("pair-import"),
+            ),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(t!("services.pair.choose"))
+                    .variant(ButtonVariant::Neutral)
+                    .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                        // The picker answers on a later frame, with a path: the engine reads it.
+                        tx.open_file(
+                            FileDialogOptions {
+                                title: t!("services.pair.choose").to_owned(),
+                                filters: vec![(
+                                    t!("services.pair.filter").to_owned(),
+                                    vec!["png".to_owned(), "jpg".to_owned(), "jpeg".to_owned()],
+                                )],
+                                ..FileDialogOptions::default()
+                            },
+                            |s: &mut State, answer, _| {
+                                if let Ok(Some(path)) = answer {
+                                    s.import_pair_image(PairImage::Path(path));
+                                }
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("pair-choose"),
+            )
+            .child(
+                Button::new(t!("services.pair.paste"))
+                    .variant(ButtonVariant::Neutral)
+                    .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                        tx.read_clipboard(|s: &mut State, content, _| {
+                            // A picture is the code as a screenshot; text is the code itself; a file
+                            // copied from Finder is a path. Whichever it is, the engine decodes it.
+                            if let Some(image) = content.image() {
+                                s.import_pair_image(PairImage::Bytes(image.png().to_vec()));
+                            } else if let Some(path) = content.files().first() {
+                                s.import_pair_image(PairImage::Path(path.clone()));
+                            } else {
+                                s.import_pair_payload(content.text().trim().to_owned());
+                            }
+                        });
+                    })
+                    .build(k)
+                    .key("pair-paste"),
+            ),
+        text(t!("services.pair.drop"))
+            .key("pair-drop")
+            .font(k.ty.caption())
+            .color(k.c.text_faint)
+            .wrap()
+            .w_full(),
+    ];
+    if let Some(status) = pair_status(s, k) {
+        body.push(status);
+    }
+    surface(body, k)
+        .key("pair-card")
+        // A dropped picture and a dragged payload both land on the card. The extension list is what
+        // tells the OS's drag a picture is wanted; the codec still has the last word.
+        .accepts_extensions(&["png", "jpg", "jpeg"])
+        .on_drop_files(|s: &mut State, files, _| {
+            if let Some(path) = files.first() {
+                s.import_pair_image(PairImage::Path(path.clone()));
+            }
+        })
+        .on_drop_text(|s: &mut State, text, _| s.import_pair_payload(text.trim().to_owned()))
+}
+
+/// What the pairing card last said, in the card rather than at the top of the page: a report is
+/// about this one action, and an import that refreshed a row says more than "ok".
+fn pair_status(s: &State, k: &Kit) -> Option<El> {
+    let line = |body: String, key: &str, color: Color| {
+        text(body)
+            .key(key)
+            .font(k.ty.caption())
+            .color(color)
+            .wrap()
+            .w_full()
+    };
+    let faint = k.c.text_muted;
+    match &s.pair {
+        PairState::Quiet => None,
+        PairState::Reading => Some(line(t!("services.pair.reading").to_owned(), "pair-reading", faint)),
+        PairState::Empty => Some(line(t!("services.pair.empty").to_owned(), "pair-empty", faint)),
+        PairState::Failed(reason) => Some(line(
+            tf!("services.pair.failed", "reason" => reason.clone()),
+            "pair-failed",
+            tokens(k.dark).destructive,
+        )),
+        PairState::Added(edit) => {
+            let mut lines = vec![line(
+                if edit.refreshed {
+                    tf!("services.pair.refreshed", "service" => edit.service.clone())
+                } else {
+                    tf!("services.pair.added", "service" => edit.service.clone())
+                },
+                "pair-added",
+                tokens(k.dark).success,
+            )];
+            // Each of these explains something the user cannot see for themselves; the plain
+            // "added" case says only what happened.
+            if edit.adopted {
+                lines.push(line(t!("services.pair.adopted").to_owned(), "pair-adopted", faint));
+            }
+            if edit.mismatch {
+                lines.push(line(t!("services.pair.mismatch").to_owned(), "pair-mismatch", faint));
+            }
+            if edit.dsh {
+                lines.push(line(t!("services.pair.dsh").to_owned(), "pair-dsh", faint));
+            }
+            Some(col().key("pair-report").w_full().gap(2.0).children(lines))
+        }
+    }
 }
 
 /// The merged consume list: one row per service key, its switch, and the live status the engine

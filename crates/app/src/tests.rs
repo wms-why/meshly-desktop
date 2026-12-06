@@ -16,7 +16,10 @@
 //!   the thread (M1's acceptance criterion),
 //! * M2's login-free Services flow: rows added through the UI, one switch per merged row, secrets
 //!   in the keychain seam and never in the JSON document, the copy button, and the tables the
-//!   engine actually built.
+//!   engine actually built,
+//! * M3's pairing: what a decoded payload becomes (row, keychain secret, adopted control plane),
+//!   that re-pairing keeps the address, and that a payload the codec cannot read says so in the
+//!   card rather than silently doing nothing.
 //!
 //! Nothing here touches the developer's own settings file, identity or keychain: the store lives
 //! in a temp directory (`store_path`), the secrets in an in-memory seam (`MemorySecrets`), and the
@@ -29,11 +32,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use meshly_engine::{BuiltTables, ConsumerPhase, ConsumerStatus, EngineConfig, EngineEvent, EngineStatus, Phase, Transport};
+use meshly_engine::{
+    BuiltTables, ConsumerPhase, ConsumerStatus, EngineConfig, EngineEvent, EngineStatus, PairOutcome,
+    PairedService, Phase, Transport,
+};
 use meshly_store::{MemorySecrets, SecretStore, Store};
 
 use crate::i18n::{self, lock_locale, t};
-use crate::state::{State, Tab};
+use crate::state::{PairState, State, Tab};
 use crate::view;
 
 const SIZE: (f32, f32) = (1000.0, 680.0);
@@ -747,5 +753,232 @@ fn the_control_plane_section_saves_and_clears() {
     assert_eq!(
         node(&nodes(&mut rt), "control-state").and_then(|n| n.label.as_deref()),
         Some("Not configured")
+    );
+}
+
+// --- M3 ---------------------------------------------------------------------------------------
+
+/// A decoded payload, in the shape the engine hands the app. The app names no meshly-core type (the
+/// engine crate is the only place that does), so a test supplies what `poll` would deliver: the
+/// text → row half is covered by the engine's own tests.
+fn paired(service: &str) -> PairedService {
+    PairedService {
+        server: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        group: "group-token".to_owned(),
+        service: service.to_owned(),
+        secret: "9f8e7d6c5b4a32109f8e7d6c5b4a3210".to_owned(),
+        bind: Some("127.0.0.1:19093".to_owned()),
+        label: Some("macbook web".to_owned()),
+        dsh: false,
+    }
+}
+
+fn pairing_reference(id: &str, service: &str) -> String {
+    meshly_store::secret_reference(meshly_store::SecretScope::Consume, id, service)
+}
+
+/// A decoded payload becomes a row: the document holds it, the keychain the secret, the toggle is
+/// on, the control plane came from the code, and the card says so. No account anywhere.
+#[test]
+fn a_decoded_pairing_payload_becomes_a_direct_row() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+
+    // The card is on the page with all four ways in, before anything is imported.
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "pair-card").is_some());
+    assert!(node(&tree, "pair-payload").is_some());
+    assert!(node(&tree, "pair-import").is_some());
+    assert!(node(&tree, "pair-choose").is_some());
+    assert!(node(&tree, "pair-paste").is_some());
+
+    rt.update(|s, _| {
+        assert!(s.apply_pair_report(PairOutcome::Entry(paired("web"))));
+    });
+    rt.frame(1.0 / 60.0);
+
+    let row = rt.state.store.direct.first().cloned().expect("a row");
+    assert_eq!(row.id, "direct-01234567-web", "the Tauri client's direct id, from server + service");
+    assert_eq!(row.service, "web");
+    assert_eq!(row.target_node_id, paired("web").server, "the payload's server anchors the row");
+    assert_eq!(row.local_bind, "127.0.0.1:19093", "the payload's loopback suggestion, used as-is");
+    assert!(rt.state.is_enabled(&row.key()), "an imported row is switched on");
+    assert!(rt.state.dirty, "the engine is not running this row yet");
+    let reference = pairing_reference(&row.id, "web");
+    assert_eq!(rt.state.secret(&reference).map(str::to_owned), Some(paired("web").secret));
+
+    // The code carried the control plane, so the row is usable without typing anything into
+    // Preferences — which is the whole point of a pairing code on a fresh install.
+    assert_eq!(
+        rt.state.control_plane().map(|control| control.server_node_id),
+        Some(paired("web").server)
+    );
+
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "pair-added").and_then(|n| n.label.as_deref()),
+        Some("Imported web. Press Apply & Start to connect it.")
+    );
+    assert!(node(&tree, "pair-adopted").is_some(), "the card says where the control plane came from");
+    assert!(node(&tree, "pair-dsh").is_none());
+    assert!(node(&tree, "direct-row-0").is_some(), "the row is on the page, not only in the document");
+
+    // The worker thread files the secret in the keychain seam; the document never holds it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while secrets().read(&reference).expect("keychain seam").is_none() {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the imported secret never reached the keychain seam");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        secrets().read(&reference).expect("keychain seam").as_deref(),
+        Some(paired("web").secret.as_str())
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !store_path().exists() {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the document was never written");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let document = std::fs::read_to_string(store_path()).expect("the settings document");
+    assert!(!document.contains(&paired("web").secret), "a pairing secret must never reach settings.json");
+}
+
+/// Re-pairing the same service after a rotation replaces the secret and **keeps** the address: a
+/// running tunnel must not be repointed underneath an app that is using it.
+#[test]
+fn re_pairing_replaces_the_secret_and_keeps_the_address() {
+    let _guard = lock_locale();
+    let mut state = State::in_memory();
+    assert!(state.apply_pair_report(PairOutcome::Entry(paired("web"))));
+    assert_eq!(state.store.direct.len(), 1);
+
+    // The user edits the address by hand, as one does when the default port is taken.
+    state.store.direct[0].local_bind = "127.0.0.1:19500".to_owned();
+
+    let mut rotated = paired("web");
+    rotated.secret = "0a1b2c3d4e5f678901a1b2c3d4e5f6789".to_owned();
+    // The payload also suggests a different address this time; the existing row ignores it.
+    rotated.bind = Some("127.0.0.1:19099".to_owned());
+    assert!(state.apply_pair_report(PairOutcome::Entry(rotated)));
+
+    assert_eq!(state.store.direct.len(), 1, "the same (server, service) is the same row");
+    assert_eq!(state.store.direct[0].local_bind, "127.0.0.1:19500", "the address the user chose stays");
+    let reference = pairing_reference(&state.store.direct[0].id, "web");
+    assert_eq!(state.secret(&reference), Some("0a1b2c3d4e5f678901a1b2c3d4e5f6789"), "the rotated secret replaced the old one");
+    match &state.pair {
+        PairState::Added(edit) => {
+            assert!(edit.refreshed, "the card says it re-paired rather than added");
+            assert!(!edit.adopted, "a control plane was already adopted by the first code");
+        }
+        other => panic!("a report, not {other:?}"),
+    }
+}
+
+/// A payload for a server that is not the configured control plane is still imported — the row is
+/// real — but the card says the two disagree instead of pretending it will work.
+#[test]
+fn a_payload_for_another_server_reports_the_mismatch() {
+    let _guard = lock_locale();
+    let mut state = State::in_memory();
+    state.store.control = meshly_store::ControlPlaneSettings { server_node_id: Some("f".repeat(64)) };
+    state.secrets.insert(
+        meshly_store::secret_reference(meshly_store::SecretScope::ControlPlane, "", ""),
+        "configured-group-token".to_owned(),
+    );
+
+    assert!(state.apply_pair_report(PairOutcome::Entry(paired("web"))));
+    match &state.pair {
+        PairState::Added(edit) => {
+            assert!(edit.mismatch, "the configured server is not the payload's");
+            assert!(!edit.adopted, "an existing control plane is never overwritten");
+        }
+        other => panic!("a report, not {other:?}"),
+    }
+    assert_eq!(
+        state.store.control.server_node_id.as_deref(),
+        Some("f".repeat(64).as_str()),
+        "the configured control plane survives"
+    );
+    assert_eq!(state.store.direct.len(), 1, "the row is still added: the user can fix the code or the setting");
+}
+
+/// A dsh payload is a row like any other, and the card says the one thing this client will not do
+/// with it: open a session window.
+#[test]
+fn a_dsh_payload_is_a_row_with_no_session_window() {
+    let _guard = lock_locale();
+    let mut state = State::in_memory();
+    let mut dsh = paired("dsh");
+    dsh.bind = None;
+    dsh.dsh = true;
+    assert!(state.apply_pair_report(PairOutcome::Entry(dsh)));
+
+    assert_eq!(state.store.direct.len(), 1);
+    assert_eq!(
+        state.store.direct[0].local_bind, "127.0.0.1:0",
+        "no suggestion means the service's own default bind, not a guess"
+    );
+    match &state.pair {
+        PairState::Added(edit) => assert!(edit.dsh),
+        other => panic!("a report, not {other:?}"),
+    }
+}
+
+/// The whole path through the UI: the field, the Import button, the engine thread's codec, `poll`,
+/// and the card's own sentence. A payload that is not one says why, and costs the user nothing.
+#[test]
+fn a_payload_the_codec_cannot_read_says_so_in_the_card() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+
+    // Nothing to import: the card asks for something rather than sending an empty command.
+    click(&mut rt, "pair-import");
+    assert_eq!(rt.state.pair, PairState::Empty);
+    assert_eq!(
+        node(&nodes(&mut rt), "pair-empty").and_then(|n| n.label.as_deref()),
+        Some("Paste a code, pick a picture or copy one first.")
+    );
+
+    fill(&mut rt, "pair-payload", "hello");
+    click(&mut rt, "pair-import");
+    assert!(
+        matches!(rt.state.pair, PairState::Reading),
+        "the payload went to the engine thread: {:?}",
+        rt.state.pair
+    );
+    wait_for(&mut rt, "the codec to answer", |s| matches!(s.pair, PairState::Failed(_)));
+
+    let tree = nodes(&mut rt);
+    let message = node(&tree, "pair-failed").and_then(|n| n.label.as_deref()).expect("the card's message");
+    assert!(message.starts_with("Could not read that pairing code: "), "{message}");
+    assert!(message.contains("meshly1."), "the codec's own reason is passed through: {message}");
+    assert!(rt.state.store.direct.is_empty(), "nothing was added");
+    assert_eq!(rt.state.forms.pair_payload.text, "hello", "a failed decode keeps the paste");
+}
+
+/// The card is drawn from the catalog, not from English literals: the same state renders through the
+/// zh strings. `every_source_key_has_a_distinct_chinese_message` proves the catalog is complete; this
+/// proves a view actually reaches these keys.
+#[test]
+fn the_pairing_card_renders_from_the_chinese_catalog() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| {
+        s.tab = Tab::Services;
+        s.set_locale(i18n::index_of("zh").expect("zh locale"));
+        assert!(s.apply_pair_report(PairOutcome::Entry(paired("web"))));
+    });
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert_eq!(node(&tree, "pair-import").and_then(|n| n.label.as_deref()), Some("导入"));
+    assert_eq!(
+        node(&tree, "pair-added").and_then(|n| n.label.as_deref()),
+        Some("已导入 web。按“应用并启动”连接它。")
     );
 }

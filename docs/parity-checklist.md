@@ -48,9 +48,11 @@ replaced by paste / file picker / drag-and-drop / clipboard image, and is not pa
 
 | | Feature | Rune client | M |
 |---|---|---|---|
-| [ ] | Paste a pairing payload as text | `Command::PairText` | M3 |
-| [ ] | Paste / drag / pick a pairing image | `Command::PairImage`; no camera capture, by decision | M3 |
-| [ ] | Payload with dsh host info is **ignored**, no launch entry | `EngineEvent::Paired { ignored }` counts them | M3 |
+| [x] | Paste a pairing payload as text | the Services page's pairing card: `pair-payload` + Import → `Command::PairText` → `meshly_core_client::pair::decode` on the engine thread → `EngineEvent::Paired`; verified in `crates/engine`'s tests and end to end through the UI | M3 |
+| [x] | Paste / drag / pick a pairing image | `Command::PairImage` (clipboard, as PNG bytes) and `Command::PairFile` (picker, drop; the engine reads it); the same codec decodes the QR, and the tests assert text and image decode to the same row. No camera capture, by decision | M3 |
+| [x] | Payload with dsh host info is **ignored**, no launch entry | `PairedService::dsh` marks it and `services.pair.dsh` says so; the row itself is a plain tunnel, and no dsh window, token fetch or discovery exists anywhere in the tree | M3 |
+| [x] | A payload's control plane is adopted when none is configured | `State::add_paired`: `srv` → `control-plane` in the document, `grp` → keychain. A configured one is never overwritten — the card reports the mismatch instead. (Difference from the Tauri client, which dropped `grp` and used its own control plane.) | M3 |
+| [x] | Re-pairing replaces the secret and keeps the address | `State::add_paired` keys the row by `(srv, svc)` and keeps `local_bind` on an existing row; the card says "Re-paired {{service}}" | M3 |
 
 ## Account (meshly-web)
 
