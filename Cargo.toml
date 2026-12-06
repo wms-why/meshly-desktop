@@ -11,7 +11,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/app", "crates/engine", "crates/net", "crates/store", "crates/theme"]
+members = ["crates/app", "crates/engine", "crates/net", "crates/store", "crates/theme", "crates/updater"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,6 +31,7 @@ meshly-engine = { path = "crates/engine" }
 meshly-net = { path = "crates/net" }
 meshly-store = { path = "crates/store" }
 meshly-theme = { path = "crates/theme" }
+meshly-updater = { path = "crates/updater" }
 
 # --- Copied from Rune's root Cargo.toml at the pinned rev ----------------------
 # Rune's own workspace patches `path = "vendor/<crate>"`; a consumer must patch the

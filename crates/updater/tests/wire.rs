@@ -1,0 +1,383 @@
+//! End-to-end wire tests for `meshly-updater` against a real loopback HTTP server.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use meshly_updater::{
+    AssetFormat, FeedConfig, InstallTarget, PlatformAsset, ReleaseManifest, UpdatePhase, Updater,
+    signing_payload,
+};
+
+struct FakeReleaseServer {
+    addr: String,
+    manifest: Arc<Mutex<String>>,
+    manifest_status: Arc<Mutex<u16>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl FakeReleaseServer {
+    fn start(manifest: ReleaseManifest, archive_bytes: Vec<u8>) -> Self {
+        let json = serde_json::to_string(&manifest).expect("manifest json");
+        let manifest_slot = Arc::new(Mutex::new(json));
+        let archive_slot = Arc::new(Mutex::new(archive_bytes));
+        let status_slot = Arc::new(Mutex::new(200u16));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+
+        let m = Arc::clone(&manifest_slot);
+        let a = Arc::clone(&archive_slot);
+        let s = Arc::clone(&status_slot);
+        let stop_flag = Arc::clone(&stop);
+
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+                let addr = listener.local_addr().expect("addr").to_string();
+                let _ = addr_tx.send(addr);
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if let Ok(Ok((stream, _))) =
+                        tokio::time::timeout(Duration::from_millis(25), listener.accept()).await
+                    {
+                        let m = Arc::clone(&m);
+                        let a = Arc::clone(&a);
+                        let s = Arc::clone(&s);
+                        tokio::spawn(async move {
+                            handle(stream, m, a, s).await;
+                        });
+                    }
+                }
+            });
+        });
+
+        let addr = addr_rx.recv().expect("server addr");
+        Self {
+            addr,
+            manifest: manifest_slot,
+            manifest_status: status_slot,
+            stop,
+        }
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn set_manifest(&self, manifest: &ReleaseManifest) {
+        *self.manifest.lock().unwrap() = serde_json::to_string(manifest).unwrap();
+    }
+}
+
+impl Drop for FakeReleaseServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn handle(
+    mut stream: TcpStream,
+    manifest: Arc<Mutex<String>>,
+    archive: Arc<Mutex<Vec<u8>>>,
+    manifest_status: Arc<Mutex<u16>>,
+) {
+    let mut buf = [0u8; 4096];
+    let n = stream.read(&mut buf).await.unwrap_or(0);
+    if n == 0 {
+        return;
+    }
+    let req = String::from_utf8_lossy(&buf[..n]);
+    let path = req
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/");
+
+    if path == "/latest.json" {
+        let code = *manifest_status.lock().unwrap();
+        if code != 200 {
+            let body = format!("error {code}");
+            let head = format!(
+                "HTTP/1.1 {code} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+            return;
+        }
+        let body = manifest.lock().unwrap().clone();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body.as_bytes()).await;
+    } else if path == "/bundle.tar.gz" {
+        let body = archive.lock().unwrap().clone();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&body).await;
+    } else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+    }
+}
+
+fn wait_until(updater: &mut Updater, what: &str, done: impl Fn(&Updater) -> bool) {
+    let start = Instant::now();
+    loop {
+        updater.poll();
+        if done(updater) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn build_app_tarball(version_marker: &str) -> Vec<u8> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = dir.path().join("meshly.app");
+    fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    fs::write(
+        app.join("Contents/Info.plist"),
+        format!("plist-{version_marker}"),
+    )
+    .unwrap();
+    fs::write(
+        app.join("Contents/MacOS/meshly"),
+        format!("bin-{version_marker}"),
+    )
+    .unwrap();
+
+    let archive = dir.path().join("bundle.tar.gz");
+    let status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(dir.path())
+        .arg("meshly.app")
+        .status()
+        .expect("tar");
+    assert!(status.success());
+    fs::read(&archive).unwrap()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[test]
+fn check_download_verify_and_install_succeeds_with_ed25519_signature() {
+    let archive_bytes = build_app_tarball("0.2.0");
+    let digest = sha256_hex(&archive_bytes);
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let sig_hex = hex::encode(
+        signing_key
+            .sign(&signing_payload("0.2.0", "macos-aarch64", &digest))
+            .to_bytes(),
+    );
+
+    let install_root = tempfile::tempdir().expect("install root");
+    let existing_app = install_root.path().join("meshly.app");
+    fs::create_dir_all(existing_app.join("Contents/MacOS")).unwrap();
+    fs::write(existing_app.join("Contents/Info.plist"), "plist-0.1.0").unwrap();
+    fs::write(existing_app.join("Contents/MacOS/meshly"), "bin-0.1.0").unwrap();
+
+    let server = FakeReleaseServer::start(
+        ReleaseManifest {
+            version: "0.1.0".to_owned(),
+            tag: "v0.1.0".to_owned(),
+            published_at: None,
+            release_url: Some(
+                "https://github.com/wms-why/meshly-desktop/releases/tag/v0.1.0".to_owned(),
+            ),
+            notes: None,
+            platforms: BTreeMap::new(),
+        },
+        archive_bytes.clone(),
+    );
+
+    let feed = FeedConfig {
+        feed_url: format!("{}/latest.json", server.base()),
+        public_key_hex: Some(pub_hex),
+        allow_insecure_local: true,
+    };
+
+    let mut updater = Updater::with_feed("0.1.0", feed).with_test_target(
+        "macos-aarch64",
+        InstallTarget::MacApp(existing_app.clone()),
+        false,
+    );
+
+    // 1. When latest == current, reports UpToDate.
+    updater.check();
+    wait_until(
+        &mut updater,
+        "up to date",
+        |u| matches!(u.phase(), UpdatePhase::UpToDate { version } if version == "0.1.0"),
+    );
+
+    // 2. Publish 0.2.0 and check again -> Available.
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        "macos-aarch64".to_owned(),
+        PlatformAsset {
+            url: format!("{}/bundle.tar.gz", server.base()),
+            sha256: digest,
+            size: Some(archive_bytes.len() as u64),
+            format: AssetFormat::MacAppTarGz,
+            signature: Some(sig_hex),
+        },
+    );
+    server.set_manifest(&ReleaseManifest {
+        version: "0.2.0".to_owned(),
+        tag: "v0.2.0".to_owned(),
+        published_at: None,
+        release_url: Some(
+            "https://github.com/wms-why/meshly-desktop/releases/tag/v0.2.0".to_owned(),
+        ),
+        notes: Some("Faster tunnels".to_owned()),
+        platforms,
+    });
+
+    updater.check_silent();
+    wait_until(
+        &mut updater,
+        "available",
+        |u| matches!(u.phase(), UpdatePhase::Available(info) if info.version == "0.2.0" && info.can_install()),
+    );
+    assert_eq!(updater.take_newly_available().as_deref(), Some("0.2.0"));
+
+    // 3. Install -> ReadyToRelaunch and bundle replaced on disk.
+    updater.install();
+    wait_until(
+        &mut updater,
+        "ready to relaunch",
+        |u| matches!(u.phase(), UpdatePhase::ReadyToRelaunch { version } if version == "0.2.0"),
+    );
+    assert_eq!(
+        updater.take_relaunch(),
+        Some(InstallTarget::MacApp(existing_app.clone()))
+    );
+    assert_eq!(
+        fs::read_to_string(existing_app.join("Contents/MacOS/meshly")).unwrap(),
+        "bin-0.2.0"
+    );
+}
+
+#[test]
+fn sha256_mismatch_fails_before_touching_existing_install() {
+    let archive_bytes = build_app_tarball("0.2.0");
+    let install_root = tempfile::tempdir().expect("install root");
+    let existing_app = install_root.path().join("meshly.app");
+    fs::create_dir_all(existing_app.join("Contents/MacOS")).unwrap();
+    fs::write(existing_app.join("Contents/Info.plist"), "plist-0.1.0").unwrap();
+    fs::write(existing_app.join("Contents/MacOS/meshly"), "bin-0.1.0").unwrap();
+
+    let mut platforms = BTreeMap::new();
+    let placeholder_server = FakeReleaseServer::start(
+        ReleaseManifest {
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            published_at: None,
+            release_url: None,
+            notes: None,
+            platforms: BTreeMap::new(),
+        },
+        archive_bytes.clone(),
+    );
+    platforms.insert(
+        "macos-aarch64".to_owned(),
+        PlatformAsset {
+            url: format!("{}/bundle.tar.gz", placeholder_server.base()),
+            sha256: "f".repeat(64), // wrong digest
+            size: Some(archive_bytes.len() as u64),
+            format: AssetFormat::MacAppTarGz,
+            signature: None,
+        },
+    );
+    placeholder_server.set_manifest(&ReleaseManifest {
+        version: "0.2.0".to_owned(),
+        tag: "v0.2.0".to_owned(),
+        published_at: None,
+        release_url: None,
+        notes: None,
+        platforms,
+    });
+
+    let feed = FeedConfig {
+        feed_url: format!("{}/latest.json", placeholder_server.base()),
+        public_key_hex: None,
+        allow_insecure_local: true,
+    };
+    let mut updater = Updater::with_feed("0.1.0", feed).with_test_target(
+        "macos-aarch64",
+        InstallTarget::MacApp(existing_app.clone()),
+        false,
+    );
+
+    updater.check();
+    wait_until(&mut updater, "available", |u| {
+        matches!(u.phase(), UpdatePhase::Available(_))
+    });
+
+    updater.install();
+    wait_until(&mut updater, "failed", |u| {
+        matches!(u.phase(), UpdatePhase::Failed { .. })
+    });
+    assert_eq!(
+        fs::read_to_string(existing_app.join("Contents/MacOS/meshly")).unwrap(),
+        "bin-0.1.0",
+        "existing bundle must remain untouched on hash mismatch"
+    );
+}
+
+#[test]
+fn silent_check_failure_stays_idle() {
+    let server = FakeReleaseServer::start(
+        ReleaseManifest {
+            version: "0.1.0".to_owned(),
+            tag: "v0.1.0".to_owned(),
+            published_at: None,
+            release_url: None,
+            notes: None,
+            platforms: BTreeMap::new(),
+        },
+        Vec::new(),
+    );
+    *server.manifest_status.lock().unwrap() = 503;
+
+    let feed = FeedConfig {
+        feed_url: format!("{}/latest.json", server.base()),
+        public_key_hex: None,
+        allow_insecure_local: true,
+    };
+    let mut updater = Updater::with_feed("0.1.0", feed);
+    updater.check_silent();
+    std::thread::sleep(Duration::from_millis(80));
+    updater.poll();
+    assert_eq!(updater.phase(), &UpdatePhase::Idle);
+
+    updater.check();
+    wait_until(&mut updater, "manual failure", |u| {
+        matches!(u.phase(), UpdatePhase::Failed { .. })
+    });
+}

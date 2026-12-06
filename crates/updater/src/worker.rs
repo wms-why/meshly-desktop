@@ -1,0 +1,433 @@
+//! Background updater worker: runs HTTP manifest checks, downloads, verification, and
+//! installation off the UI thread.
+
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rune::Waker;
+use sha2::{Digest, Sha256};
+use tokio::runtime::Runtime;
+
+use crate::install::{
+    InstallBlockReason, InstallTarget, detect_install_target, install_archive_with_options,
+};
+use crate::manifest::{
+    DEFAULT_RELEASES_URL, FeedConfig, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, ReleaseManifest,
+    current_platform, is_newer_version, normalize_sha256, validate_url, verify_asset_signature,
+};
+use crate::{Command, Event, UpdateError, UpdateInfo, UpdatePhase, deliver};
+
+pub(crate) const UPDATER_THREAD: &str = "meshly-updater";
+pub(crate) const FAILED_THREAD: &str = "the updater thread could not be started";
+pub(crate) const FAILED_CHANNEL: &str = "the updater thread is gone";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const USER_AGENT: &str = concat!("meshly-desktop/", env!("CARGO_PKG_VERSION"));
+
+pub(crate) struct Worker {
+    current_version: String,
+    feed: FeedConfig,
+    platform_override: Option<String>,
+    target_override: Option<InstallTarget>,
+    verify_codesign: bool,
+    inbox: Arc<Mutex<Vec<Event>>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    runtime: Option<Runtime>,
+    http: reqwest::Client,
+}
+
+impl Worker {
+    pub(crate) fn new(
+        current_version: String,
+        feed: FeedConfig,
+        platform_override: Option<String>,
+        target_override: Option<InstallTarget>,
+        verify_codesign: bool,
+        inbox: Arc<Mutex<Vec<Event>>>,
+        waker: Arc<Mutex<Option<Waker>>>,
+    ) -> Worker {
+        let http = build_http_client().expect("a cookieless reqwest client builds");
+        Worker {
+            current_version,
+            feed,
+            platform_override,
+            target_override,
+            verify_codesign,
+            inbox,
+            waker,
+            runtime: None,
+            http,
+        }
+    }
+
+    pub(crate) fn handle(&mut self, command: Command) {
+        match command {
+            Command::Check { silent } => self.check(silent),
+            Command::Install(info) => self.install(*info),
+        }
+    }
+
+    fn emit(&self, event: Event) {
+        deliver(&self.inbox, &self.waker, event);
+    }
+
+    fn runtime(&mut self) -> Result<&Runtime, UpdateError> {
+        if self.runtime.is_none() {
+            let runtime = Runtime::new().map_err(|error| {
+                UpdateError::Transport(format!("could not start updater runtime: {error}"))
+            })?;
+            self.runtime = Some(runtime);
+        }
+        Ok(self.runtime.as_ref().expect("runtime ensured above"))
+    }
+
+    fn check(&mut self, silent: bool) {
+        if !silent {
+            self.emit(Event::Phase(UpdatePhase::Checking));
+        }
+
+        let feed_url = match validate_url(&self.feed.feed_url, self.feed.allow_insecure_local) {
+            Ok(url) => url,
+            Err(error) => {
+                self.emit(Event::CheckFailed { error, silent });
+                return;
+            }
+        };
+
+        let http = self.http.clone();
+        let fetched = match self.runtime() {
+            Ok(rt) => rt.block_on(async move { fetch_manifest(&http, feed_url).await }),
+            Err(error) => Err(error),
+        };
+
+        let manifest = match fetched {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.emit(Event::CheckFailed { error, silent });
+                return;
+            }
+        };
+
+        let newer = match is_newer_version(&self.current_version, &manifest.version) {
+            Ok(newer) => newer,
+            Err(error) => {
+                self.emit(Event::CheckFailed { error, silent });
+                return;
+            }
+        };
+
+        if !newer {
+            self.emit(Event::UpToDate {
+                version: self.current_version.clone(),
+                silent,
+            });
+            return;
+        }
+
+        let platform = self
+            .platform_override
+            .clone()
+            .or_else(|| current_platform().map(str::to_owned));
+
+        let release_url = manifest
+            .release_url
+            .clone()
+            .filter(|url| validate_url(url, self.feed.allow_insecure_local).is_ok())
+            .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_owned());
+
+        let (asset, target) = match platform.as_deref() {
+            Some(plat) => match manifest.platforms.get(plat).cloned() {
+                Some(asset) => {
+                    if let Err(error) = validate_url(&asset.url, self.feed.allow_insecure_local) {
+                        self.emit(Event::CheckFailed { error, silent });
+                        return;
+                    }
+                    if let Err(error) = verify_asset_signature(
+                        self.feed.public_key_hex.as_deref(),
+                        &manifest.version,
+                        plat,
+                        &asset,
+                    ) {
+                        self.emit(Event::CheckFailed { error, silent });
+                        return;
+                    }
+                    let target = self
+                        .target_override
+                        .clone()
+                        .unwrap_or_else(detect_install_target);
+                    (Some(asset), target)
+                }
+                None => (
+                    None,
+                    InstallTarget::Blocked(InstallBlockReason::MissingAsset),
+                ),
+            },
+            None => (
+                None,
+                InstallTarget::Blocked(InstallBlockReason::UnsupportedPlatform),
+            ),
+        };
+
+        let info = UpdateInfo {
+            version: manifest
+                .version
+                .trim()
+                .trim_start_matches(['v', 'V'])
+                .to_owned(),
+            tag: manifest.tag,
+            notes: manifest.notes.unwrap_or_default().trim().to_owned(),
+            release_url,
+            platform,
+            asset,
+            target,
+        };
+        self.emit(Event::Available { info, silent });
+    }
+
+    fn install(&mut self, info: UpdateInfo) {
+        let Some(asset) = info.asset.clone() else {
+            self.emit(Event::InstallFailed(UpdateError::Install(
+                "no downloadable package for this platform".to_owned(),
+            )));
+            return;
+        };
+        let Some(platform) = info.platform.clone() else {
+            self.emit(Event::InstallFailed(UpdateError::Install(
+                "unsupported platform".to_owned(),
+            )));
+            return;
+        };
+        if !info.target.is_installable() {
+            self.emit(Event::InstallFailed(UpdateError::Install(
+                "this installation cannot be replaced automatically".to_owned(),
+            )));
+            return;
+        }
+
+        if let Err(error) = validate_url(&asset.url, self.feed.allow_insecure_local) {
+            self.emit(Event::InstallFailed(error));
+            return;
+        }
+        if let Err(error) = verify_asset_signature(
+            self.feed.public_key_hex.as_deref(),
+            &info.version,
+            &platform,
+            &asset,
+        ) {
+            self.emit(Event::InstallFailed(error));
+            return;
+        }
+        let expected_sha256 = match normalize_sha256(&asset.sha256) {
+            Ok(hash) => hash,
+            Err(error) => {
+                self.emit(Event::InstallFailed(error));
+                return;
+            }
+        };
+
+        let temp_archive = match tempfile::NamedTempFile::new() {
+            Ok(file) => file,
+            Err(error) => {
+                self.emit(Event::InstallFailed(UpdateError::Install(format!(
+                    "cannot create temporary download file: {error}"
+                ))));
+                return;
+            }
+        };
+
+        self.emit(Event::Phase(UpdatePhase::Downloading {
+            version: info.version.clone(),
+            downloaded: 0,
+            total: asset.size,
+        }));
+
+        let http = self.http.clone();
+        let url = asset.url.clone();
+        let version = info.version.clone();
+        let expected_size = asset.size;
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker);
+
+        let download_result = match self.runtime() {
+            Ok(rt) => rt.block_on(async move {
+                download_and_hash(
+                    &http,
+                    &url,
+                    expected_size,
+                    temp_archive,
+                    move |downloaded, total| {
+                        deliver(
+                            &inbox,
+                            &waker,
+                            Event::Phase(UpdatePhase::Downloading {
+                                version: version.clone(),
+                                downloaded,
+                                total,
+                            }),
+                        );
+                    },
+                )
+                .await
+            }),
+            Err(error) => Err(error),
+        };
+
+        let (temp_archive, actual_sha256, bytes_written) = match download_result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.emit(Event::InstallFailed(error));
+                return;
+            }
+        };
+
+        self.emit(Event::Phase(UpdatePhase::Verifying {
+            version: info.version.clone(),
+        }));
+
+        if let Some(expected_len) = asset.size
+            && bytes_written != expected_len
+        {
+            self.emit(Event::InstallFailed(UpdateError::Security(format!(
+                "downloaded size mismatch: expected {expected_len} bytes, got {bytes_written}"
+            ))));
+            return;
+        }
+        if actual_sha256 != expected_sha256 {
+            self.emit(Event::InstallFailed(UpdateError::Security(format!(
+                "SHA-256 mismatch: expected {expected_sha256}, got {actual_sha256}"
+            ))));
+            return;
+        }
+
+        self.emit(Event::Phase(UpdatePhase::Installing {
+            version: info.version.clone(),
+        }));
+
+        if let Err(error) = install_archive_with_options(
+            temp_archive.path(),
+            asset.format,
+            &info.target,
+            self.verify_codesign,
+        ) {
+            self.emit(Event::InstallFailed(error));
+            return;
+        }
+
+        self.emit(Event::ReadyToRelaunch {
+            version: info.version,
+            target: info.target,
+        });
+    }
+}
+
+fn build_http_client() -> Result<reqwest::Client, UpdateError> {
+    reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .connect_timeout(REQUEST_TIMEOUT)
+        .user_agent(USER_AGENT)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|error| UpdateError::Transport(error.to_string()))
+}
+
+async fn fetch_manifest(
+    http: &reqwest::Client,
+    url: reqwest::Url,
+) -> Result<ReleaseManifest, UpdateError> {
+    let response = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        http.get(url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send(),
+    )
+    .await
+    .map_err(|_| UpdateError::Transport("update check timed out".to_owned()))?
+    .map_err(|error| UpdateError::Transport(error.to_string()))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(UpdateError::Status(status.as_u16()));
+    }
+
+    let bytes = tokio::time::timeout(REQUEST_TIMEOUT, response.bytes())
+        .await
+        .map_err(|_| UpdateError::Transport("reading release manifest timed out".to_owned()))?
+        .map_err(|error| UpdateError::Transport(error.to_string()))?;
+
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(UpdateError::Manifest(
+            "release manifest exceeded size limit".to_owned(),
+        ));
+    }
+
+    serde_json::from_slice(&bytes)
+        .map_err(|error| UpdateError::Manifest(format!("invalid release manifest JSON: {error}")))
+}
+
+async fn download_and_hash(
+    http: &reqwest::Client,
+    url: &str,
+    expected_size: Option<u64>,
+    mut temp_file: tempfile::NamedTempFile,
+    on_progress: impl Fn(u64, Option<u64>),
+) -> Result<(tempfile::NamedTempFile, String, u64), UpdateError> {
+    let mut response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| UpdateError::Transport(error.to_string()))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(UpdateError::Status(status.as_u16()));
+    }
+
+    let total = response.content_length().or(expected_size);
+    if let Some(len) = total
+        && len > MAX_ARCHIVE_BYTES
+    {
+        return Err(UpdateError::Security(format!(
+            "update archive ({len} bytes) exceeds maximum allowed size"
+        )));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut downloaded: u64 = 0;
+    let mut last_report = Instant::now();
+
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| UpdateError::Transport(error.to_string()))?
+    {
+        downloaded = downloaded
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| UpdateError::Security("archive size overflow".to_owned()))?;
+        if downloaded > MAX_ARCHIVE_BYTES {
+            return Err(UpdateError::Security(
+                "downloaded update exceeded maximum allowed size".to_owned(),
+            ));
+        }
+
+        hasher.update(&chunk);
+        temp_file.write_all(&chunk).map_err(|error| {
+            UpdateError::Install(format!("cannot write temporary update file: {error}"))
+        })?;
+
+        if last_report.elapsed() >= PROGRESS_INTERVAL {
+            on_progress(downloaded, total);
+            last_report = Instant::now();
+        }
+    }
+
+    temp_file.flush().map_err(|error| {
+        UpdateError::Install(format!("cannot flush temporary update file: {error}"))
+    })?;
+    on_progress(downloaded, total);
+
+    let digest = hex::encode(hasher.finalize());
+    Ok((temp_file, digest, downloaded))
+}

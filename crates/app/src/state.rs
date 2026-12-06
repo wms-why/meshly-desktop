@@ -47,6 +47,7 @@ use meshly_store::{
     StaticFolder, Store, StoreEvent, StoreIo, Theme, generate_secret, is_valid_addr, is_valid_node_id,
     is_valid_service_name, secret_reference, service_key,
 };
+use meshly_updater::{DEFAULT_RELEASES_URL, Updater};
 
 use crate::i18n::{self, t, tf};
 use crate::system::{System, TrayAction};
@@ -337,6 +338,8 @@ pub struct State {
     pub logs: VecDeque<LogLine>,
     /// Everything outside the window: the launch-at-login registration, the tray, notifications.
     pub system: System,
+    /// GitHub Releases self-updater: checks, downloads, verifies, and swaps the bundle/binary.
+    pub updater: Updater,
 }
 
 impl State {
@@ -402,6 +405,7 @@ impl State {
             worker: WorkerUrlState::Quiet,
             logs: VecDeque::new(),
             system: System::new(),
+            updater: Updater::new(crate::VERSION),
         }
     }
 
@@ -446,6 +450,37 @@ impl State {
         self.store.locale = Some(i18n::I18N.info().id().to_owned());
         self.persist();
         true
+    }
+
+    /// Whether launch checks GitHub Releases silently in the background.
+    pub fn auto_check_updates(&self) -> bool {
+        self.store.auto_check_updates()
+    }
+
+    /// Toggles automatic launch update checks.
+    pub fn set_auto_check_updates(&mut self, on: bool) {
+        self.store.check_updates = if on { None } else { Some(false) };
+        self.persist();
+    }
+
+    /// Starts an interactive update check against GitHub Releases.
+    pub fn check_updates(&mut self) {
+        self.updater.check();
+    }
+
+    /// Downloads, verifies, and installs the available update.
+    pub fn install_update(&mut self) {
+        self.updater.install();
+    }
+
+    /// Opens the release notes / download page in the system browser.
+    pub fn open_update_release(&self) {
+        let url = self
+            .updater
+            .available()
+            .map(|info| info.release_url.as_str())
+            .unwrap_or(DEFAULT_RELEASES_URL);
+        let _ = meshly_net::open_browser(url);
     }
 
     // --- Persistence --------------------------------------------------------------------------
@@ -1148,12 +1183,17 @@ pub fn setup(state: &mut State, waker: Waker) {
     state.engine.attach(waker.clone());
     state.io.attach(waker.clone());
     state.net.attach(waker.clone());
+    state.updater.attach(waker.clone());
     // The tray is put up here, on the frame thread, because that is where macOS wants a status
     // item; the login item is read on a task thread and answers through `poll`.
     state.system.attach(waker);
     // The keychain is read here, on the worker thread — never in `init`, where a prompt would
     // delay the first frame.
     state.io.read_secrets(state.secret_references());
+    // Headless runs (--snap, --tree, --script, cargo test) never hit GitHub on startup.
+    if !rune::is_headless() && !cfg!(test) && state.auto_check_updates() {
+        state.updater.check_silent();
+    }
 }
 
 /// `AppSpec::poll` — moves the engine's and the store's events into `State` once per frame and
@@ -1204,6 +1244,26 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= state.system.poll();
+    changed |= state.updater.poll();
+    if let Some(version) = state.updater.take_newly_available() {
+        state.system.notify(
+            "update",
+            t!("notify.update.title"),
+            &tf!("notify.update.body", "version" => version),
+        );
+    }
+    if let Some(target) = state.updater.take_relaunch() {
+        // Stop the in-process engine before exiting so endpoints close cleanly, then hand off to
+        // the detached relaunch helper that waits for our PID (releasing `single_instance`).
+        state.engine.stop();
+        match meshly_updater::spawn_relaunch(&target, std::process::id()) {
+            Ok(()) => tx.quit(),
+            Err(error) => {
+                state.updater.inject(meshly_updater::Event::InstallFailed(error));
+                changed = true;
+            }
+        }
+    }
     for action in state.system.take_actions() {
         match action {
             // Called from `poll`, which runs on the frame thread — where AppKit wants it.
@@ -1469,6 +1529,30 @@ fn preferences_log(s: &mut State) {
     });
 }
 
+fn preferences_update(s: &mut State) {
+    s.tab = Tab::Preferences;
+    s.system.login.status = Some(rune::login_item::LoginItemStatus::Enabled);
+    s.updater.inject(meshly_updater::Event::Available {
+        info: meshly_updater::UpdateInfo {
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            notes: "Faster peer discovery and automatic desktop updates.".to_owned(),
+            release_url: "https://github.com/wms-why/meshly-desktop/releases/tag/v0.2.0".to_owned(),
+            platform: Some("macos-aarch64".to_owned()),
+            asset: Some(meshly_updater::PlatformAsset {
+                url: "https://github.com/wms-why/meshly-desktop/releases/download/v0.2.0/meshly-macos-aarch64.app.tar.gz"
+                    .to_owned(),
+                sha256: "0".repeat(64),
+                size: Some(18_400_000),
+                format: meshly_updater::AssetFormat::MacAppTarGz,
+                signature: None,
+            }),
+            target: meshly_updater::InstallTarget::MacApp(PathBuf::from("/Applications/meshly.app")),
+        },
+        silent: false,
+    });
+}
+
 fn light(s: &mut State) {
     s.store.theme = Theme::Light;
 }
@@ -1500,6 +1584,7 @@ pub static SCENES: &[(&str, fn(&mut State))] = &[
     ("preferences", preferences),
     ("preferences-waiting", account_waiting),
     ("preferences-log", preferences_log),
+    ("preferences-update", preferences_update),
     ("light", light),
     ("dark", dark),
     ("en", en),

@@ -36,6 +36,7 @@ use rune_kit::{
 use meshly_engine::{ConsumerPhase, ControlPhase, LogLevel, Phase, Transport};
 use meshly_store::{SecretScope, ServiceKind, Theme, secret_reference};
 use meshly_theme::{icons, tokens};
+use meshly_updater::{InstallBlockReason, UpdateInfo, UpdatePhase};
 
 use meshly_net::{Endpoint, EndpointError, Session, SignInPhase};
 
@@ -289,29 +290,64 @@ fn overview(s: &State, k: &Kit) -> El {
 
     let identity = surface(body, k).key("overview-identity");
 
-    page(
-        Tab::Overview,
-        vec![
-            page_intro(t!("overview.subtitle"), k),
-            identity,
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_stretch()
-                .child(info_card(
-                    t!("overview.direct.title"),
-                    t!("overview.direct.body"),
-                    &icons::SERVICES,
-                    k,
-                ))
-                .child(info_card(
-                    t!("overview.publish.title"),
-                    t!("overview.publish.body"),
-                    &icons::DEVICES,
-                    k,
-                )),
-        ],
-    )
+    let mut sections = vec![page_intro(t!("overview.subtitle"), k)];
+    if let Some(info) = s.updater.available() {
+        sections.push(
+            surface(
+                vec![
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            Badge::new(t!("overview.update.badge"))
+                                .variant(BadgeVariant::Success)
+                                .build(k)
+                                .key("overview-update-badge"),
+                        )
+                        .child(
+                            text(tf!("overview.update.body", "version" => info.version.clone()))
+                                .key("overview-update-body")
+                                .font(k.ty.caption())
+                                .color(k.c.text_base)
+                                .wrap()
+                                .grow(1.0),
+                        )
+                        .child(
+                            Button::new(t!("overview.update.action"))
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut State| s.tab = Tab::Preferences)
+                                .build(k)
+                                .key("overview-update-open"),
+                        ),
+                ],
+                k,
+            )
+            .key("overview-update"),
+        );
+    }
+    sections.push(identity);
+    sections.push(
+        row()
+            .w_full()
+            .gap(16.0)
+            .items_stretch()
+            .child(info_card(
+                t!("overview.direct.title"),
+                t!("overview.direct.body"),
+                &icons::SERVICES,
+                k,
+            ))
+            .child(info_card(
+                t!("overview.publish.title"),
+                t!("overview.publish.body"),
+                &icons::DEVICES,
+                k,
+            )),
+    );
+
+    page(Tab::Overview, sections)
 }
 
 fn services(s: &State, k: &Kit) -> El {
@@ -1640,28 +1676,7 @@ fn preferences(s: &State, k: &Kit) -> El {
     )
     .key("preferences-account");
 
-    let about = surface(
-        vec![
-            text(t!("preferences.about.title"))
-                .font(meshly_theme::SECTION_TITLE)
-                .color(k.c.text_base),
-            about_row(
-                "meshly",
-                &tf!("preferences.about.version", "version" => crate::VERSION),
-                k,
-            ),
-            about_row(
-                "Rune",
-                &tf!("preferences.about.rune", "rev" => crate::RUNE_REV),
-                k,
-            ),
-            // The identifier the bundle carries (`scripts/mac-app`, `Info.plist`): what a support
-            // conversation needs to tell two installs apart.
-            about_row(t!("preferences.about.id"), crate::system::APP_ID, k),
-        ],
-        k,
-    )
-    .key("preferences-about");
+    let about = surface(about_section(s, k), k).key("preferences-about");
 
     let connection = surface(
         vec![
@@ -1912,6 +1927,230 @@ fn log_pane(s: &State, k: &Kit) -> Vec<El> {
         ),
     );
     out
+}
+
+/// The About and Software Update block on Preferences.
+fn about_section(s: &State, k: &Kit) -> Vec<El> {
+    let auto_switch = Switch::new(s.auto_check_updates())
+        .label(t!("preferences.update.auto.label"))
+        .hide_label()
+        .on_toggle(|s: &mut State| {
+            let next = !s.auto_check_updates();
+            s.set_auto_check_updates(next);
+        })
+        .build(k)
+        .key("update-auto");
+
+    let mut out = vec![
+        text(t!("preferences.about.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        about_row(
+            "meshly",
+            &tf!("preferences.about.version", "version" => crate::VERSION),
+            k,
+        ),
+        about_row(
+            "Rune",
+            &tf!("preferences.about.rune", "rev" => crate::RUNE_REV),
+            k,
+        ),
+        // The identifier the bundle carries (`scripts/mac-app`, `Info.plist`): what a support
+        // conversation needs to tell two installs apart.
+        about_row(t!("preferences.about.id"), crate::system::APP_ID, k),
+        el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden(),
+        setting_row(
+            t!("preferences.update.auto.label"),
+            t!("preferences.update.auto.help"),
+            auto_switch,
+            k,
+        ),
+        text(update_status_line(s))
+            .key("update-status")
+            .font(k.ty.caption())
+            .color(match s.updater.phase() {
+                UpdatePhase::Failed { .. } => k.c.danger.fg,
+                UpdatePhase::Available(_) => tokens(k.dark).success,
+                _ => k.c.text_muted,
+            })
+            .wrap()
+            .w_full(),
+    ];
+
+    if let Some(info) = s.updater.available() {
+        if !info.notes.is_empty() {
+            out.push(
+                text(info.notes.clone())
+                    .key("update-notes")
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        if let Some(reason) = update_block_reason(info) {
+            out.push(
+                text(reason)
+                    .key("update-block-reason")
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+    }
+
+    out.push(update_actions(s, k));
+    out
+}
+
+fn update_status_line(s: &State) -> String {
+    match s.updater.phase() {
+        UpdatePhase::Idle => t!("preferences.update.status.idle").to_owned(),
+        UpdatePhase::Checking => t!("preferences.update.status.checking").to_owned(),
+        UpdatePhase::UpToDate { version } => {
+            tf!("preferences.update.status.up_to_date", "version" => version.as_str())
+        }
+        UpdatePhase::Available(info) => {
+            tf!("preferences.update.status.available", "version" => info.version.as_str())
+        }
+        UpdatePhase::Downloading { version, downloaded, total } => match total {
+            Some(total) if *total > 0 => {
+                let pct = ((*downloaded as u128 * 100) / (*total as u128)).min(100);
+                tf!(
+                    "preferences.update.status.downloading_pct",
+                    "version" => version.as_str(),
+                    "pct" => pct
+                )
+            }
+            _ => {
+                let mb = format!("{:.1}", (*downloaded as f64) / (1024.0 * 1024.0));
+                tf!(
+                    "preferences.update.status.downloading",
+                    "version" => version.as_str(),
+                    "mb" => mb
+                )
+            }
+        },
+        UpdatePhase::Verifying { version } => {
+            tf!("preferences.update.status.verifying", "version" => version.as_str())
+        }
+        UpdatePhase::Installing { version } => {
+            tf!("preferences.update.status.installing", "version" => version.as_str())
+        }
+        UpdatePhase::ReadyToRelaunch { version } => {
+            tf!("preferences.update.status.relaunching", "version" => version.as_str())
+        }
+        UpdatePhase::Failed { message, .. } => {
+            tf!("preferences.update.status.failed", "message" => message.as_str())
+        }
+    }
+}
+
+fn update_block_reason(info: &UpdateInfo) -> Option<String> {
+    if info.can_install() {
+        return None;
+    }
+    let msg = match info.target.block_reason() {
+        Some(InstallBlockReason::Unbundled) => t!("preferences.update.blocked.unbundled").to_owned(),
+        Some(InstallBlockReason::AppTranslocation) => {
+            t!("preferences.update.blocked.translocation").to_owned()
+        }
+        Some(InstallBlockReason::NotWritable(dir)) => {
+            tf!("preferences.update.blocked.not_writable", "dir" => dir.display())
+        }
+        Some(InstallBlockReason::MissingAsset) => {
+            t!("preferences.update.blocked.missing_asset").to_owned()
+        }
+        Some(InstallBlockReason::UnsupportedPlatform) | None => {
+            t!("preferences.update.blocked.unsupported").to_owned()
+        }
+    };
+    Some(msg)
+}
+
+fn update_actions(s: &State, k: &Kit) -> El {
+    let mut buttons = row().w_full().gap(8.0).center_y();
+    let busy = s.updater.is_busy();
+
+    match s.updater.phase() {
+        UpdatePhase::Available(info) => {
+            if info.can_install() {
+                buttons = buttons
+                    .child(
+                        Button::new(t!("preferences.update.install"))
+                            .variant(ButtonVariant::Submit)
+                            .on_press(|s: &mut State| s.install_update())
+                            .build(k)
+                            .key("update-install"),
+                    )
+                    .child(
+                        Button::new(t!("preferences.update.open"))
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut State| s.open_update_release())
+                            .build(k)
+                            .key("update-open"),
+                    );
+            } else {
+                buttons = buttons
+                    .child(
+                        Button::new(t!("preferences.update.download"))
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut State| s.open_update_release())
+                            .build(k)
+                            .key("update-open"),
+                    )
+                    .child(
+                        Button::new(t!("preferences.update.check"))
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut State| s.check_updates())
+                            .build(k)
+                            .key("update-check"),
+                    );
+            }
+        }
+        UpdatePhase::Failed { last_available: Some(info), .. } if info.can_install() => {
+            buttons = buttons
+                .child(
+                    Button::new(t!("preferences.update.retry"))
+                        .variant(ButtonVariant::Submit)
+                        .on_press(|s: &mut State| s.install_update())
+                        .build(k)
+                        .key("update-install"),
+                )
+                .child(
+                    Button::new(t!("preferences.update.check"))
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.check_updates())
+                        .build(k)
+                        .key("update-check"),
+                )
+                .child(
+                    Button::new(t!("preferences.update.open"))
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.open_update_release())
+                        .build(k)
+                        .key("update-open"),
+                );
+        }
+        _ => {
+            let label = if matches!(s.updater.phase(), UpdatePhase::Checking) {
+                t!("preferences.update.checking")
+            } else {
+                t!("preferences.update.check")
+            };
+            buttons = buttons.child(
+                Button::new(label)
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(busy)
+                    .on_press(|s: &mut State| s.check_updates())
+                    .build(k)
+                    .key("update-check"),
+            );
+        }
+    }
+
+    buttons
 }
 
 /// The catalog key for a refused Worker URL, one sentence per reason.

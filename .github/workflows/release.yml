@@ -1,0 +1,196 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    name: verify release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          tag="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${tag}" != "v${cargo_ver}" ]]; then
+            echo "Tag ${tag} does not match Cargo.toml version v${cargo_ver}" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            tag="v${cargo_ver}"
+          fi
+          echo "version=${cargo_ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build ${{ matrix.platform }}
+    needs: check-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            target: aarch64-apple-darwin
+            os: macos-latest
+            archive: meshly-macos-aarch64.app.tar.gz
+            format: mac-app-tar-gz
+
+          - platform: macos-x86_64
+            target: x86_64-apple-darwin
+            os: macos-latest
+            archive: meshly-macos-x86_64.app.tar.gz
+            format: mac-app-tar-gz
+
+          - platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: meshly-linux-x86_64.tar.gz
+            format: tar-gz
+
+          - platform: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: meshly-windows-x86_64.zip
+            format: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libvulkan-dev \
+            libdbus-1-dev \
+            libsecret-1-dev \
+            libssl-dev
+
+      - name: Build binary
+        env:
+          MESHLY_UPDATE_PUBKEY: ${{ vars.MESHLY_UPDATE_PUBKEY }}
+        run: cargo build --release --target ${{ matrix.target }} --bin meshly
+
+      - name: Package macOS .app bundle
+        if: runner.os == 'macOS'
+        env:
+          MAC_APP_SIGN: ${{ secrets.APPLE_SIGN_IDENTITY || '-' }}
+        run: |
+          set -euo pipefail
+          scripts/mac-app \
+            --bin "target/${{ matrix.target }}/release/meshly" \
+            --version "${{ needs.check-version.outputs.version }}" \
+            --out "target/meshly.app"
+          COPYFILE_DISABLE=1 tar -C target -czf "${{ matrix.archive }}" meshly.app
+          ls -lh "${{ matrix.archive }}"
+
+      - name: Package Linux tarball
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/meshly"
+          test -x "$bin"
+          tar -czf "${{ matrix.archive }}" -C "$(dirname "$bin")" meshly
+          ls -lh "${{ matrix.archive }}"
+
+      - name: Package Windows zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/meshly.exe"
+          if (-not (Test-Path $bin)) { throw "missing $bin" }
+          Compress-Archive -Path $bin -DestinationPath "${{ matrix.archive }}" -Force
+          Get-Item "${{ matrix.archive }}" | Format-List Name, Length
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: ${{ matrix.archive }}
+
+  release:
+    name: publish release
+    needs: [check-version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux system libraries (manifest tool deps)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate latest.json and checksums
+        env:
+          MESHLY_UPDATE_SIGNING_KEY: ${{ secrets.MESHLY_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.check-version.outputs.tag }}"
+          VER="${{ needs.check-version.outputs.version }}"
+          BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
+
+          cargo run --release -p meshly-updater --bin meshly-manifest -- \
+            --version "$VER" \
+            --tag "$TAG" \
+            --release-url "$URL" \
+            --base-url "$BASE" \
+            --asset "macos-aarch64:mac-app-tar-gz:dist/meshly-macos-aarch64.app.tar.gz" \
+            --asset "macos-x86_64:mac-app-tar-gz:dist/meshly-macos-x86_64.app.tar.gz" \
+            --asset "linux-x86_64:tar-gz:dist/meshly-linux-x86_64.tar.gz" \
+            --asset "windows-x86_64:zip:dist/meshly-windows-x86_64.zip" \
+            --out dist/latest.json
+
+          (cd dist && sha256sum meshly-* latest.json > checksums.txt)
+          cat dist/latest.json
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-version.outputs.tag }}
+          name: ${{ needs.check-version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/meshly-macos-aarch64.app.tar.gz
+            dist/meshly-macos-x86_64.app.tar.gz
+            dist/meshly-linux-x86_64.tar.gz
+            dist/meshly-windows-x86_64.zip
+            dist/latest.json
+            dist/checksums.txt

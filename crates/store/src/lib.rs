@@ -67,6 +67,8 @@ pub mod keys {
     /// Added by this client (M2): the self-hosted control plane's server NodeID. The group token
     /// that goes with it lives in the keychain, never here.
     pub const CONTROL_PLANE: &str = "control-plane";
+    /// Added by the updater: whether launch checks for updates (`None` = true).
+    pub const CHECK_UPDATES: &str = "check-updates";
 }
 
 /// Every key this client knows, for the migration test and for a future "reset" action.
@@ -79,6 +81,7 @@ pub const ALL_KEYS: &[&str] = &[
     keys::THEME,
     keys::WORKER_URL,
     keys::CONTROL_PLANE,
+    keys::CHECK_UPDATES,
 ];
 
 /// The keychain service-name prefix every secret is filed under.
@@ -300,6 +303,16 @@ pub struct Store {
     pub statics: Vec<StaticFolder>,
     #[serde(default, rename = "control-plane")]
     pub control: ControlPlaneSettings,
+    /// Whether the app silently checks GitHub Releases on launch (`None` = enabled).
+    #[serde(default, rename = "check-updates", skip_serializing_if = "Option::is_none")]
+    pub check_updates: Option<bool>,
+}
+
+impl Store {
+    /// Whether launch-time background update checks are enabled (defaults to `true`).
+    pub fn auto_check_updates(&self) -> bool {
+        self.check_updates.unwrap_or(true)
+    }
 }
 
 /// A plaintext secret found in a Tauri-era document: it is moved into the keychain and dropped
