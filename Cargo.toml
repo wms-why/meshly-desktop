@@ -16,6 +16,11 @@ members = ["crates/app", "crates/engine", "crates/net", "crates/store", "crates/
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# Dual-licensed, exactly like meshly-core: `MIT OR Apache-2.0` (LICENSE-MIT /
+# LICENSE-APACHE). Kept in sync with meshly-core so one answer covers both halves
+# of the product.
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wms-why/meshly-desktop"
 # Internal application, never published to crates.io.
 publish = false
 
