@@ -1,0 +1,83 @@
+name: ci
+
+# The gate for every push and PR: `cargo build` + `cargo test` must pass before
+# anything is handed over (AGENTS.md). Cross-platform builds beyond macOS are
+# covered by release.yml, which builds all four targets on a tag.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: build + test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # No toolchain action: rustup installs the channel pinned in
+      # rust-toolchain.toml (1.99.1 + clippy/rustfmt), so CI and local builds
+      # can never drift apart.
+      - name: Install the pinned toolchain
+        run: cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      # `cargo fmt --check` is deliberately NOT gated: the tree is not rustfmt-clean
+      # yet, and a red gate nobody can satisfy helps no one.
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked
+
+  linux:
+    name: build (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain
+        run: cargo --version
+
+      # Same system libraries as the Linux job in release.yml.
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libvulkan-dev \
+            libdbus-1-dev \
+            libsecret-1-dev \
+            libssl-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      # Tests are the macOS job's business (Rune's UI stack is macOS-first);
+      # this job only proves the Linux release target still compiles.
+      - name: Build
+        run: cargo build --locked
