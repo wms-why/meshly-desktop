@@ -77,6 +77,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # The action above adds the target to *stable*, but rust-toolchain.toml pins
+      # 1.99.1 and cargo then auto-installs that channel without the extra target
+      # — the cross build dies with "can't find crate for core". Add it inside the
+      # checkout so it lands on the toolchain that actually builds.
+      - name: Add the cross-compile target
+        run: rustup target add ${{ matrix.target }}
+
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
