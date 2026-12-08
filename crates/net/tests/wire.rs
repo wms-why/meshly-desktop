@@ -15,8 +15,8 @@ use meshly_net::{ApiError, Client, Endpoint, SignInPhase};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream as AsyncStream};
 
-/// The NodeID the fake devices and grants carry (56 lowercase alphanumerics, like a real one).
-const NODE_ID: &str = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrst";
+/// The NodeID the fake devices and grants carry (canonical 64-character lowercase hex).
+const NODE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 /// The session cookie a successful exchange sets.
 const SESSION: &str = "better-auth.session_token=sess-1";
 
@@ -25,7 +25,10 @@ fn sign_in_lands_the_session_cookie_and_the_lists() {
     let fake = Fake::start();
     let mut client = signed_in_client(&fake, "good");
 
-    let account = client.session().account().expect("the probe reported an account");
+    let account = client
+        .session()
+        .account()
+        .expect("the probe reported an account");
     assert_eq!(account.name, "Ada");
     assert_eq!(account.email, "ada@example.com");
 
@@ -59,7 +62,13 @@ fn sign_in_lands_the_session_cookie_and_the_lists() {
     assert!(exchange.body.contains("\"good\""), "{}", exchange.body);
     let base = fake.base();
     for row in &requests {
-        assert_eq!(row.origin.as_deref(), Some(base.as_str()), "{} {} lost its Origin", row.method, row.path);
+        assert_eq!(
+            row.origin.as_deref(),
+            Some(base.as_str()),
+            "{} {} lost its Origin",
+            row.method,
+            row.path
+        );
     }
 }
 
@@ -71,16 +80,40 @@ fn sign_out_drops_the_cookie_and_the_rows() {
     assert!(!client.services().is_empty());
 
     client.sign_out();
-    wait_for(&mut client, |client| !client.session().signed_in() && client.services().is_empty(), "sign-out");
+    wait_for(
+        &mut client,
+        |client| !client.session().signed_in() && client.services().is_empty(),
+        "sign-out",
+    );
 
-    assert_eq!(client.devices().len(), 0, "the devices list went with the session");
-    assert_eq!(take_cookie_event(&mut client), Some(None), "the app is told to forget the stored cookie");
-    assert!(fake.requests().iter().any(|row| row.path == "/api/auth/sign-out"), "the server was told too");
+    assert_eq!(
+        client.devices().len(),
+        0,
+        "the devices list went with the session"
+    );
+    assert_eq!(
+        take_cookie_event(&mut client),
+        Some(None),
+        "the app is told to forget the stored cookie"
+    );
+    assert!(
+        fake.requests()
+            .iter()
+            .any(|row| row.path == "/api/auth/sign-out"),
+        "the server was told too"
+    );
 
     // A cookie that is no longer in the jar cannot sign back in: this is the jar, not a token file.
     client.restore_cookie(cookie);
-    wait_for(&mut client, |client| !client.session().signed_in(), "restore");
-    assert!(client.services().is_empty(), "a dead cookie brings back no rows");
+    wait_for(
+        &mut client,
+        |client| !client.session().signed_in(),
+        "restore",
+    );
+    assert!(
+        client.services().is_empty(),
+        "a dead cookie brings back no rows"
+    );
 }
 
 #[test]
@@ -92,9 +125,23 @@ fn a_restored_cookie_signs_back_in_without_a_browser() {
     // A second launch: a fresh client, the same persisted cookie, no browser involved.
     let mut relaunched = Client::new(Endpoint::new(fake.base()));
     relaunched.restore_cookie(cookie);
-    wait_for(&mut relaunched, |client| client.session().signed_in(), "restored session");
-    assert_eq!(relaunched.session().account().map(|account| account.email.as_str()), Some("ada@example.com"));
-    assert_eq!(relaunched.services().len(), 1, "a restored session fetches the lists too");
+    wait_for(
+        &mut relaunched,
+        |client| client.session().signed_in(),
+        "restored session",
+    );
+    assert_eq!(
+        relaunched
+            .session()
+            .account()
+            .map(|account| account.email.as_str()),
+        Some("ada@example.com")
+    );
+    assert_eq!(
+        relaunched.services().len(),
+        1,
+        "a restored session fetches the lists too"
+    );
 }
 
 #[test]
@@ -103,14 +150,25 @@ fn register_answers_with_the_id_and_a_refusal() {
     let mut client = signed_in_client(&fake, "good");
 
     client.register("second-mac", NODE_ID);
-    wait_for(&mut client, |client| client.registered().is_some(), "registration");
+    wait_for(
+        &mut client,
+        |client| client.registered().is_some(),
+        "registration",
+    );
     assert_eq!(client.take_registered().as_deref(), Some("dev-2"));
 
     client.register("again", "dup");
-    wait_for(&mut client, |client| client.error().is_some(), "the refusal");
+    wait_for(
+        &mut client,
+        |client| client.error().is_some(),
+        "the refusal",
+    );
     assert_eq!(
         client.error(),
-        Some(&ApiError::Refused { status: 409, reason: "duplicate-iroh-node-id".into() })
+        Some(&ApiError::Refused {
+            status: 409,
+            reason: "duplicate-iroh-node-id".into()
+        })
     );
 }
 
@@ -121,9 +179,17 @@ fn a_dead_handoff_token_leaves_a_phase_the_ui_can_explain() {
     client.opener(browser(fake.base(), "bad"));
 
     client.sign_in();
-    wait_for(&mut client, |client| matches!(client.sign_in_phase(), SignInPhase::Failed(_)), "the failure");
+    wait_for(
+        &mut client,
+        |client| matches!(client.sign_in_phase(), SignInPhase::Failed(_)),
+        "the failure",
+    );
     assert!(!client.session().signed_in());
-    assert_eq!(client.take_cookie(), None, "a refused exchange leaves no cookie");
+    assert_eq!(
+        client.take_cookie(),
+        None,
+        "a refused exchange leaves no cookie"
+    );
 }
 
 #[test]
@@ -134,8 +200,16 @@ fn changing_the_endpoint_drops_the_cookie() {
     let _ = take_cookie(&mut client);
 
     client.set_endpoint(Endpoint::new(fake.base()));
-    wait_for(&mut client, |client| !client.session().signed_in(), "the dropped session");
-    assert_eq!(take_cookie_event(&mut client), Some(None), "a cookie for one origin is not for another");
+    wait_for(
+        &mut client,
+        |client| !client.session().signed_in(),
+        "the dropped session",
+    );
+    assert_eq!(
+        take_cookie_event(&mut client),
+        Some(None),
+        "a cookie for one origin is not for another"
+    );
     assert!(client.services().is_empty());
 }
 
@@ -150,15 +224,102 @@ fn a_browser_that_never_comes_back_is_still_a_reported_failure() {
     client.opener(move |url| *recorded.lock().unwrap() = Some(url.to_owned()));
 
     client.sign_in();
-    wait_for(&mut client, |client| matches!(client.sign_in_phase(), SignInPhase::Waiting { .. }), "the wait");
-    let url = seen.lock().unwrap().clone().expect("the opener received the login URL");
+    wait_for(
+        &mut client,
+        |client| matches!(client.sign_in_phase(), SignInPhase::Waiting { .. }),
+        "the wait",
+    );
+    let url = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the opener received the login URL");
     assert!(url.starts_with(&fake.base()), "{url}");
     assert!(url.contains("client=meshly-client"), "{url}");
     assert!(url.contains("callback_port="), "{url}");
 
     // Cancel is the escape hatch: it lands back in `Idle` and the loopback is dropped.
     client.cancel_sign_in();
-    wait_for(&mut client, |client| matches!(client.sign_in_phase(), SignInPhase::Idle), "the cancel");
+    wait_for(
+        &mut client,
+        |client| matches!(client.sign_in_phase(), SignInPhase::Idle),
+        "the cancel",
+    );
+}
+
+#[test]
+fn the_handoff_rejects_a_wrong_state_and_accepts_the_matching_one() {
+    let fake = Fake::start();
+    let mut client = Client::new(Endpoint::new(fake.base()));
+    client.opener(browser_after_stray(fake.base(), "good"));
+    client.sign_in();
+    wait_for(
+        &mut client,
+        |client| client.session().signed_in(),
+        "a sign-in after a stray callback",
+    );
+    assert_eq!(take_cookie(&mut client).as_deref(), Some(SESSION));
+}
+
+#[test]
+fn groups_are_fetched_and_a_404_degrades_to_empty() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    wait_for(
+        &mut client,
+        |client| !client.groups().is_empty(),
+        "the cloud groups",
+    );
+    let group = &client.groups()[0];
+    assert_eq!(group.name, "homelab");
+    assert_eq!(group.role, "owner");
+    assert_eq!(group.scope_key_prefix, "g1:012345678");
+    assert_eq!(group.device_count, 2);
+
+    let old = Fake::start_with(404);
+    let client = signed_in_client(&old, "good");
+    assert!(
+        client.error().is_none(),
+        "a 404 is compatibility, not a failure"
+    );
+    assert!(client.groups().is_empty());
+}
+
+#[test]
+fn minting_a_token_uses_the_node_id_and_is_cleared_by_sign_out() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    client.mint_token(NODE_ID);
+    wait_for(
+        &mut client,
+        |client| client.entitlement().is_some(),
+        "the entitlement",
+    );
+    let entitlement = client.entitlement().expect("minted");
+    assert_eq!(entitlement.plan, "pro");
+    assert_eq!(entitlement.node_id, NODE_ID);
+    assert_eq!(entitlement.expires_at, 1765003600);
+
+    let mint = fake
+        .requests()
+        .into_iter()
+        .find(|request| request.path == "/api/mesh/token")
+        .expect("the token request was recorded");
+    assert_eq!(json_field(&mint.body, "nodeId").as_deref(), Some(NODE_ID));
+    assert_eq!(mint.method, "POST");
+    assert_eq!(mint.origin.as_deref(), Some(fake.base().as_str()));
+    assert!(
+        mint.cookie
+            .as_deref()
+            .is_some_and(|cookie| cookie.contains(SESSION))
+    );
+
+    client.sign_out();
+    wait_for(
+        &mut client,
+        |client| client.entitlement().is_none(),
+        "the cleared entitlement",
+    );
 }
 
 /// A client that has really signed in through the fake: the handoff, the exchange, the probe and
@@ -170,7 +331,11 @@ fn signed_in_client(fake: &Fake, token: &'static str) -> Client {
     // All three arrive as separate events; a caller that reads them right away must not race them.
     wait_for(
         &mut client,
-        |client| client.session().signed_in() && !client.services().is_empty() && !client.devices().is_empty(),
+        |client| {
+            client.session().signed_in()
+                && !client.services().is_empty()
+                && !client.devices().is_empty()
+        },
         "sign-in, the service list and the device list",
     );
     client
@@ -189,7 +354,10 @@ fn take_cookie_event(client: &mut Client) -> Option<Option<String>> {
         if let Some(event) = client.take_cookie() {
             return Some(event);
         }
-        assert!(Instant::now() < deadline, "timed out waiting for a cookie event");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a cookie event"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -217,18 +385,74 @@ fn browser(base: String, token: &'static str) -> impl Fn(&str) + Send + Sync + '
             .and_then(|rest| rest.split('&').next())
             .and_then(|port| port.parse().ok())
             .unwrap_or_else(|| panic!("no callback_port in {url}"));
-        assert!(url.starts_with(&base), "the login URL is on the fake's origin: {url}");
+        let state = url
+            .split("state=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .expect("the login URL carries a CSRF state")
+            .to_owned();
+        assert!(
+            url.starts_with(&base),
+            "the login URL is on the fake's origin: {url}"
+        );
         std::thread::spawn(move || {
             // The client binds before it opens the browser, so a small delay is only politeness.
             std::thread::sleep(Duration::from_millis(50));
             let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("loopback is bound");
             write!(
                 stream,
-                "GET /auth/callback?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                "GET /auth/callback?token={token}&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
             )
             .expect("the callback is written");
             let mut reply = String::new();
-            stream.read_to_string(&mut reply).expect("the done page arrives");
+            stream
+                .read_to_string(&mut reply)
+                .expect("the done page arrives");
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        });
+    }
+}
+
+/// Like [`browser`], but first hits the loopback with a wrong `state`, proving the server keeps
+/// waiting instead of accepting the first request.
+fn browser_after_stray(base: String, token: &'static str) -> impl Fn(&str) + Send + Sync + 'static {
+    move |url: &str| {
+        let port: u16 = url
+            .split("callback_port=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .and_then(|port| port.parse().ok())
+            .expect("callback_port");
+        let state = url
+            .split("state=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .expect("state")
+            .to_owned();
+        assert!(url.starts_with(&base));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("loopback is bound");
+            write!(
+                stream,
+                "GET /auth/callback?token=stolen&state=deadbeef HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("the stray callback is written");
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).expect("the 400 arrives");
+            assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+
+            let mut stream =
+                TcpStream::connect(("127.0.0.1", port)).expect("loopback is still bound");
+            write!(
+                stream,
+                "GET /auth/callback?token={token}&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .expect("the real callback is written");
+            let mut reply = String::new();
+            stream
+                .read_to_string(&mut reply)
+                .expect("the done page arrives");
             assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         });
     }
@@ -254,6 +478,10 @@ struct Fake {
 
 impl Fake {
     fn start() -> Fake {
+        Fake::start_with(200)
+    }
+
+    fn start_with(groups_status: u16) -> Fake {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let addr = listener.local_addr().expect("the bound address");
         listener.set_nonblocking(true).expect("non-blocking accept");
@@ -266,14 +494,15 @@ impl Fake {
                 .build()
                 .expect("a test runtime");
             runtime.block_on(async move {
-                let listener = TcpListener::from_std(listener).expect("the listener is Tokio's now");
+                let listener =
+                    TcpListener::from_std(listener).expect("the listener is Tokio's now");
                 loop {
                     let Ok((stream, _)) = listener.accept().await else {
                         return;
                     };
                     let recorded = Arc::clone(&recorded);
                     tokio::spawn(async move {
-                        let _ = serve(stream, recorded).await;
+                        let _ = serve(stream, recorded, groups_status).await;
                     });
                 }
             });
@@ -290,7 +519,11 @@ impl Fake {
     }
 }
 
-async fn serve(mut stream: AsyncStream, recorded: Arc<Mutex<Vec<Recorded>>>) -> std::io::Result<()> {
+async fn serve(
+    mut stream: AsyncStream,
+    recorded: Arc<Mutex<Vec<Recorded>>>,
+    groups_status: u16,
+) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     loop {
         let mut chunk = [0u8; 2048];
@@ -303,7 +536,9 @@ async fn serve(mut stream: AsyncStream, recorded: Arc<Mutex<Vec<Recorded>>>) -> 
             continue;
         };
         let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
-        let content_length = header(&head, "content-length").and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+        let content_length = header(&head, "content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
         let body_end = header_end + 4 + content_length;
         if buffer.len() < body_end {
             continue;
@@ -321,10 +556,13 @@ async fn serve(mut stream: AsyncStream, recorded: Arc<Mutex<Vec<Recorded>>>) -> 
             cookie: header(&head, "cookie"),
             body: body.clone(),
         };
-        let signed_in = request.cookie.as_deref().is_some_and(|cookie| cookie.contains(SESSION));
+        let signed_in = request
+            .cookie
+            .as_deref()
+            .is_some_and(|cookie| cookie.contains(SESSION));
         recorded.lock().unwrap().push(request);
 
-        let (status, extra, reply) = route(&method, &path, signed_in, &body);
+        let (status, extra, reply) = route(&method, &path, signed_in, &body, groups_status);
         let mut response = format!(
             "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             reply.len()
@@ -341,12 +579,19 @@ async fn serve(mut stream: AsyncStream, recorded: Arc<Mutex<Vec<Recorded>>>) -> 
     }
 }
 
-fn route(method: &str, path: &str, signed_in: bool, body: &str) -> (u16, Vec<String>, String) {
+fn route(
+    method: &str,
+    path: &str,
+    signed_in: bool,
+    body: &str,
+    groups_status: u16,
+) -> (u16, Vec<String>, String) {
     match (method, path) {
         ("GET", "/api/auth/get-session") if signed_in => (
             200,
             Vec::new(),
-            r#"{"session":{"id":"sess-1"},"user":{"name":"Ada","email":"ada@example.com"}}"#.to_owned(),
+            r#"{"session":{"id":"sess-1"},"user":{"name":"Ada","email":"ada@example.com"}}"#
+                .to_owned(),
         ),
         ("GET", "/api/auth/get-session") => (200, Vec::new(), "null".to_owned()),
         ("GET", "/api/me/services") if signed_in => (
@@ -365,34 +610,92 @@ fn route(method: &str, path: &str, signed_in: bool, body: &str) -> (u16, Vec<Str
         ),
         ("POST", "/api/devices/register") if signed_in => {
             if json_field(body, "irohNodeId").as_deref() == Some("dup") {
-                (409, Vec::new(), r#"{"ok":false,"reason":"duplicate-iroh-node-id"}"#.to_owned())
+                (
+                    409,
+                    Vec::new(),
+                    r#"{"ok":false,"reason":"duplicate-iroh-node-id"}"#.to_owned(),
+                )
             } else {
                 (200, Vec::new(), r#"{"ok":true,"id":"dev-2"}"#.to_owned())
             }
         }
         ("POST", "/api/auth/handoff/exchange") => {
             if json_field(body, "token").as_deref() == Some("good") {
-                (200, vec![format!("Set-Cookie: {SESSION}; Path=/; HttpOnly")], r#"{"ok":true}"#.to_owned())
+                (
+                    200,
+                    vec![format!("Set-Cookie: {SESSION}; Path=/; HttpOnly")],
+                    r#"{"ok":true}"#.to_owned(),
+                )
             } else {
-                (401, Vec::new(), r#"{"message":"INVALID_OR_EXPIRED_HANDOFF_TOKEN"}"#.to_owned())
+                (
+                    401,
+                    Vec::new(),
+                    r#"{"message":"INVALID_OR_EXPIRED_HANDOFF_TOKEN"}"#.to_owned(),
+                )
+            }
+        }
+        ("GET", "/api/groups") if signed_in => {
+            if groups_status == 404 {
+                (404, Vec::new(), r#"{"message":"not found"}"#.to_owned())
+            } else {
+                (
+                    200,
+                    Vec::new(),
+                    r#"[{"id":"grp-1","name":"homelab","role":"owner","scopeKeyPrefix":"g1:012345678","deviceCount":2,"createdAt":1765000000000}]"#.to_owned(),
+                )
+            }
+        }
+        ("POST", "/api/mesh/token") if signed_in => {
+            if json_field(body, "nodeId").as_deref() == Some("unsigned") {
+                (
+                    503,
+                    Vec::new(),
+                    r#"{"error":"token_signing_unconfigured"}"#.to_owned(),
+                )
+            } else {
+                (
+                    200,
+                    Vec::new(),
+                    format!(
+                        r#"{{"token":"header.payload.signature","expiresAt":1765003600,"nodeId":"{NODE_ID}","plan":"pro","scopes":["meshly.core.relay","meshly.core.publish"]}}"#
+                    ),
+                )
             }
         }
         ("POST", "/api/auth/sign-out") => (200, Vec::new(), r#"{"success":true}"#.to_owned()),
-        ("GET", "/api/me/services") | ("GET", "/api/me/devices") | ("POST", "/api/devices/register") => {
-            (401, Vec::new(), r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned())
-        }
+        ("GET", "/api/me/services")
+        | ("GET", "/api/me/devices")
+        | ("POST", "/api/devices/register") => (
+            401,
+            Vec::new(),
+            r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),
+        ),
+        ("GET", "/api/groups") => (
+            401,
+            Vec::new(),
+            r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),
+        ),
+        ("POST", "/api/mesh/token") => (
+            401,
+            Vec::new(),
+            r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),
+        ),
         _ => (404, Vec::new(), r#"{"message":"not found"}"#.to_owned()),
     }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 fn header(head: &str, name: &str) -> Option<String> {
     head.lines().skip(1).find_map(|line| {
         let (key, value) = line.split_once(':')?;
-        key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
     })
 }
 

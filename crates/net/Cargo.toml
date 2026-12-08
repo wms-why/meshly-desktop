@@ -18,6 +18,8 @@ rune = { workspace = true }
 # The worker's runtime: every request and the loopback wait run on tokio, never on a frame.
 # `net` for the loopback listener, `sync` for the cancellable handoff.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
+# The loopback CSRF nonce: 128 bits from the OS CSPRNG, no PRNG fallback.
+getrandom = "0.3"
 
 [dev-dependencies]
 # The fake meshly-web in `tests/` is a raw TCP listener: it needs its own runtime to drive it.

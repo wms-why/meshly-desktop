@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meshly_engine::{
-    ConsumeRow, ConsumerPhase, ControlPhase, ControlPlane, Engine, EngineConfig, ExposeRow, Services, Transport,
+    ConsumeRow, ConsumerPhase, ControlPhase, ControlPlane, Engine, EngineConfig, ExposeRow,
+    Services, Transport,
 };
 
 const SERVICE: &str = "live-test";
@@ -47,7 +48,11 @@ fn server_binary() -> PathBuf {
     // A test binary runs with its own crate's manifest directory as cwd, so a path relative to the
     // workspace root does not resolve here; anchor the default on this crate instead.
     PathBuf::from(std::env::var("MESHLY_CORE_SERVER").unwrap_or_else(|_| {
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../../meshly-core/target/debug/meshly-core-server").to_owned()
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../meshly-core/target/debug/meshly-core-server"
+        )
+        .to_owned()
     }))
 }
 
@@ -104,8 +109,16 @@ fn start_server(dir: &Path) -> (Server, String) {
     let announced = Arc::new(Mutex::new(None::<String>));
     let log = server_log();
     for stream in [
-        child.stdout.take().map(Stream::Out).expect("the server's stdout"),
-        child.stderr.take().map(Stream::Err).expect("the server's stderr"),
+        child
+            .stdout
+            .take()
+            .map(Stream::Out)
+            .expect("the server's stdout"),
+        child
+            .stderr
+            .take()
+            .map(Stream::Err)
+            .expect("the server's stderr"),
     ] {
         let sink = Arc::clone(&announced);
         let lines = Arc::clone(&log);
@@ -157,7 +170,10 @@ enum Stream {
 }
 
 fn control(server_node_id: &str) -> ControlPlane {
-    ControlPlane { server_node_id: server_node_id.to_owned(), group_token: GROUP_TOKEN.to_owned() }
+    ControlPlane {
+        server_node_id: server_node_id.to_owned(),
+        group_token: GROUP_TOKEN.to_owned(),
+    }
 }
 
 fn wait_registered(engine: &mut Engine, what: &str) {
@@ -171,7 +187,10 @@ fn wait_registered(engine: &mut Engine, what: &str) {
             Instant::now() < deadline,
             "{what} never registered: {:?}\n--- server log ---\n{}",
             engine.status(),
-            server_log().lock().map(|text| text.clone()).unwrap_or_default()
+            server_log()
+                .lock()
+                .map(|text| text.clone())
+                .unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -190,11 +209,14 @@ fn a_consumer_reaches_live_over_a_direct_path_and_its_port_accepts_a_connection(
     provider.configure(EngineConfig {
         identity_path: Some(dir.join("provider.key")),
         control: Some(control(&server_node_id)),
+        groups: Vec::new(),
+        auth_token: None,
         services: Services {
             expose: vec![ExposeRow {
                 name: SERVICE.to_owned(),
                 local_addr: format!("127.0.0.1:{backend_port}"),
                 shared_secret: SECRET.to_owned(),
+                groups: Vec::new(),
             }],
             ..Services::default()
         },
@@ -207,11 +229,14 @@ fn a_consumer_reaches_live_over_a_direct_path_and_its_port_accepts_a_connection(
     consumer.configure(EngineConfig {
         identity_path: Some(dir.join("consumer.key")),
         control: Some(control(&server_node_id)),
+        groups: Vec::new(),
+        auth_token: None,
         services: Services {
             consume: vec![ConsumeRow {
                 name: SERVICE.to_owned(),
                 local_bind: "127.0.0.1:0".to_owned(),
                 shared_secret: SECRET.to_owned(),
+                group: None,
             }],
             ..Services::default()
         },
@@ -225,13 +250,25 @@ fn a_consumer_reaches_live_over_a_direct_path_and_its_port_accepts_a_connection(
     let deadline = Instant::now() + Duration::from_secs(60);
     let port = loop {
         consumer.poll();
-        if let Some(port) = consumer.status().consumers.get(SERVICE).and_then(|row| row.local_port) {
+        if let Some(port) = consumer
+            .status()
+            .consumers
+            .get(SERVICE)
+            .and_then(|row| row.local_port)
+        {
             break port;
         }
-        assert!(Instant::now() < deadline, "the consumer never bound a port: {:?}", consumer.status());
+        assert!(
+            Instant::now() < deadline,
+            "the consumer never bound a port: {:?}",
+            consumer.status()
+        );
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert_ne!(port, 0, "the engine reports the port it actually bound, not the one asked for");
+    assert_ne!(
+        port, 0,
+        "the engine reports the port it actually bound, not the one asked for"
+    );
 
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to the bound port");
     stream.write_all(b"ping").expect("write");
@@ -239,9 +276,18 @@ fn a_consumer_reaches_live_over_a_direct_path_and_its_port_accepts_a_connection(
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         consumer.poll();
-        let row = consumer.status().consumers.get(SERVICE).cloned().unwrap_or_default();
+        let row = consumer
+            .status()
+            .consumers
+            .get(SERVICE)
+            .cloned()
+            .unwrap_or_default();
         if row.phase == ConsumerPhase::Live {
-            assert_eq!(row.transport, Some(Transport::Direct), "a loopback tunnel takes the direct path: {row:?}");
+            assert_eq!(
+                row.transport,
+                Some(Transport::Direct),
+                "a loopback tunnel takes the direct path: {row:?}"
+            );
             let mut answer = [0u8; 4];
             stream.read_exact(&mut answer).expect("read");
             assert_eq!(&answer, b"pong", "the tunnel carries the provider's bytes");
@@ -255,7 +301,10 @@ fn a_consumer_reaches_live_over_a_direct_path_and_its_port_accepts_a_connection(
             Instant::now() < deadline,
             "the consumer never went live: {:?}\n--- server log ---\n{}",
             consumer.status(),
-            server_log().lock().map(|text| text.clone()).unwrap_or_default()
+            server_log()
+                .lock()
+                .map(|text| text.clone())
+                .unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(20));
     }

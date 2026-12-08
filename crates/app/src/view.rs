@@ -26,7 +26,9 @@
 
 use std::time::Duration;
 
-use rune::{Align, Color, Cx, El, FileDialogOptions, Icon, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{
+    Align, Color, Cx, El, FileDialogOptions, Icon, ScrollSpec, Tx, col, el, icon, row, text,
+};
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Kit, SegmentedControl, Switch,
@@ -34,7 +36,7 @@ use rune_kit::{
 };
 
 use meshly_engine::{ConsumerPhase, ControlPhase, LogLevel, Phase, Transport};
-use meshly_store::{SecretScope, ServiceKind, Theme, secret_reference};
+use meshly_store::{GroupSecretKind, SecretScope, ServiceKind, Theme, secret_reference};
 use meshly_theme::{icons, tokens};
 use meshly_updater::{InstallBlockReason, UpdateInfo, UpdatePhase};
 
@@ -42,7 +44,8 @@ use meshly_net::{Endpoint, EndpointError, Session, SignInPhase};
 
 use crate::i18n::{self, t, tf, tn};
 use crate::state::{
-    Candidate, LOG_CAPACITY, PairImage, PairState, RowSource, State, Tab, WorkerUrlState, format_day, level_label,
+    Candidate, LOG_CAPACITY, PairImage, PairState, RowSource, State, Tab, WorkerUrlState,
+    format_day, level_label,
 };
 
 /// How long a copied secret stays on the clipboard before Rune clears it.
@@ -69,14 +72,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Tab::Preferences => preferences(s, k),
     };
 
-    let toolbar = Toolbar::new()
-        .title(tab_title(s.tab))
-        .trailing(
-            Badge::new(engine_status(s))
-                .variant(engine_badge(s))
-                .build(k)
-                .key("engine-badge"),
-        );
+    let toolbar = Toolbar::new().title(tab_title(s.tab)).trailing(
+        Badge::new(engine_status(s))
+            .variant(engine_badge(s))
+            .build(k)
+            .key("engine-badge"),
+    );
 
     SplitView::new(content)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
@@ -127,8 +128,17 @@ fn wordmark(k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .px(2.0)
-        .child(el().size(8.0, 8.0).radius(4.0).fill(t.primary).a11y_hidden())
-        .child(text("meshly").font(meshly_theme::SECTION_TITLE).color(k.c.text_base))
+        .child(
+            el().size(8.0, 8.0)
+                .radius(4.0)
+                .fill(t.primary)
+                .a11y_hidden(),
+        )
+        .child(
+            text("meshly")
+                .font(meshly_theme::SECTION_TITLE)
+                .color(k.c.text_base),
+        )
 }
 
 fn nav_row(s: &State, tab: Tab, k: &Kit) -> El {
@@ -152,7 +162,12 @@ fn engine_footer(s: &State, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .px(2.0)
-        .child(el().size(7.0, 7.0).radius(3.5).fill(engine_tint(s, k)).a11y_hidden())
+        .child(
+            el().size(7.0, 7.0)
+                .radius(3.5)
+                .fill(engine_tint(s, k))
+                .a11y_hidden(),
+        )
         .child(
             text(engine_status(s))
                 .font(k.ty.caption())
@@ -261,7 +276,12 @@ fn overview(s: &State, k: &Kit) -> El {
                     .color(k.c.text_base),
             )
             .child(el().grow(1.0).a11y_hidden())
-            .child(Badge::new(engine_status(s)).variant(engine_badge(s)).build(k).key("identity-badge")),
+            .child(
+                Badge::new(engine_status(s))
+                    .variant(engine_badge(s))
+                    .build(k)
+                    .key("identity-badge"),
+            ),
         node,
         text(t!("overview.identity.help"))
             .font(k.ty.caption())
@@ -328,6 +348,8 @@ fn overview(s: &State, k: &Kit) -> El {
         );
     }
     sections.push(identity);
+    sections.push(groups_card(s, k));
+    sections.push(capabilities_card(s, k));
     sections.push(
         row()
             .w_full()
@@ -350,6 +372,438 @@ fn overview(s: &State, k: &Kit) -> El {
     page(Tab::Overview, sections)
 }
 
+/// Overview: live groups, their control phase and the peers discovery found.
+fn groups_card(s: &State, k: &Kit) -> El {
+    let groups = &s.engine.status().groups;
+    let mut body = vec![
+        text(t!("overview.groups.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        text(t!("overview.groups.help"))
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    ];
+    if groups.is_empty() {
+        body.push(
+            text(t!("overview.groups.empty"))
+                .key("groups-empty")
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    } else {
+        for (name, group) in groups {
+            // `group.kind` is the engine's `derived`/`legacy` tag; translate it rather than
+            // rendering raw English inside a Chinese page.
+            let kind = match group.kind.as_str() {
+                "derived" => t!("preferences.groups.kind.password"),
+                "legacy" => t!("preferences.groups.kind.token"),
+                _ => group.kind.as_str(),
+            };
+            let mut entry = row()
+                .key(format!("group-{name}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(name.clone())
+                        .key("group-name")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    Badge::new(tf!("overview.groups.kind", "kind" => kind))
+                        .variant(BadgeVariant::Subtle)
+                        .build(k)
+                        .key("group-kind"),
+                )
+                .child(
+                    Badge::new(group_phase_label(group.control_phase))
+                        .variant(group_phase_badge(group.control_phase))
+                        .build(k)
+                        .key("group-phase"),
+                );
+            if let Some(error) = &group.last_error {
+                entry = entry.child(
+                    text(error.clone())
+                        .key("group-error")
+                        .font(k.ty.caption())
+                        .color(k.c.danger.fg)
+                        .truncate_middle(),
+                );
+            }
+            body.push(entry);
+            if group.peers.is_empty() {
+                body.push(
+                    text(t!("overview.groups.peers.empty"))
+                        .key(format!("group-{name}-peers-empty"))
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint),
+                );
+            }
+            for peer in &group.peers {
+                let who = peer
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| short_node(&peer.node_id));
+                let mut peer_row = row()
+                    .key(format!("peer-{}", peer.node_id))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&icons::DEVICES, 14.0).color(k.c.icon_muted))
+                    .child(
+                        text(who)
+                            .key("peer-label")
+                            .font(k.ty.caption())
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text(short_node(&peer.node_id))
+                            .key("peer-node")
+                            .font(k.ty.mono)
+                            .color(k.c.text_faint),
+                    );
+                for service in &peer.services {
+                    peer_row = peer_row.child(
+                        Badge::new(service.name.clone())
+                            .variant(BadgeVariant::Subtle)
+                            .build(k)
+                            .key(format!("peer-service-{}", service.name)),
+                    );
+                }
+                body.push(peer_row);
+            }
+        }
+    }
+    surface(body, k).key("overview-groups")
+}
+
+/// Overview: what this install may do right now, with or without an account.
+fn capabilities_card(s: &State, k: &Kit) -> El {
+    let entitled = s.net.entitlement();
+    let auth = &s.engine.status().auth;
+    let plan = entitled
+        .map(|row| row.plan.clone())
+        .or_else(|| auth.plan.clone());
+    let scopes = entitled
+        .map(|row| row.scopes.clone())
+        .filter(|scopes| !scopes.is_empty())
+        .unwrap_or_else(|| auth.scopes.clone());
+
+    let mut body = vec![
+        text(t!("overview.capabilities.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Badge::new(t!("overview.capabilities.mesh"))
+                    .variant(BadgeVariant::Success)
+                    .build(k)
+                    .key("capability-mesh"),
+            )
+            .child(
+                text(t!("overview.capabilities.mesh.help"))
+                    .key("capability-mesh-help")
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+            ),
+    ];
+    if s.session().signed_in() || auth.signed_in {
+        if let Some(plan) = plan {
+            body.push(
+                row().w_full().gap(8.0).center_y().child(
+                    Badge::new(tf!("overview.capabilities.plan", "plan" => plan))
+                        .variant(BadgeVariant::Accent)
+                        .build(k)
+                        .key("capability-plan"),
+                ),
+            );
+        }
+        let mut caps = row().key("capability-list").w_full().gap(8.0).center_y();
+        for scope in &scopes {
+            caps = caps.child(
+                Badge::new(scope.rsplit('.').next().unwrap_or(scope).to_owned())
+                    .variant(BadgeVariant::Neutral)
+                    .build(k)
+                    .key(format!("capability-item-{scope}")),
+            );
+        }
+        body.push(caps);
+        if let Some(warning) = auth.warning.clone().or_else(|| {
+            entitled
+                .filter(|row| row.expires_at <= unix_now())
+                .map(|_| t!("overview.capabilities.expired").to_owned())
+        }) {
+            body.push(
+                text(warning)
+                    .key("capability-warning")
+                    .font(k.ty.caption())
+                    .color(k.c.warning.fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+    } else {
+        body.push(
+            Badge::new(t!("overview.capabilities.signed_out"))
+                .variant(BadgeVariant::Warning)
+                .build(k)
+                .key("capability-signed-out"),
+        );
+        body.push(
+            text(t!("overview.capabilities.signed_out.help"))
+                .key("capability-signed-out-help")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+        body.push(
+            Button::new(t!("overview.capabilities.sign_in"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.tab = Tab::Devices)
+                .build(k)
+                .key("capability-open-devices"),
+        );
+    }
+    surface(body, k).key("overview-capabilities")
+}
+
+fn group_phase_label(phase: ControlPhase) -> &'static str {
+    match phase {
+        ControlPhase::NotConfigured => t!("overview.groups.phase.not_configured"),
+        ControlPhase::Unregistered => t!("overview.groups.phase.unregistered"),
+        ControlPhase::Registering => t!("overview.groups.phase.registering"),
+        ControlPhase::Registered => t!("overview.groups.phase.registered"),
+        ControlPhase::Reconnecting => t!("overview.groups.phase.reconnecting"),
+    }
+}
+
+fn group_phase_badge(phase: ControlPhase) -> BadgeVariant {
+    match phase {
+        ControlPhase::Registered => BadgeVariant::Success,
+        ControlPhase::Registering | ControlPhase::Reconnecting => BadgeVariant::Warning,
+        ControlPhase::NotConfigured | ControlPhase::Unregistered => BadgeVariant::Neutral,
+    }
+}
+
+fn short_node(node: &str) -> String {
+    node.chars().take(8).collect()
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Devices: the cloud groups this account belongs to.
+fn cloud_groups(s: &State, k: &Kit) -> El {
+    let groups = s.groups();
+    let mut body = vec![
+        text(t!("devices.groups.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        text(t!("devices.groups.help"))
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    ];
+    if groups.is_empty() {
+        body.push(
+            text(t!("devices.groups.empty"))
+                .key("cloud-groups-empty")
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    }
+    for group in groups {
+        body.push(
+            row()
+                .key(format!("cloud-group-{}", group.id))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(group.name.clone())
+                        .key("cloud-group-name")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    Badge::new(group.role.clone())
+                        .variant(BadgeVariant::Subtle)
+                        .build(k)
+                        .key("cloud-group-role"),
+                )
+                .child(
+                    text(tf!("devices.groups.devices", "count" => group.device_count))
+                        .key("cloud-group-devices")
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint),
+                )
+                .child(
+                    text(group.scope_key_prefix.clone())
+                        .key("cloud-group-scope")
+                        .font(k.ty.mono)
+                        .color(k.c.text_faint),
+                ),
+        );
+    }
+    surface(body, k).key("devices-groups")
+}
+
+/// Preferences: joined groups, their kind, keychain state and the add form.
+fn joined_groups_surface(s: &State, k: &Kit) -> El {
+    let mut children = vec![
+        text(t!("preferences.groups.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        text(t!("preferences.groups.help"))
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    ];
+    if s.store.groups.is_empty() {
+        children.push(
+            text(t!("preferences.groups.empty"))
+                .key("groups-empty")
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    }
+    for (index, group) in s.store.groups.iter().enumerate() {
+        let reference = secret_reference(SecretScope::Group, "", &group.name);
+        let stored = s.secret(&reference).is_some();
+        children.push(
+            row()
+                .key(format!("joined-group-{}", group.name))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(group.name.clone())
+                        .key("joined-group-name")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    Badge::new(match group.kind {
+                        GroupSecretKind::Password => t!("preferences.groups.kind.password"),
+                        GroupSecretKind::Token => t!("preferences.groups.kind.token"),
+                    })
+                    .variant(BadgeVariant::Subtle)
+                    .build(k)
+                    .key("joined-group-kind"),
+                )
+                .child(
+                    text(if stored {
+                        t!("preferences.groups.secret.stored")
+                    } else {
+                        t!("preferences.groups.secret.missing")
+                    })
+                    .key("joined-group-secret")
+                    .font(k.ty.caption())
+                    .color(if stored {
+                        k.c.text_faint
+                    } else {
+                        k.c.warning.fg
+                    }),
+                )
+                .child(el().grow(1.0).a11y_hidden())
+                .child(
+                    Button::new(t!("services.remove"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.remove_group(index))
+                        .build(k)
+                        .key("joined-group-remove"),
+                ),
+        );
+    }
+    let kind = SegmentedControl::new(
+        &[
+            t!("preferences.groups.kind.password"),
+            t!("preferences.groups.kind.token"),
+        ],
+        Some(s.forms.group_kind),
+    )
+    .label(t!("preferences.groups.kind"))
+    .width(Some(180.0))
+    .on_pick(|s: &mut State, index: usize, _: &mut Tx| s.forms.group_kind = index)
+    .build(k)
+    .key("group-kind-control");
+    children.push(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                TextInput::new(&s.forms.group_name)
+                    .label(t!("preferences.groups.name"))
+                    .placeholder(t!("preferences.groups.name"))
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.forms.group_name)
+                    .build(k)
+                    .key("group-name")
+                    .grow(1.0),
+            )
+            .child(kind),
+    );
+    children.push(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                TextInput::new(&s.forms.group_secret)
+                    .label(t!("preferences.groups.secret"))
+                    .placeholder(t!("preferences.groups.secret"))
+                    .secure()
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.forms.group_secret)
+                    .build(k)
+                    .key("group-secret")
+                    .grow(1.0),
+            )
+            .child(
+                Button::new(t!("preferences.groups.add"))
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut State| {
+                        s.add_group();
+                    })
+                    .build(k)
+                    .key("group-add"),
+            ),
+    );
+    if let Some(notice) = &s.notice {
+        children.push(
+            text(notice.clone())
+                .key("groups-notice")
+                .font(k.ty.caption())
+                .color(k.c.danger.fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+    surface(children, k).key("preferences-groups")
+}
+
 fn services(s: &State, k: &Kit) -> El {
     let candidates = s.candidates();
     // The engine's status is the source: a row's phase, transport and bound port are whatever the
@@ -368,7 +822,11 @@ fn services(s: &State, k: &Kit) -> El {
             section(t!("services.publish.title"), publish_body(s, k), k),
             section(t!("services.direct.title"), direct_body(s, k), k),
             section(t!("services.pair.title"), pair_body(s, k), k),
-            section(t!("services.consume.title"), consume_body(s, candidates, k), k),
+            section(
+                t!("services.consume.title"),
+                consume_body(s, candidates, k),
+                k,
+            ),
         ],
     )
 }
@@ -390,12 +848,20 @@ fn apply_bar(s: &State, k: &Kit) -> El {
                     .key("services-apply"),
             )
             .child(
-                text(if s.dirty { t!("services.apply.dirty") } else { t!("services.apply.clean") })
-                    .key("services-dirty")
-                    .font(k.ty.caption())
-                    .color(if s.dirty { k.c.warning.icon } else { k.c.text_muted })
-                    .wrap()
-                    .grow(1.0),
+                text(if s.dirty {
+                    t!("services.apply.dirty")
+                } else {
+                    t!("services.apply.clean")
+                })
+                .key("services-dirty")
+                .font(k.ty.caption())
+                .color(if s.dirty {
+                    k.c.warning.icon
+                } else {
+                    k.c.text_muted
+                })
+                .wrap()
+                .grow(1.0),
             ),
     ];
     if let Some(message) = s.engine.config_error() {
@@ -437,7 +903,13 @@ fn publish_body(s: &State, k: &Kit) -> El {
         body.push(static_row(s, index, row, k));
     }
     body.push(static_form(s, k).key("static-form"));
-    body.push(el().key("publish-divider").w_full().h(1.0).fill(k.c.border_muted).a11y_hidden());
+    body.push(
+        el().key("publish-divider")
+            .w_full()
+            .h(1.0)
+            .fill(k.c.border_muted)
+            .a11y_hidden(),
+    );
     body.push(
         text(t!("services.publish.ssh.title"))
             .key("publish-ssh-title")
@@ -488,10 +960,16 @@ fn ssh_row(s: &State, index: usize, row: &meshly_store::SshServer, k: &Kit) -> E
             .w_full(),
     ];
     if let Some(user) = row.user.as_deref() {
-        lines.push(muted(&tf!("services.publish.ssh.user.value", "user" => user), k));
+        lines.push(muted(
+            &tf!("services.publish.ssh.user.value", "user" => user),
+            k,
+        ));
     }
     if let Some(keepalive) = row.keepalive_secs {
-        lines.push(muted(&tf!("services.publish.ssh.keepalive.value", "seconds" => keepalive), k));
+        lines.push(muted(
+            &tf!("services.publish.ssh.keepalive.value", "seconds" => keepalive),
+            k,
+        ));
     }
     row_shell(
         format!("ssh-row-{index}"),
@@ -539,7 +1017,10 @@ fn static_form(s: &State, k: &Kit) -> El {
                             // The dialog opens after this frame and answers on a later one; no
                             // directory walk ever happens on the frame thread.
                             tx.open_folder(
-                                FileDialogOptions { title: t!("services.publish.static.browse").to_owned(), ..FileDialogOptions::default() },
+                                FileDialogOptions {
+                                    title: t!("services.publish.static.browse").to_owned(),
+                                    ..FileDialogOptions::default()
+                                },
                                 |s: &mut State, answer, _| {
                                     if let Ok(Some(path)) = answer {
                                         s.forms.static_dir.text = path.display().to_string();
@@ -664,7 +1145,10 @@ fn direct_body(s: &State, k: &Kit) -> El {
             ),
         ];
         if let Some(user) = row.user.as_deref() {
-            lines.push(muted(&tf!("services.publish.ssh.user.value", "user" => user), k));
+            lines.push(muted(
+                &tf!("services.publish.ssh.user.value", "user" => user),
+                k,
+            ));
         }
         body.push(row_shell(
             format!("direct-row-{index}"),
@@ -716,7 +1200,11 @@ fn direct_form(s: &State, k: &Kit) -> El {
                 .center_y()
                 .child(
                     SegmentedControl::new(
-                        &[t!("services.kind.tcp"), t!("services.kind.static"), t!("services.kind.ssh")],
+                        &[
+                            t!("services.kind.tcp"),
+                            t!("services.kind.static"),
+                            t!("services.kind.ssh"),
+                        ],
                         Some(s.forms.direct_kind),
                     )
                     .label(t!("services.direct.kind"))
@@ -880,8 +1368,16 @@ fn pair_status(s: &State, k: &Kit) -> Option<El> {
     let faint = k.c.text_muted;
     match &s.pair {
         PairState::Quiet => None,
-        PairState::Reading => Some(line(t!("services.pair.reading").to_owned(), "pair-reading", faint)),
-        PairState::Empty => Some(line(t!("services.pair.empty").to_owned(), "pair-empty", faint)),
+        PairState::Reading => Some(line(
+            t!("services.pair.reading").to_owned(),
+            "pair-reading",
+            faint,
+        )),
+        PairState::Empty => Some(line(
+            t!("services.pair.empty").to_owned(),
+            "pair-empty",
+            faint,
+        )),
         PairState::Failed(reason) => Some(line(
             tf!("services.pair.failed", "reason" => reason.clone()),
             "pair-failed",
@@ -900,10 +1396,18 @@ fn pair_status(s: &State, k: &Kit) -> Option<El> {
             // Each of these explains something the user cannot see for themselves; the plain
             // "added" case says only what happened.
             if edit.adopted {
-                lines.push(line(t!("services.pair.adopted").to_owned(), "pair-adopted", faint));
+                lines.push(line(
+                    t!("services.pair.adopted").to_owned(),
+                    "pair-adopted",
+                    faint,
+                ));
             }
             if edit.mismatch {
-                lines.push(line(t!("services.pair.mismatch").to_owned(), "pair-mismatch", faint));
+                lines.push(line(
+                    t!("services.pair.mismatch").to_owned(),
+                    "pair-mismatch",
+                    faint,
+                ));
             }
             if edit.dsh {
                 lines.push(line(t!("services.pair.dsh").to_owned(), "pair-dsh", faint));
@@ -961,7 +1465,11 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base),
         )
-        .child(Badge::new(kind_label(candidate.kind)).variant(BadgeVariant::Subtle).build(k));
+        .child(
+            Badge::new(kind_label(candidate.kind))
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
     if candidate.source == RowSource::Cloud {
         header = header.child(
             Badge::new(t!("services.consume.cloud"))
@@ -970,19 +1478,18 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
                 .key(format!("consume-cloud-{index}")),
         );
     }
-    let mut children = vec![header
-            .child(el().grow(1.0).a11y_hidden())
-            .child(
-                Switch::new(enabled)
-                    .label(t!("services.consume.enabled"))
-                    .hide_label()
-                    .on_toggle(move |s: &mut State| {
-                        let on = !s.is_enabled(&key);
-                        s.set_enabled(&key, on);
-                    })
-                    .build(k)
-                    .key(format!("consume-switch-{index}")),
-            ),
+    let mut children = vec![
+        header.child(el().grow(1.0).a11y_hidden()).child(
+            Switch::new(enabled)
+                .label(t!("services.consume.enabled"))
+                .hide_label()
+                .on_toggle(move |s: &mut State| {
+                    let on = !s.is_enabled(&key);
+                    s.set_enabled(&key, on);
+                })
+                .build(k)
+                .key(format!("consume-switch-{index}")),
+        ),
         runtime_line(index, phase, transport, port, status, k),
     ];
     if let Some(hint) = ssh_hint(candidate, status.and_then(|status| status.local_port)) {
@@ -1007,7 +1514,12 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
     // typed row already shows the same control in its own section.
     if candidate.source == RowSource::Cloud {
         let reference = secret_reference(SecretScope::Consume, &candidate.id, &candidate.service);
-        children.push(secret_controls(s, &reference, &format!("consume-{index}"), k));
+        children.push(secret_controls(
+            s,
+            &reference,
+            &format!("consume-{index}"),
+            k,
+        ));
     }
     col()
         .key(format!("consume-row-{index}"))
@@ -1055,7 +1567,10 @@ fn runtime_line(
                 .font(k.ty.mono)
                 .color(k.c.text_muted),
         );
-    if let Some(streams) = status.map(|status| status.forwarded_streams).filter(|count| *count > 0) {
+    if let Some(streams) = status
+        .map(|status| status.forwarded_streams)
+        .filter(|count| *count > 0)
+    {
         line = line.child(
             text(tn!("services.status.streams", streams))
                 .key(format!("consume-streams-{index}"))
@@ -1096,19 +1611,21 @@ fn row_shell(
     remove: impl Fn(&mut State) + 'static,
     k: &Kit,
 ) -> El {
-    let mut children = vec![row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(text(name).font(k.ty.ui_medium).color(k.c.text_base))
-        .child(el().grow(1.0).a11y_hidden())
-        .child(
-            Button::new(t!("services.remove"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(remove)
-                .build(k),
-        )];
+    let mut children = vec![
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(text(name).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(el().grow(1.0).a11y_hidden())
+            .child(
+                Button::new(t!("services.remove"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(remove)
+                    .build(k),
+            ),
+    ];
     children.extend(lines);
     children.push(controls);
     col()
@@ -1143,7 +1660,11 @@ fn secret_controls(s: &State, reference: &str, key: &str, k: &Kit) -> El {
             })
             .key(value_key)
             .font(k.ty.mono)
-            .color(if known.is_some() { k.c.text_base } else { k.c.text_faint })
+            .color(if known.is_some() {
+                k.c.text_base
+            } else {
+                k.c.text_faint
+            })
             .truncate_middle()
             .grow(1.0),
         )
@@ -1187,6 +1708,7 @@ fn devices(s: &State, k: &Kit) -> El {
     if s.session().signed_in() {
         body.push(register_surface(s, k));
         body.push(device_list(s, k));
+        body.push(cloud_groups(s, k));
     } else {
         body.push(
             surface(
@@ -1573,7 +2095,11 @@ fn preferences(s: &State, k: &Kit) -> El {
     .build(k)
     .key("theme-control");
 
-    let language_index = if s.locale == i18n::index_of("zh").unwrap_or(usize::MAX) { 1 } else { 0 };
+    let language_index = if s.locale == i18n::index_of("zh").unwrap_or(usize::MAX) {
+        1
+    } else {
+        0
+    };
     let language_control = SegmentedControl::new(
         &[t!("preferences.language.en"), t!("preferences.language.zh")],
         Some(language_index),
@@ -1619,7 +2145,10 @@ fn preferences(s: &State, k: &Kit) -> El {
                 || s.system.login.status.is_none()
                 || matches!(
                     s.system.login.status,
-                    Some(rune::login_item::LoginItemStatus::NotFound | rune::login_item::LoginItemStatus::Unsupported)
+                    Some(
+                        rune::login_item::LoginItemStatus::NotFound
+                            | rune::login_item::LoginItemStatus::Unsupported
+                    )
                 ),
         )
         .on_toggle(|s: &mut State| {
@@ -1719,37 +2248,37 @@ fn preferences(s: &State, k: &Kit) -> El {
                         .build(k)
                         .key("worker-reset"),
                 ),
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text(match &s.worker {
-                        WorkerUrlState::Quiet => tf!(
-                            "preferences.worker.in_effect",
-                            "url" => s.worker_origin()
-                        ),
-                        WorkerUrlState::Saved => {
-                            tf!("preferences.worker.saved", "url" => s.worker_origin())
-                        }
-                        WorkerUrlState::Reset => {
-                            tf!("preferences.worker.reset_done", "url" => s.worker_origin())
-                        }
-                        WorkerUrlState::Invalid(error) => {
-                            // Two sentences, one line: what happened, then why.
-                            let reason = i18n::Key::named(i18n::KEYS, endpoint_error_key(*error));
-                            format!("{} {}", t!("preferences.worker.invalid"), i18n::text(reason))
-                        }
-                    })
-                    .key("worker-state")
-                    .font(k.ty.caption())
-                    .color(match &s.worker {
-                        WorkerUrlState::Invalid(_) => k.c.danger.fg,
-                        _ => k.c.text_muted,
-                    })
-                    .wrap()
-                    .w_full(),
-                ),
+            row().w_full().gap(12.0).center_y().child(
+                text(match &s.worker {
+                    WorkerUrlState::Quiet => tf!(
+                        "preferences.worker.in_effect",
+                        "url" => s.worker_origin()
+                    ),
+                    WorkerUrlState::Saved => {
+                        tf!("preferences.worker.saved", "url" => s.worker_origin())
+                    }
+                    WorkerUrlState::Reset => {
+                        tf!("preferences.worker.reset_done", "url" => s.worker_origin())
+                    }
+                    WorkerUrlState::Invalid(error) => {
+                        // Two sentences, one line: what happened, then why.
+                        let reason = i18n::Key::named(i18n::KEYS, endpoint_error_key(*error));
+                        format!(
+                            "{} {}",
+                            t!("preferences.worker.invalid"),
+                            i18n::text(reason)
+                        )
+                    }
+                })
+                .key("worker-state")
+                .font(k.ty.caption())
+                .color(match &s.worker {
+                    WorkerUrlState::Invalid(_) => k.c.danger.fg,
+                    _ => k.c.text_muted,
+                })
+                .wrap()
+                .w_full(),
+            ),
         ],
         k,
     )
@@ -1825,6 +2354,7 @@ fn preferences(s: &State, k: &Kit) -> El {
     )
     .key("preferences-control");
 
+    let groups = joined_groups_surface(s, k);
     let logs = surface(log_pane(s, k), k).key("preferences-logs");
 
     page(
@@ -1836,6 +2366,7 @@ fn preferences(s: &State, k: &Kit) -> El {
             system,
             account,
             control,
+            groups,
             logs,
             about,
         ],
@@ -1878,14 +2409,19 @@ fn log_pane(s: &State, k: &Kit) -> Vec<El> {
                     .color(k.c.text_faint),
             );
         }
-        let mut pane = col().key("logs-lines").w_full().gap(2.0).clip_rounded(k.radius.sm).child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .padding(8.0)
-                .fill(k.c.bg_deep)
-                .radius(k.radius.sm),
-        );
+        let mut pane = col()
+            .key("logs-lines")
+            .w_full()
+            .gap(2.0)
+            .clip_rounded(k.radius.sm)
+            .child(
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .padding(8.0)
+                    .fill(k.c.bg_deep)
+                    .radius(k.radius.sm),
+            );
         for entry in s.logs.iter().skip(skip) {
             pane = pane.child(
                 text(format!("{:<5} {}", level_label(entry.level), entry.line))
@@ -2014,7 +2550,11 @@ fn update_status_line(s: &State) -> String {
         UpdatePhase::Available(info) => {
             tf!("preferences.update.status.available", "version" => info.version.as_str())
         }
-        UpdatePhase::Downloading { version, downloaded, total } => match total {
+        UpdatePhase::Downloading {
+            version,
+            downloaded,
+            total,
+        } => match total {
             Some(total) if *total > 0 => {
                 let pct = ((*downloaded as u128 * 100) / (*total as u128)).min(100);
                 tf!(
@@ -2052,7 +2592,9 @@ fn update_block_reason(info: &UpdateInfo) -> Option<String> {
         return None;
     }
     let msg = match info.target.block_reason() {
-        Some(InstallBlockReason::Unbundled) => t!("preferences.update.blocked.unbundled").to_owned(),
+        Some(InstallBlockReason::Unbundled) => {
+            t!("preferences.update.blocked.unbundled").to_owned()
+        }
         Some(InstallBlockReason::AppTranslocation) => {
             t!("preferences.update.blocked.translocation").to_owned()
         }
@@ -2109,7 +2651,10 @@ fn update_actions(s: &State, k: &Kit) -> El {
                     );
             }
         }
-        UpdatePhase::Failed { last_available: Some(info), .. } if info.can_install() => {
+        UpdatePhase::Failed {
+            last_available: Some(info),
+            ..
+        } if info.can_install() => {
             buttons = buttons
                 .child(
                     Button::new(t!("preferences.update.retry"))
@@ -2171,7 +2716,11 @@ fn endpoint_error_key(error: EndpointError) -> &'static str {
 /// the result back, so nothing here awaits or blocks.
 fn engine_control(s: &State, k: &Kit) -> El {
     let running = s.engine.is_running();
-    let label = if running { t!("overview.engine.stop") } else { t!("overview.engine.start") };
+    let label = if running {
+        t!("overview.engine.stop")
+    } else {
+        t!("overview.engine.start")
+    };
     let button = Button::new(label)
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Regular)
@@ -2279,8 +2828,7 @@ fn section(title: &str, body: El, k: &Kit) -> El {
 fn empty_state(glyph: &'static Icon, title: &str, body: &str, k: &Kit) -> El {
     surface(
         vec![
-            el()
-                .key("empty-glyph")
+            el().key("empty-glyph")
                 .size(28.0, 28.0)
                 .center()
                 .child(icon(glyph, 20.0).color(k.c.icon_faint)),
@@ -2324,7 +2872,11 @@ fn setting_row(label: &str, help: &str, control: El, k: &Kit) -> El {
                 .gap(2.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .child(text(label.to_owned()).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(
+                    text(label.to_owned())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
                 .child(
                     text(help.to_owned())
                         .font(k.ty.caption())
