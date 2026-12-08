@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{Account, ApiError, Device, Endpoint, ServiceRow};
+use crate::{Account, ApiError, Device, Endpoint, Entitlement, GroupRow, ServiceRow};
 
 /// How long one API call may take. A sign-in that is going to work answers in well under a second;
 /// the rest is a bad network, and the UI would rather say so than spin.
@@ -40,13 +40,22 @@ pub fn http(jar: std::sync::Arc<reqwest::cookie::Jar>) -> Result<reqwest::Client
 }
 
 /// `/api/auth/get-session` → the account, or `None` for "no session".
-pub async fn probe(http: &reqwest::Client, endpoint: &Endpoint) -> Result<Option<Account>, ApiError> {
+pub async fn probe(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+) -> Result<Option<Account>, ApiError> {
     let answer: Option<WireSession> = get_json(http, endpoint, "/api/auth/get-session").await?;
-    Ok(answer.map(|wire| Account { name: wire.user.name, email: wire.user.email }))
+    Ok(answer.map(|wire| Account {
+        name: wire.user.name,
+        email: wire.user.email,
+    }))
 }
 
 /// `/api/me/services` → one row per `(device, service)` this account may consume.
-pub async fn services(http: &reqwest::Client, endpoint: &Endpoint) -> Result<Vec<ServiceRow>, ApiError> {
+pub async fn services(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+) -> Result<Vec<ServiceRow>, ApiError> {
     let rows: Vec<WireService> = get_json(http, endpoint, "/api/me/services").await?;
     Ok(rows
         .into_iter()
@@ -76,6 +85,61 @@ pub async fn devices(http: &reqwest::Client, endpoint: &Endpoint) -> Result<Vec<
         .collect())
 }
 
+/// `GET /api/groups` → the cloud groups this account belongs to.
+///
+/// Older web deployments do not have the route yet; a 404 is "no cloud groups", not an error.
+pub async fn groups(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+) -> Result<Vec<GroupRow>, ApiError> {
+    let rows: Vec<WireGroup> = match get_json(http, endpoint, "/api/groups").await {
+        Ok(rows) => rows,
+        Err(ApiError::Status(404)) | Err(ApiError::Refused { status: 404, .. }) => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| GroupRow {
+            id: row.id,
+            name: row.name,
+            role: row.role,
+            scope_key_prefix: row.scope_key_prefix,
+            device_count: row.device_count,
+            created_at: row.created_at,
+        })
+        .collect())
+}
+
+/// `POST /api/mesh/token` → the entitlement token bound to `node_id`.
+///
+/// `OK(None)` means the web deployment has no token signing configured (503): that is a valid
+/// self-hosted state, not a failure. A 401 is the expired-session state the caller handles.
+pub async fn mint_token(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    node_id: &str,
+) -> Result<Option<Entitlement>, ApiError> {
+    let body = serde_json::json!({ "nodeId": node_id });
+    let (status, bytes) = send_json(http, endpoint, "/api/mesh/token", &body).await?;
+    match status {
+        503 => return Ok(None),
+        401 | 403 => return Err(ApiError::Unauthorized),
+        code if (200..300).contains(&code) => {}
+        code => return Err(status_error(code, &bytes)),
+    }
+    let row: WireEntitlement =
+        serde_json::from_slice(&bytes).map_err(|error| ApiError::Decode(error.to_string()))?;
+    Ok(Some(Entitlement {
+        token: row.token,
+        expires_at: row.expires_at,
+        node_id: row.node_id,
+        plan: row.plan,
+        scopes: row.scopes,
+    }))
+}
+
 /// `POST /api/devices/register` → the new device's id, or the server's own refusal.
 pub async fn register(
     http: &reqwest::Client,
@@ -83,17 +147,24 @@ pub async fn register(
     name: &str,
     node_id: &str,
 ) -> Result<String, ApiError> {
-    let body = WireRegisterRequest { name, iroh_node_id: node_id };
+    let body = WireRegisterRequest {
+        name,
+        iroh_node_id: node_id,
+    };
     let (status, bytes) = send_json(http, endpoint, "/api/devices/register", &body).await?;
     // The route answers `{ok:true,id}` or `{ok:false,reason}` with 400/409, so a refusal's reason
     // is in the body and is worth more than the code.
     if let Ok(answer) = serde_json::from_slice::<WireRegisterAnswer>(&bytes) {
         if answer.ok {
-            return answer.id.ok_or_else(|| ApiError::Decode("register answered ok without an id".into()));
+            return answer
+                .id
+                .ok_or_else(|| ApiError::Decode("register answered ok without an id".into()));
         }
         return Err(ApiError::Refused {
             status,
-            reason: answer.reason.unwrap_or_else(|| format!("register refused ({status})")),
+            reason: answer
+                .reason
+                .unwrap_or_else(|| format!("register refused ({status})")),
         });
     }
     if (200..300).contains(&status) {
@@ -104,7 +175,11 @@ pub async fn register(
 }
 
 /// `POST /api/auth/handoff/exchange` → the session cookie lands in `http`'s jar.
-pub async fn exchange(http: &reqwest::Client, endpoint: &Endpoint, token: &str) -> Result<(), ApiError> {
+pub async fn exchange(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    token: &str,
+) -> Result<(), ApiError> {
     let body = WireExchange { token };
     let (status, bytes) = send_json(http, endpoint, "/api/auth/handoff/exchange", &body).await?;
     if (200..300).contains(&status) {
@@ -118,7 +193,8 @@ pub async fn exchange(http: &reqwest::Client, endpoint: &Endpoint, token: &str) 
 
 /// `POST /api/auth/sign-out` → the server drops the session. The caller drops the jar.
 pub async fn sign_out(http: &reqwest::Client, endpoint: &Endpoint) -> Result<(), ApiError> {
-    let (status, bytes) = send_json(http, endpoint, "/api/auth/sign-out", &serde_json::json!({})).await?;
+    let (status, bytes) =
+        send_json(http, endpoint, "/api/auth/sign-out", &serde_json::json!({})).await?;
     match status {
         // 401 is fine: the session was already gone, which is what we wanted.
         401 => Ok(()),
@@ -179,7 +255,9 @@ fn status_error(status: u16, bytes: &[u8]) -> ApiError {
     if status == 401 || status == 403 {
         return ApiError::Unauthorized;
     }
-    let reason = serde_json::from_slice::<WireReason>(bytes).ok().and_then(|reply| reply.reason());
+    let reason = serde_json::from_slice::<WireReason>(bytes)
+        .ok()
+        .and_then(|reply| reply.reason());
     match reason {
         Some(reason) => ApiError::Refused { status, reason },
         None => ApiError::Status(status),
@@ -209,6 +287,35 @@ struct WireService {
     target_node_id: String,
     #[serde(default)]
     expires_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireGroup {
+    id: String,
+    name: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    scope_key_prefix: String,
+    #[serde(default)]
+    device_count: u64,
+    #[serde(default)]
+    created_at: i64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireEntitlement {
+    token: String,
+    #[serde(default)]
+    expires_at: i64,
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    plan: String,
+    #[serde(default)]
+    scopes: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]

@@ -12,8 +12,8 @@ description = "Runs meshly-core in process and exposes it to the desktop UI as t
 # history. Bump it the way the Rune pin is bumped — deliberately, in its own commit, with
 # `cargo build && cargo test` afterwards.
 [dependencies]
-meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "419f3cd611299ba7f0884552c36b67f5d8cbc28d" }
-meshly-core-common = { git = "https://github.com/wms-why/meshly-core", rev = "419f3cd611299ba7f0884552c36b67f5d8cbc28d" }
+meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "8ad0202cc0e00947c3910509d43834bfb8dfce86" }
+meshly-core-common = { git = "https://github.com/wms-why/meshly-core", rev = "8ad0202cc0e00947c3910509d43834bfb8dfce86" }
 # `rune::task::serve` (the long-lived engine thread) and `rune::Waker` (the frame wake-up).
 rune = { workspace = true }
 # The engine's own runtime: `meshly_core_client::run` runs on the caller's tokio, and never on the

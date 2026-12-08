@@ -210,7 +210,10 @@ pub struct ServiceKey {
 
 impl ServiceKey {
     pub fn new(id: impl Into<String>, service: impl Into<String>) -> ServiceKey {
-        ServiceKey { id: id.into(), service: service.into() }
+        ServiceKey {
+            id: id.into(),
+            service: service.into(),
+        }
     }
 }
 
@@ -243,7 +246,12 @@ pub enum EngineEvent {
     /// The whole runtime status, replacing the previous one. Emitted once per actual change,
     /// plus once on start and once on stop; `meshly-core` never sends one on a timer.
     Status(EngineStatus),
-    Consumer { key: ServiceKey, phase: ConsumerPhase, transport: Option<Transport>, local_port: Option<u16> },
+    Consumer {
+        key: ServiceKey,
+        phase: ConsumerPhase,
+        transport: Option<Transport>,
+        local_port: Option<u16>,
+    },
     /// The config could not be built or did not validate, so nothing was started. The string is
     /// meshly-core's own message.
     ConfigError(String),
@@ -251,10 +259,15 @@ pub enum EngineEvent {
     /// either the row to add or the codec's own message.
     Paired(PairOutcome),
     /// A line for the log pane, already formatted by the engine.
-    Log { level: LogLevel, line: String },
+    Log {
+        level: LogLevel,
+        line: String,
+    },
     /// The worker finished the job numbered `job`. Tooling only ([`Engine::wait_settled`]): the UI
     /// has no use for it, and `poll` reports it as no visual change.
-    Done { job: u64 },
+    Done {
+        job: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,6 +394,29 @@ pub struct ControlStatus {
     pub last_error: Option<String>,
 }
 
+/// One joined group's credential: a password (derived scope key) or a legacy token.
+#[derive(Clone, PartialEq, Eq)]
+pub enum GroupCredential {
+    Password(String),
+    Token(String),
+}
+
+impl fmt::Debug for GroupCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GroupCredential::Password(_) => f.write_str("GroupCredential::Password(\u{2026})"),
+            GroupCredential::Token(_) => f.write_str("GroupCredential::Token(\u{2026})"),
+        }
+    }
+}
+
+/// One joined group, in this crate's own types.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinedGroup {
+    pub name: String,
+    pub credential: GroupCredential,
+}
+
 /// One consumer row's state. Keyed by service name in [`EngineStatus::consumers`]: the control
 /// plane reports a service by name, and M2 joins the `(id, service)` [`ServiceKey`] row onto it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -401,11 +437,56 @@ pub struct ConsumerStatus {
     pub forwarded_streams: u64,
 }
 
+/// One service advertised by a peer in a joined group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredService {
+    pub name: String,
+    pub kind: Option<String>,
+    pub requires_service_secret: bool,
+}
+
+/// One online peer in a joined group, as the server's discovery snapshot reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredPeer {
+    /// Canonical 64-character lowercase hex NodeID.
+    pub node_id: String,
+    pub label: Option<String>,
+    pub services: Vec<DiscoveredService>,
+}
+
+/// Per-group connection + discovery status. The app never sees a meshly-core type.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupStatus {
+    /// `"derived"` (name + password) or `"legacy"` (raw group token).
+    pub kind: String,
+    /// Redacted scope-key prefix; the full key is never exposed.
+    pub scope_key_prefix: String,
+    pub control_phase: ControlPhase,
+    pub last_error: Option<String>,
+    pub peers: Vec<DiscoveredPeer>,
+}
+
+/// P6 sign-in status, mirrored without the raw token.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthStatus {
+    pub signed_in: bool,
+    pub source: Option<String>,
+    pub user_id: Option<String>,
+    pub plan: Option<String>,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<i64>,
+    pub warning: Option<String>,
+}
+
 /// Everything the status plumbing carries: the control plane plus one row per consumer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineStatus {
     pub control: ControlStatus,
     pub consumers: BTreeMap<String, ConsumerStatus>,
+    /// Per-group state and discovery, keyed by local group name.
+    pub groups: BTreeMap<String, GroupStatus>,
+    /// P6 entitlement/auth status; default is signed out.
+    pub auth: AuthStatus,
 }
 
 // --- Configuration ----------------------------------------------------------------------------
@@ -414,7 +495,7 @@ pub struct EngineStatus {
 ///
 /// M1 has one source for this: the app passes [`EngineConfig::default`], so `identity_path` is
 /// meshly-core's own default and `control` is `None`. A test (or M4's sign-in) fills it in.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EngineConfig {
     /// The identity key file. `None` means `<config_dir>/meshly-core/identity.key`, the path
     /// `meshly-core-client` uses — the GUI must not pick its own.
@@ -422,8 +503,24 @@ pub struct EngineConfig {
     /// The control plane to join. `None` until the Preferences section (M2) or sign-in (M4)
     /// supplies one.
     pub control: Option<ControlPlane>,
+    /// Node groups to join (P6/P7). Empty keeps the legacy single `group_token` path.
+    pub groups: Vec<JoinedGroup>,
+    /// P6 entitlement token for managed relay/publish. Never logged; `Debug` redacts it.
+    pub auth_token: Option<String>,
     /// The service tables this run publishes and consumes (M2).
     pub services: Services,
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("identity_path", &self.identity_path)
+            .field("control", &self.control)
+            .field("groups", &self.groups)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "\u{2026}"))
+            .field("services", &self.services)
+            .finish()
+    }
 }
 
 /// The engine's five service tables, in this crate's own types. `app` fills these from its store;
@@ -460,6 +557,8 @@ pub struct ExposeRow {
     pub name: String,
     pub local_addr: String,
     pub shared_secret: String,
+    /// Groups this service is visible to; empty = the only joined group.
+    pub groups: Vec<String>,
 }
 
 /// One `[[static]]` row.
@@ -469,6 +568,8 @@ pub struct StaticRow {
     pub root_dir: PathBuf,
     pub allow_directory_listing: bool,
     pub shared_secret: String,
+    /// Groups this service is visible to; empty = the only joined group.
+    pub groups: Vec<String>,
 }
 
 /// One `[[ssh]]` row (provider side).
@@ -479,6 +580,8 @@ pub struct SshRow {
     pub shared_secret: String,
     pub user: Option<String>,
     pub keepalive_secs: Option<u64>,
+    /// Groups this service is visible to; empty = the only joined group.
+    pub groups: Vec<String>,
 }
 
 /// One `[[consume]]` row.
@@ -487,6 +590,8 @@ pub struct ConsumeRow {
     pub name: String,
     pub local_bind: String,
     pub shared_secret: String,
+    /// Group to resolve the provider in; `None` = the only joined group.
+    pub group: Option<String>,
 }
 
 /// One `[[ssh_forward]]` row (consumer side).
@@ -497,6 +602,8 @@ pub struct SshForwardRow {
     pub shared_secret: String,
     pub user: Option<String>,
     pub keepalive_secs: Option<u64>,
+    /// Group to resolve the provider in; `None` = the only joined group.
+    pub group: Option<String>,
 }
 
 /// The test seam's sink: every [`BuiltTables`] the engine thread built, in order.
@@ -519,6 +626,10 @@ pub struct BuiltTables {
     pub ssh: Vec<String>,
     pub consume: Vec<String>,
     pub ssh_forward: Vec<String>,
+    /// Joined group names (never credentials).
+    pub groups: Vec<String>,
+    /// Whether an entitlement token was supplied. Never the token itself.
+    pub has_auth_token: bool,
     /// Whether `RootConfig::validate()` accepted it.
     pub validated: bool,
     /// Why it was rejected, when it was.
@@ -592,13 +703,24 @@ impl Link {
 /// What the UI thread asks the serve thread to do. `Send`, no references.
 enum Job {
     /// Start the engine with `config`.
-    Start { job: u64, config: EngineConfig },
+    Start {
+        job: u64,
+        config: EngineConfig,
+    },
     /// Stop whatever is running, then start with `config`.
-    Apply { job: u64, config: EngineConfig },
-    Stop { job: u64 },
+    Apply {
+        job: u64,
+        config: EngineConfig,
+    },
+    Stop {
+        job: u64,
+    },
     /// Decode a pairing payload, pasted or in an image, and answer with [`EngineEvent::Paired`].
     /// Independent of [`Job::Start`]: pairing needs no engine and no control plane to decode.
-    Pair { job: u64, input: PairInput },
+    Pair {
+        job: u64,
+        input: PairInput,
+    },
 }
 
 impl Job {
@@ -606,7 +728,10 @@ impl Job {
     /// what makes [`Engine::wait_settled`] mean "that job is done" rather than "the phase moved".
     fn id(&self) -> u64 {
         match *self {
-            Job::Start { job, .. } | Job::Apply { job, .. } | Job::Stop { job } | Job::Pair { job, .. } => job,
+            Job::Start { job, .. }
+            | Job::Apply { job, .. }
+            | Job::Stop { job }
+            | Job::Pair { job, .. } => job,
         }
     }
 }
@@ -854,7 +979,12 @@ impl Engine {
                 self.status = status;
                 changed
             }
-            EngineEvent::Consumer { key, phase, transport, local_port } => {
+            EngineEvent::Consumer {
+                key,
+                phase,
+                transport,
+                local_port,
+            } => {
                 let row = self.status.consumers.entry(key.service).or_default();
                 let changed = row.phase != phase || row.transport != transport;
                 row.phase = phase;
@@ -931,7 +1061,12 @@ impl Engine {
             ControlFlow::Continue(())
         });
         if served.is_ok() {
-            self.link = Some(Link { jobs, inbox, waker, spy });
+            self.link = Some(Link {
+                jobs,
+                inbox,
+                waker,
+                spy,
+            });
         }
     }
 }
@@ -992,7 +1127,10 @@ impl Worker {
         }
         // From here on `meshly-core`'s own lines land in the inbox, before the first phase event.
         if let Err(reason) = logs::begin(&self.inbox, &self.waker) {
-            self.log(LogLevel::Warn, format!("logs are not being captured: {reason}"));
+            self.log(
+                LogLevel::Warn,
+                format!("logs are not being captured: {reason}"),
+            );
         }
         self.emit(EngineEvent::Phase(Phase::Starting));
         self.control = config.control.is_some();
@@ -1012,7 +1150,10 @@ impl Worker {
         // validate. `Apply` is a request to bring tunnels up, so it builds the tables and says
         // why it could not.
         if config.control.is_none() && !apply {
-            self.log(LogLevel::Info, "no control plane configured: nothing to dial".to_owned());
+            self.log(
+                LogLevel::Info,
+                "no control plane configured: nothing to dial".to_owned(),
+            );
             self.running = Some(Running::IdentityOnly);
             return;
         }
@@ -1029,6 +1170,10 @@ impl Worker {
             }
         };
         let mut built = BuiltTables::from_root(&root);
+        built.has_auth_token = config
+            .auth_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
         if apply {
             // An apply is a request to bring tunnels up, so the config has to be complete:
             // `validate()` is what says it is not (no control plane, no services, an empty
@@ -1053,7 +1198,10 @@ impl Worker {
         let Some(control) = config.control.clone() else {
             return;
         };
-        self.log(LogLevel::Info, format!("control plane: {}", control.server_node_id));
+        self.log(
+            LogLevel::Info,
+            format!("control plane: {}", control.server_node_id),
+        );
 
         if let Err(error) = self.ensure_runtime() {
             self.emit(EngineEvent::Phase(Phase::Failed(error)));
@@ -1081,12 +1229,24 @@ impl Worker {
         let cancel = core_client::CancellationToken::new();
         let token = cancel.clone();
         let _ = control;
+        let auth = match config.auth_token.as_deref().map(str::trim) {
+            Some(token) if !token.is_empty() => {
+                core_client::auth::AuthCredential::Bearer(token.to_owned())
+            }
+            _ => core_client::auth::AuthCredential::None,
+        };
         let driven = handle.spawn(async move {
             // `anyhow::Result` down to a `String` here: the UI shows the engine's message, and
             // this crate takes no dependency on `anyhow` for one type.
-            core_client::run(root, token, events).await.map_err(|error| format!("{error:#}"))
+            core_client::run_with_auth(root, auth, token, events)
+                .await
+                .map_err(|error| format!("{error:#}"))
         });
-        self.running = Some(Running::Tunnels { cancel, driven, pump });
+        self.running = Some(Running::Tunnels {
+            cancel,
+            driven,
+            pump,
+        });
     }
 
     /// A config the engine would not accept: nothing was started, and the UI keeps the rows so
@@ -1110,9 +1270,13 @@ impl Worker {
         let mut ending = EngineEvent::Phase(Phase::Stopped);
         match self.running.take() {
             None | Some(Running::IdentityOnly) => {}
-            Some(Running::Tunnels { cancel, driven, pump }) => {
-                        cancel.cancel();
-                        let outcome = match self.runtime.as_ref() {
+            Some(Running::Tunnels {
+                cancel,
+                driven,
+                pump,
+            }) => {
+                cancel.cancel();
+                let outcome = match self.runtime.as_ref() {
                     // Waits for `run` to abort and join its tasks and close the endpoint: the
                     // contract says nothing it started outlives that future.
                     Some(runtime) => {
@@ -1167,7 +1331,10 @@ impl Worker {
     /// message`). Not through `tracing`: these are the engine's own account of what it did, and
     /// they must appear even when `RUST_LOG` silences everything.
     fn log(&self, level: LogLevel, line: String) {
-        self.emit(EngineEvent::Log { level, line: format!("meshly_engine: {line}") });
+        self.emit(EngineEvent::Log {
+            level,
+            line: format!("meshly_engine: {line}"),
+        });
     }
 }
 
@@ -1176,7 +1343,12 @@ impl Drop for Worker {
         // The sink points at this worker's inbox; the next start re-points it. Doing this first
         // means a line logged mid-teardown is dropped rather than queued for nobody.
         logs::end();
-        let Some(Running::Tunnels { cancel, driven, pump }) = self.running.take() else {
+        let Some(Running::Tunnels {
+            cancel,
+            driven,
+            pump,
+        }) = self.running.take()
+        else {
             return;
         };
         cancel.cancel();
@@ -1206,10 +1378,16 @@ fn deliver(inbox: &Mutex<Vec<EngineEvent>>, waker: &Mutex<Option<Waker>>, event:
 fn idle_status(control: bool) -> EngineStatus {
     EngineStatus {
         control: ControlStatus {
-            phase: if control { ControlPhase::Unregistered } else { ControlPhase::NotConfigured },
+            phase: if control {
+                ControlPhase::Unregistered
+            } else {
+                ControlPhase::NotConfigured
+            },
             ..ControlStatus::default()
         },
         consumers: BTreeMap::new(),
+        groups: BTreeMap::new(),
+        auth: AuthStatus::default(),
     }
 }
 
@@ -1228,16 +1406,54 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
             identity_path: config.identity_path.clone(),
             ..core_config::CommonConfig::default()
         },
-        server_node_id: config.control.as_ref().map(|control| control.server_node_id.clone()),
-        group_token: config.control.as_ref().map(|control| control.group_token.clone()),
+        server_node_id: config
+            .control
+            .as_ref()
+            .map(|control| control.server_node_id.clone()),
         ..core_config::RootConfig::default()
     };
+
+    if config.groups.is_empty() {
+        root.group_token = config
+            .control
+            .as_ref()
+            .map(|control| control.group_token.clone());
+    } else {
+        // `meshly-core`'s `[[join]]` carries passwords only. A legacy token is
+        // a single global scope: one token group may use it, mixed/multiple
+        // token groups cannot be represented and are rejected loudly.
+        let mut join = Vec::new();
+        let mut legacy_token: Option<String> = None;
+        for group in &config.groups {
+            match &group.credential {
+                GroupCredential::Password(password) => join.push(core_config::JoinGroupConfig {
+                    name: group.name.clone(),
+                    password: password.clone(),
+                }),
+                GroupCredential::Token(token) => {
+                    if legacy_token.is_some() {
+                        return Err(
+                            "only one legacy token group can be joined at a time".to_owned()
+                        );
+                    }
+                    legacy_token = Some(token.clone());
+                }
+            }
+        }
+        if legacy_token.is_some() && !join.is_empty() {
+            return Err("a legacy token group cannot be combined with password groups".to_owned());
+        }
+        root.group_token = legacy_token;
+        root.join = join;
+    }
 
     for row in &services.expose {
         root.expose.push(core_config::ExposeConfig {
             name: row.name.clone(),
             local_addr: addr("expose", &row.name, &row.local_addr)?,
-            shared_secret: row.shared_secret.clone(),
+            shared_secret: secret(&row.shared_secret),
+            groups: row.groups.clone(),
+            uuid: None,
         });
     }
     for row in &services.statics {
@@ -1245,35 +1461,46 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
             name: row.name.clone(),
             root_dir: row.root_dir.clone(),
             allow_directory_listing: row.allow_directory_listing,
-            shared_secret: row.shared_secret.clone(),
+            shared_secret: secret(&row.shared_secret),
+            groups: row.groups.clone(),
+            uuid: None,
         });
     }
     for row in &services.ssh {
         root.ssh.push(core_config::SshExposeConfig {
             name: row.name.clone(),
             local_addr: addr("ssh", &row.name, &row.local_addr)?,
-            shared_secret: row.shared_secret.clone(),
+            shared_secret: secret(&row.shared_secret),
             keepalive_secs: row.keepalive_secs,
             user: row.user.clone(),
+            groups: row.groups.clone(),
         });
     }
     for row in &services.consume {
         root.consume.push(core_config::ConsumeConfig {
             name: row.name.clone(),
             local_bind: addr("consume", &row.name, &row.local_bind)?,
-            shared_secret: row.shared_secret.clone(),
+            shared_secret: secret(&row.shared_secret),
+            group: row.group.clone(),
         });
     }
     for row in &services.ssh_forward {
         root.ssh_forward.push(core_config::SshForwardConfig {
             name: row.name.clone(),
             local_bind: addr("ssh_forward", &row.name, &row.local_bind)?,
-            shared_secret: row.shared_secret.clone(),
+            shared_secret: secret(&row.shared_secret),
             keepalive_secs: row.keepalive_secs,
             user: row.user.clone(),
+            group: row.group.clone(),
         });
     }
     Ok(root)
+}
+
+/// An empty or whitespace-only service secret means "use the group data key".
+fn secret(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn addr(table: &str, name: &str, raw: &str) -> Result<std::net::SocketAddr, String> {
@@ -1288,18 +1515,34 @@ impl BuiltTables {
         BuiltTables {
             server_node_id: root.server_node_id.clone(),
             expose: root.expose.iter().map(|row| row.name.clone()).collect(),
-            static_services: root.static_services.iter().map(|row| row.name.clone()).collect(),
+            static_services: root
+                .static_services
+                .iter()
+                .map(|row| row.name.clone())
+                .collect(),
             ssh: root.ssh.iter().map(|row| row.name.clone()).collect(),
             consume: root.consume.iter().map(|row| row.name.clone()).collect(),
-            ssh_forward: root.ssh_forward.iter().map(|row| row.name.clone()).collect(),
+            ssh_forward: root
+                .ssh_forward
+                .iter()
+                .map(|row| row.name.clone())
+                .collect(),
+            groups: if root.join.is_empty() {
+                root.group_token
+                    .iter()
+                    .map(|_| "default".to_owned())
+                    .collect()
+            } else {
+                root.join.iter().map(|group| group.name.clone()).collect()
+            },
+            has_auth_token: false,
             validated: false,
             error: None,
         }
     }
 }
 
-const NO_CONTROL_PLANE: &str =
-    "no control plane: add a server NodeID and group token under Preferences → Self-hosted control plane";
+const NO_CONTROL_PLANE: &str = "no control plane: add a server NodeID and group token under Preferences → Self-hosted control plane";
 
 // --- Translation from meshly-core --------------------------------------------------------------
 
@@ -1317,9 +1560,9 @@ fn translate(event: core_client::ClientEvent) -> Option<EngineEvent> {
 fn translate_phase(phase: core_client::ClientPhase) -> Option<Phase> {
     match phase {
         core_client::ClientPhase::Starting => Some(Phase::Starting),
-        core_client::ClientPhase::EndpointBound { node_id } => {
-            Some(Phase::Running { node_id: NodeId::new(node_id) })
-        }
+        core_client::ClientPhase::EndpointBound { node_id } => Some(Phase::Running {
+            node_id: NodeId::new(node_id),
+        }),
         core_client::ClientPhase::Registered => None,
         core_client::ClientPhase::Stopping => Some(Phase::Stopping),
         core_client::ClientPhase::Stopped => Some(Phase::Stopped),
@@ -1352,6 +1595,45 @@ fn translate_status(status: core_client::RuntimeSnapshot) -> EngineStatus {
                 (name, row)
             })
             .collect(),
+        groups: status
+            .groups
+            .into_iter()
+            .map(|(name, group)| {
+                let group = GroupStatus {
+                    kind: group.kind,
+                    scope_key_prefix: group.scope_key_prefix,
+                    control_phase: translate_control(group.control.state),
+                    last_error: group.control.last_error,
+                    peers: group
+                        .peers
+                        .into_iter()
+                        .map(|peer| DiscoveredPeer {
+                            node_id: peer.node_id,
+                            label: (!peer.label.is_empty()).then_some(peer.label),
+                            services: peer
+                                .services
+                                .into_iter()
+                                .map(|service| DiscoveredService {
+                                    name: service.name,
+                                    kind: (!service.kind.is_empty()).then_some(service.kind),
+                                    requires_service_secret: service.requires_service_secret,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                };
+                (name, group)
+            })
+            .collect(),
+        auth: AuthStatus {
+            signed_in: status.auth.signed_in,
+            source: status.auth.source,
+            user_id: status.auth.user_id,
+            plan: status.auth.plan,
+            scopes: status.auth.scopes,
+            expires_at: status.auth.expires_at,
+            warning: status.auth.warning,
+        },
     }
 }
 
@@ -1397,7 +1679,10 @@ mod tests {
         dir.join("identity.key")
     }
 
-    fn snapshot(state: core_client::ControlState, mode: Option<&str>) -> core_client::RuntimeSnapshot {
+    fn snapshot(
+        state: core_client::ControlState,
+        mode: Option<&str>,
+    ) -> core_client::RuntimeSnapshot {
         let mut consumers = BTreeMap::new();
         consumers.insert(
             "web".to_owned(),
@@ -1418,6 +1703,7 @@ mod tests {
                 ..core_client::ControlStatus::default()
             },
             consumers,
+            ..core_client::RuntimeSnapshot::default()
         }
     }
 
@@ -1433,7 +1719,9 @@ mod tests {
     #[test]
     fn a_running_phase_carries_the_node_id_the_overview_shows() {
         let mut engine = Engine::new();
-        engine.apply(EngineEvent::Phase(Phase::Running { node_id: NodeId::new("meshly-node") }));
+        engine.apply(EngineEvent::Phase(Phase::Running {
+            node_id: NodeId::new("meshly-node"),
+        }));
         assert_eq!(engine.node_id().map(NodeId::as_str), Some("meshly-node"));
         assert!(engine.is_running());
     }
@@ -1441,7 +1729,9 @@ mod tests {
     #[test]
     fn the_node_id_survives_a_stop() {
         let mut engine = Engine::new();
-        engine.apply(EngineEvent::Phase(Phase::Running { node_id: NodeId::new("meshly-node") }));
+        engine.apply(EngineEvent::Phase(Phase::Running {
+            node_id: NodeId::new("meshly-node"),
+        }));
         engine.apply(EngineEvent::Phase(Phase::Stopped));
         assert_eq!(engine.phase(), &Phase::Stopped);
         assert_eq!(
@@ -1462,7 +1752,10 @@ mod tests {
 
     #[test]
     fn a_snapshot_becomes_the_whole_status() {
-        let status = translate_status(snapshot(core_client::ControlState::Registering, Some("relay")));
+        let status = translate_status(snapshot(
+            core_client::ControlState::Registering,
+            Some("relay"),
+        ));
         assert_eq!(status.control.phase, ControlPhase::Registering);
         assert_eq!(status.control.last_registered_at_ms, Some(7));
         let web = &status.consumers["web"];
@@ -1477,20 +1770,48 @@ mod tests {
     #[test]
     fn every_control_state_and_mode_translates() {
         for (state, phase) in [
-            (core_client::ControlState::Unregistered, ControlPhase::Unregistered),
-            (core_client::ControlState::Registering, ControlPhase::Registering),
-            (core_client::ControlState::Registered, ControlPhase::Registered),
-            (core_client::ControlState::Reconnecting, ControlPhase::Reconnecting),
+            (
+                core_client::ControlState::Unregistered,
+                ControlPhase::Unregistered,
+            ),
+            (
+                core_client::ControlState::Registering,
+                ControlPhase::Registering,
+            ),
+            (
+                core_client::ControlState::Registered,
+                ControlPhase::Registered,
+            ),
+            (
+                core_client::ControlState::Reconnecting,
+                ControlPhase::Reconnecting,
+            ),
         ] {
             assert_eq!(translate_control(state), phase);
         }
-        assert_eq!(translate_consumer(core_client::ConsumerState::Idle), ConsumerPhase::Idle);
-        assert_eq!(translate_consumer(core_client::ConsumerState::Dialing), ConsumerPhase::Dialing);
-        assert_eq!(translate_consumer(core_client::ConsumerState::Live), ConsumerPhase::Live);
-        assert_eq!(translate_consumer(core_client::ConsumerState::Failed), ConsumerPhase::Failed);
+        assert_eq!(
+            translate_consumer(core_client::ConsumerState::Idle),
+            ConsumerPhase::Idle
+        );
+        assert_eq!(
+            translate_consumer(core_client::ConsumerState::Dialing),
+            ConsumerPhase::Dialing
+        );
+        assert_eq!(
+            translate_consumer(core_client::ConsumerState::Live),
+            ConsumerPhase::Live
+        );
+        assert_eq!(
+            translate_consumer(core_client::ConsumerState::Failed),
+            ConsumerPhase::Failed
+        );
         assert_eq!(transport("direct"), Some(Transport::Direct));
         assert_eq!(transport("relay"), Some(Transport::Relay));
-        assert_eq!(transport(""), None, "an unknown path is unknown, not direct");
+        assert_eq!(
+            transport(""),
+            None,
+            "an unknown path is unknown, not direct"
+        );
     }
 
     #[test]
@@ -1505,8 +1826,12 @@ mod tests {
     fn registered_is_a_status_change_not_a_phase() {
         assert_eq!(translate_phase(core_client::ClientPhase::Registered), None);
         assert_eq!(
-            translate_phase(core_client::ClientPhase::EndpointBound { node_id: "n".to_owned() }),
-            Some(Phase::Running { node_id: NodeId::new("n") })
+            translate_phase(core_client::ClientPhase::EndpointBound {
+                node_id: "n".to_owned()
+            }),
+            Some(Phase::Running {
+                node_id: NodeId::new("n")
+            })
         );
     }
 
@@ -1520,7 +1845,10 @@ mod tests {
         assert_eq!(engine.status().consumers.len(), 1);
         engine.apply(EngineEvent::Status(idle_status(false)));
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
-        assert!(engine.status().consumers.is_empty(), "a stopped engine has no rows");
+        assert!(
+            engine.status().consumers.is_empty(),
+            "a stopped engine has no rows"
+        );
     }
 
     #[test]
@@ -1553,18 +1881,35 @@ mod tests {
         let expected = node_id(Some(&identity)).expect("node id");
 
         let mut engine = Engine::new();
-        engine.configure(EngineConfig { identity_path: Some(identity.clone()), ..EngineConfig::default() });
+        engine.configure(EngineConfig {
+            identity_path: Some(identity.clone()),
+            ..EngineConfig::default()
+        });
         engine.start();
-        assert_eq!(engine.phase(), &Phase::Starting, "the UI reacts before the thread answers");
-        assert!(engine.wait_settled(Duration::from_secs(10)), "the engine settles");
+        assert_eq!(
+            engine.phase(),
+            &Phase::Starting,
+            "the UI reacts before the thread answers"
+        );
+        assert!(
+            engine.wait_settled(Duration::from_secs(10)),
+            "the engine settles"
+        );
 
-        assert_eq!(engine.node_id().map(NodeId::as_str), Some(expected.as_str()));
+        assert_eq!(
+            engine.node_id().map(NodeId::as_str),
+            Some(expected.as_str())
+        );
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
         assert!(engine.is_running());
 
         // The log pane's source: the engine's own lines arrive as events, whether or not anything
         // installed the tracing subscriber (another test may have taken it).
-        let lines: Vec<String> = engine.take_logs().into_iter().map(|(_, line)| line).collect();
+        let lines: Vec<String> = engine
+            .take_logs()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
         assert!(
             lines.contains(&format!("meshly_engine: identity loaded: {expected}")),
             "the identity read is logged: {lines:?}"
@@ -1573,9 +1918,16 @@ mod tests {
         engine.stop();
         assert!(engine.wait_settled(Duration::from_secs(10)));
         assert_eq!(engine.phase(), &Phase::Stopped);
-        assert_eq!(engine.node_id().map(NodeId::as_str), Some(expected.as_str()));
+        assert_eq!(
+            engine.node_id().map(NodeId::as_str),
+            Some(expected.as_str())
+        );
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
-        let lines: Vec<String> = engine.take_logs().into_iter().map(|(_, line)| line).collect();
+        let lines: Vec<String> = engine
+            .take_logs()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
         assert!(
             lines.contains(&"meshly_engine: engine stopped".to_owned()),
             "the stop is logged: {lines:?}"
@@ -1595,12 +1947,18 @@ mod tests {
         let identity = temp_identity("tunnels");
         let expected = node_id(Some(&identity)).expect("node id");
         let server = node_id(Some(&temp_identity("absent-server"))).expect("server node id");
-        assert_ne!(server, expected, "the control plane must not be this host itself");
+        assert_ne!(
+            server, expected,
+            "the control plane must not be this host itself"
+        );
 
         let mut engine = Engine::new();
         engine.configure(EngineConfig {
             identity_path: Some(identity),
-            control: Some(ControlPlane { server_node_id: server, group_token: "test-group-token".to_owned() }),
+            control: Some(ControlPlane {
+                server_node_id: server,
+                group_token: "test-group-token".to_owned(),
+            }),
             ..EngineConfig::default()
         });
         engine.start();
@@ -1620,11 +1978,23 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(engine.node_id().map(NodeId::as_str), Some(expected.as_str()));
+        assert_eq!(
+            engine.node_id().map(NodeId::as_str),
+            Some(expected.as_str())
+        );
 
         engine.stop();
-        assert!(engine.wait_settled(Duration::from_secs(30)), "stop joins run: {:?}", engine);
-        assert_eq!(engine.phase(), &Phase::Stopped, "a clean stop, not a failure: {:?}", engine);
+        assert!(
+            engine.wait_settled(Duration::from_secs(30)),
+            "stop joins run: {:?}",
+            engine
+        );
+        assert_eq!(
+            engine.phase(),
+            &Phase::Stopped,
+            "a clean stop, not a failure: {:?}",
+            engine
+        );
         assert_eq!(engine.status().control.phase, ControlPhase::Unregistered);
     }
 
@@ -1636,12 +2006,14 @@ mod tests {
                 name: "tcp".to_owned(),
                 local_addr: "127.0.0.1:8080".to_owned(),
                 shared_secret: "s3cret".to_owned(),
+                groups: Vec::new(),
             }],
             statics: vec![StaticRow {
                 name: "files".to_owned(),
                 root_dir: std::env::temp_dir(),
                 allow_directory_listing: true,
                 shared_secret: "s3cret".to_owned(),
+                groups: Vec::new(),
             }],
             ssh: vec![SshRow {
                 name: "shell".to_owned(),
@@ -1649,11 +2021,13 @@ mod tests {
                 shared_secret: "s3cret".to_owned(),
                 user: Some("ubuntu".to_owned()),
                 keepalive_secs: Some(15),
+                groups: Vec::new(),
             }],
             consume: vec![ConsumeRow {
                 name: "web".to_owned(),
                 local_bind: "127.0.0.1:0".to_owned(),
                 shared_secret: "s3cret".to_owned(),
+                group: None,
             }],
             ssh_forward: vec![SshForwardRow {
                 name: "peer-shell".to_owned(),
@@ -1661,6 +2035,7 @@ mod tests {
                 shared_secret: "s3cret".to_owned(),
                 user: Some("root".to_owned()),
                 keepalive_secs: None,
+                group: None,
             }],
         }
     }
@@ -1672,8 +2047,165 @@ mod tests {
                 server_node_id: "b".repeat(64),
                 group_token: "group".to_owned(),
             }),
+            groups: Vec::new(),
+            auth_token: None,
             services,
         }
+    }
+
+    #[test]
+    fn a_multi_group_config_builds_with_an_empty_shared_secret() {
+        let config = EngineConfig {
+            identity_path: None,
+            control: Some(ControlPlane {
+                server_node_id: "b".repeat(64),
+                group_token: String::new(),
+            }),
+            groups: vec![JoinedGroup {
+                name: "homelab".to_owned(),
+                credential: GroupCredential::Password("pw".to_owned()),
+            }],
+            auth_token: None,
+            services: Services {
+                expose: vec![ExposeRow {
+                    name: "web".to_owned(),
+                    local_addr: "127.0.0.1:8080".to_owned(),
+                    shared_secret: "  ".to_owned(),
+                    groups: Vec::new(),
+                }],
+                ..Services::default()
+            },
+        };
+        let root = root_config(&config).expect("multi-group build");
+        assert_eq!(root.join.len(), 1);
+        assert_eq!(root.join[0].name, "homelab");
+        assert_eq!(root.join[0].password, "pw");
+        assert!(
+            root.group_token.is_none(),
+            "groups replace the legacy token"
+        );
+        assert_eq!(
+            root.expose[0].shared_secret, None,
+            "empty means the group data key"
+        );
+        root.validate()
+            .expect("a password group makes an empty secret valid");
+        let built = BuiltTables::from_root(&root);
+        assert_eq!(built.groups, ["homelab"]);
+        assert!(!built.has_auth_token);
+    }
+
+    #[test]
+    fn a_legacy_token_group_uses_the_single_token_slot() {
+        let config = EngineConfig {
+            control: Some(ControlPlane {
+                server_node_id: "b".repeat(64),
+                group_token: String::new(),
+            }),
+            groups: vec![JoinedGroup {
+                name: "old".to_owned(),
+                credential: GroupCredential::Token("legacy-token".to_owned()),
+            }],
+            ..EngineConfig::default()
+        };
+        let root = root_config(&config).expect("legacy token build");
+        assert_eq!(root.group_token.as_deref(), Some("legacy-token"));
+        assert!(root.join.is_empty());
+
+        let mixed = EngineConfig {
+            groups: vec![
+                JoinedGroup {
+                    name: "old".to_owned(),
+                    credential: GroupCredential::Token("legacy-token".to_owned()),
+                },
+                JoinedGroup {
+                    name: "home".to_owned(),
+                    credential: GroupCredential::Password("pw".to_owned()),
+                },
+            ],
+            ..config
+        };
+        assert!(
+            root_config(&mixed).is_err(),
+            "a legacy token cannot be mixed with password groups"
+        );
+    }
+
+    #[test]
+    fn group_and_auth_status_translate_faithfully() {
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            "homelab".to_owned(),
+            core_client::GroupStatus {
+                name: "homelab".to_owned(),
+                kind: "derived".to_owned(),
+                scope_key_prefix: "g1:01234567".to_owned(),
+                control: core_client::ControlStatus {
+                    state: core_client::ControlState::Registered,
+                    ..core_client::ControlStatus::default()
+                },
+                peers: vec![core_client::PeerStatus {
+                    node_id: "ab".repeat(32),
+                    label: "box".to_owned(),
+                    services: vec![core_client::PeerServiceStatus {
+                        name: "web".to_owned(),
+                        kind: "tcp".to_owned(),
+                        requires_service_secret: true,
+                    }],
+                }],
+            },
+        );
+        let snapshot = core_client::RuntimeSnapshot {
+            groups,
+            auth: core_client::status::AuthStatus {
+                signed_in: true,
+                source: Some("file".to_owned()),
+                user_id: Some("user-1".to_owned()),
+                plan: Some("pro".to_owned()),
+                scopes: vec!["meshly.core.relay".to_owned()],
+                expires_at: Some(123),
+                warning: Some("soon".to_owned()),
+            },
+            ..core_client::RuntimeSnapshot::default()
+        };
+        let status = translate_status(snapshot);
+        let group = &status.groups["homelab"];
+        assert_eq!(group.control_phase, ControlPhase::Registered);
+        assert_eq!(group.scope_key_prefix, "g1:01234567");
+        assert_eq!(group.peers[0].label.as_deref(), Some("box"));
+        assert_eq!(group.peers[0].services[0].name, "web");
+        assert!(group.peers[0].services[0].requires_service_secret);
+        assert!(status.auth.signed_in);
+        assert_eq!(status.auth.plan.as_deref(), Some("pro"));
+        assert_eq!(status.auth.scopes, ["meshly.core.relay"]);
+        assert_eq!(status.auth.warning.as_deref(), Some("soon"));
+    }
+
+    #[test]
+    fn engine_config_and_group_credentials_redact_their_secrets() {
+        let config = EngineConfig {
+            control: Some(ControlPlane {
+                server_node_id: "b".repeat(64),
+                group_token: "legacy-token-secret".to_owned(),
+            }),
+            groups: vec![JoinedGroup {
+                name: "homelab".to_owned(),
+                credential: GroupCredential::Password("password-secret".to_owned()),
+            }],
+            auth_token: Some("entitlement-secret".to_owned()),
+            ..EngineConfig::default()
+        };
+        let debug = format!("{config:?}");
+        for secret in [
+            "legacy-token-secret",
+            "password-secret",
+            "entitlement-secret",
+        ] {
+            assert!(!debug.contains(secret), "{secret} leaked: {debug}");
+        }
+        assert!(debug.contains("homelab"));
+        let credential = format!("{:?}", config.groups[0].credential);
+        assert!(!credential.contains("password-secret"));
     }
 
     #[test]
@@ -1703,11 +2235,15 @@ mod tests {
                 shared_secret: "s3cret".to_owned(),
                 user: None,
                 keepalive_secs: None,
+                group: None,
             }],
             ..Services::default()
         };
         let root = root_config(&config_with(services)).expect("build");
-        assert!(root.consume.is_empty(), "a kind = ssh row must not land in [[consume]]");
+        assert!(
+            root.consume.is_empty(),
+            "a kind = ssh row must not land in [[consume]]"
+        );
         assert_eq!(root.ssh_forward.len(), 1);
     }
 
@@ -1718,10 +2254,12 @@ mod tests {
                 name: "web".to_owned(),
                 local_bind: "localhost".to_owned(),
                 shared_secret: "s3cret".to_owned(),
+                group: None,
             }],
             ..Services::default()
         };
-        let error = root_config(&config_with(services)).expect_err("an address without a port is refused");
+        let error =
+            root_config(&config_with(services)).expect_err("an address without a port is refused");
         assert!(error.contains("consume"), "{error}");
         assert!(error.contains("web"), "{error}");
     }
@@ -1730,7 +2268,9 @@ mod tests {
     fn validation_surfaces_the_engines_own_message() {
         // No control plane and no services at all: M1's config, which M2 now refuses to start.
         let root = root_config(&EngineConfig::default()).expect("build");
-        let error = root.validate().expect_err("a config with no services is invalid");
+        let error = root
+            .validate()
+            .expect_err("a config with no services is invalid");
         assert!(format!("{error}").contains("[[expose]]"), "{error}");
 
         // An empty secret is refused too, loudly.
@@ -1739,6 +2279,7 @@ mod tests {
                 name: "web".to_owned(),
                 local_bind: "127.0.0.1:0".to_owned(),
                 shared_secret: String::new(),
+                group: None,
             }],
             ..Services::default()
         };
@@ -1751,6 +2292,7 @@ mod tests {
                 name: "web".to_owned(),
                 local_bind: "127.0.0.1:0".to_owned(),
                 shared_secret: "s3cret".to_owned(),
+                group: None,
             }],
             ssh_forward: vec![SshForwardRow {
                 name: "web".to_owned(),
@@ -1758,12 +2300,18 @@ mod tests {
                 shared_secret: "s3cret".to_owned(),
                 user: None,
                 keepalive_secs: None,
+                group: None,
             }],
             ..Services::default()
         };
         let root = root_config(&config_with(services)).expect("build");
-        let error = root.validate().expect_err("a duplicate service name is refused");
-        assert!(format!("{error}").contains("duplicate service name"), "{error}");
+        let error = root
+            .validate()
+            .expect_err("a duplicate service name is refused");
+        assert!(
+            format!("{error}").contains("duplicate service name"),
+            "{error}"
+        );
     }
 
     /// The seam the app test reads: applying records exactly the tables the engine built, and an
@@ -1776,6 +2324,8 @@ mod tests {
         engine.spy(Arc::clone(&sink));
         engine.configure(EngineConfig {
             identity_path: Some(identity),
+            groups: Vec::new(),
+            auth_token: None,
             ..EngineConfig::default()
         });
 
@@ -1783,7 +2333,11 @@ mod tests {
         engine.apply_services(tables());
         assert!(engine.wait_settled(Duration::from_secs(10)));
         assert_eq!(engine.phase(), &Phase::Stopped);
-        assert!(engine.config_error().is_some_and(|message| message.contains("control plane")));
+        assert!(
+            engine
+                .config_error()
+                .is_some_and(|message| message.contains("control plane"))
+        );
         {
             let recorded = sink.lock().expect("spy");
             assert_eq!(recorded.len(), 1);
@@ -1796,9 +2350,12 @@ mod tests {
         engine.configure(EngineConfig {
             identity_path: engine.config().identity_path.clone(),
             control: Some(ControlPlane {
-                server_node_id: node_id(Some(&temp_identity("apply-server"))).expect("server node id"),
+                server_node_id: node_id(Some(&temp_identity("apply-server")))
+                    .expect("server node id"),
                 group_token: "group".to_owned(),
             }),
+            groups: Vec::new(),
+            auth_token: None,
             services: Services {
                 // Keep the test hermetic: one consumer row, no static root to check.
                 statics: Vec::new(),
@@ -1809,7 +2366,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         while sink.lock().map(|recorded| recorded.len()).unwrap_or(0) < 2 {
             engine.poll();
-            assert!(Instant::now() < deadline, "the apply never built a config: {:?}", engine);
+            assert!(
+                Instant::now() < deadline,
+                "the apply never built a config: {:?}",
+                engine
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         {
@@ -1880,7 +2441,9 @@ mod tests {
     #[test]
     fn a_pasted_payload_decodes_into_a_consumer_row() {
         let mut engine = Engine::new();
-        engine.send(Command::PairText { payload: sample().encode().expect("encode") });
+        engine.send(Command::PairText {
+            payload: sample().encode().expect("encode"),
+        });
         assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
     }
 
@@ -1889,7 +2452,9 @@ mod tests {
     #[test]
     fn an_image_decodes_to_the_same_row_as_the_text() {
         let mut engine = Engine::new();
-        engine.send(Command::PairImage { png: png(&sample()) });
+        engine.send(Command::PairImage {
+            png: png(&sample()),
+        });
         assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
     }
 
@@ -1897,7 +2462,8 @@ mod tests {
     /// path that cannot be read says so instead of failing silently.
     #[test]
     fn a_picked_file_is_read_on_the_engine_thread() {
-        let path = std::env::temp_dir().join(format!("meshly-engine-pair-{}.png", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("meshly-engine-pair-{}.png", std::process::id()));
         std::fs::write(&path, png(&sample())).expect("write the QR");
 
         let mut engine = Engine::new();
@@ -1905,10 +2471,15 @@ mod tests {
         assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
 
         let missing = path.with_extension("missing.png");
-        engine.send(Command::PairFile { path: missing.clone() });
+        engine.send(Command::PairFile {
+            path: missing.clone(),
+        });
         match wait_paired(&mut engine) {
             PairOutcome::Failed(message) => {
-                assert!(message.contains(&missing.display().to_string()), "{message}")
+                assert!(
+                    message.contains(&missing.display().to_string()),
+                    "{message}"
+                )
             }
             other => panic!("a missing file must fail: {other:?}"),
         }
@@ -1930,10 +2501,15 @@ mod tests {
         .expect("a legal payload");
 
         let mut engine = Engine::new();
-        engine.send(Command::PairText { payload: payload.encode().expect("encode") });
+        engine.send(Command::PairText {
+            payload: payload.encode().expect("encode"),
+        });
         match wait_paired(&mut engine) {
             PairOutcome::Entry(row) => {
-                assert!(row.dsh, "the app needs to know not to offer a session window");
+                assert!(
+                    row.dsh,
+                    "the app needs to know not to offer a session window"
+                );
                 assert_eq!(row.service, DSH_SERVICE);
                 assert_eq!(row.bind, None, "the payload suggested no address");
             }
@@ -1946,13 +2522,17 @@ mod tests {
     #[test]
     fn a_payload_that_is_not_one_says_why() {
         let mut engine = Engine::new();
-        engine.send(Command::PairText { payload: "hello".to_owned() });
+        engine.send(Command::PairText {
+            payload: "hello".to_owned(),
+        });
         match wait_paired(&mut engine) {
             PairOutcome::Failed(message) => assert!(message.contains("meshly1."), "{message}"),
             other => panic!("a stray string is not a payload: {other:?}"),
         }
 
-        engine.send(Command::PairImage { png: b"not a png".to_vec() });
+        engine.send(Command::PairImage {
+            png: b"not a png".to_vec(),
+        });
         match wait_paired(&mut engine) {
             PairOutcome::Failed(message) => assert!(!message.is_empty(), "the codec's message"),
             other => panic!("bytes that are not an image are not a payload: {other:?}"),

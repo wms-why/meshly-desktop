@@ -60,7 +60,9 @@ pub struct Endpoint {
 
 impl Default for Endpoint {
     fn default() -> Self {
-        Endpoint { base: "https://meshly.link".into() }
+        Endpoint {
+            base: "https://meshly.link".into(),
+        }
     }
 }
 
@@ -83,7 +85,9 @@ impl fmt::Display for EndpointError {
             EndpointError::Empty => f.write_str("the address is empty"),
             EndpointError::MissingHost => f.write_str("the address has no host"),
             EndpointError::Scheme => f.write_str("the address must start with http:// or https://"),
-            EndpointError::NotAnOrigin => f.write_str("the address must not carry a query or a fragment"),
+            EndpointError::NotAnOrigin => {
+                f.write_str("the address must not carry a query or a fragment")
+            }
         }
     }
 }
@@ -158,7 +162,11 @@ pub struct Account {
 impl Account {
     /// What an account row says: the name when there is one, else the address.
     pub fn label(&self) -> &str {
-        if self.name.is_empty() { &self.email } else { &self.name }
+        if self.name.is_empty() {
+            &self.email
+        } else {
+            &self.name
+        }
     }
 }
 
@@ -217,6 +225,40 @@ pub struct ServiceRow {
     pub target_node_id: String,
     /// When the grant stops being valid, as the API sent it. `None` is "no expiry".
     pub expires_at: Option<String>,
+}
+
+/// One cloud group the signed-in account belongs to (`GET /api/groups`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupRow {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    /// Redacted scope-key prefix, e.g. `g1:012345678` — never the full key.
+    pub scope_key_prefix: String,
+    pub device_count: u64,
+    pub created_at: i64,
+}
+
+/// A minted P6 entitlement token. `Debug` redacts the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Entitlement {
+    pub token: String,
+    pub expires_at: i64,
+    pub node_id: String,
+    pub plan: String,
+    pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for Entitlement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entitlement")
+            .field("token", &"\u{2026}")
+            .field("expires_at", &self.expires_at)
+            .field("node_id", &self.node_id)
+            .field("plan", &self.plan)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 /// One registered device, as `/api/me/devices` returns it.
@@ -281,6 +323,8 @@ pub enum Command {
     Refresh,
     /// `POST /api/devices/register` with this Host's NodeID.
     Register { name: String, node_id: String },
+    /// `POST /api/mesh/token` for the local NodeID.
+    MintToken { node_id: String },
 }
 
 /// What the net thread reports. The app drains these in `poll`; each is also applied to the cached
@@ -296,6 +340,10 @@ pub enum Event {
     Services(Vec<ServiceRow>),
     /// `/api/me/devices`, in full.
     Devices(Vec<Device>),
+    /// `/api/groups`, in full. Older web deployments answer 404 and this is empty.
+    Groups(Vec<GroupRow>),
+    /// A minted entitlement token, or `None` when cleared/signing is unconfigured.
+    Entitlement(Option<Entitlement>),
     /// A registration landed; the string is the new device's id.
     Registered(String),
     /// The handoff changed phase.
@@ -339,12 +387,16 @@ pub struct Client {
     sign_in: SignInPhase,
     services: Vec<ServiceRow>,
     devices: Vec<Device>,
+    groups: Vec<GroupRow>,
+    entitlement: Option<Entitlement>,
     /// The last registration's device id, until the UI says it showed it.
     registered: Option<String>,
     /// The last failure, cleared by the next success.
     error: Option<ApiError>,
     /// The jar export the app still has to persist. `Some(None)` means "forget it".
     cookie: Option<Option<String>>,
+    /// The entitlement token that changed since the last call. `Some(None)` means "clear it".
+    entitlement_update: Option<Option<String>>,
     link: Option<Link>,
     /// How the browser is opened. A test seam: nothing in `app` sets it.
     opener: browser::Opener,
@@ -376,9 +428,12 @@ impl Client {
             sign_in: SignInPhase::Idle,
             services: Vec::new(),
             devices: Vec::new(),
+            groups: Vec::new(),
+            entitlement: None,
             registered: None,
             error: None,
             cookie: None,
+            entitlement_update: None,
             link: None,
             opener: browser::Opener::default(),
         }
@@ -404,6 +459,14 @@ impl Client {
         &self.devices
     }
 
+    pub fn groups(&self) -> &[GroupRow] {
+        &self.groups
+    }
+
+    pub fn entitlement(&self) -> Option<&Entitlement> {
+        self.entitlement.as_ref()
+    }
+
     pub fn registered(&self) -> Option<&str> {
         self.registered.as_deref()
     }
@@ -420,6 +483,11 @@ impl Client {
     /// Takes the jar export the app has to persist, if the jar changed since the last call.
     pub fn take_cookie(&mut self) -> Option<Option<String>> {
         self.cookie.take()
+    }
+
+    /// The entitlement token that changed (or was cleared) since the last call.
+    pub fn take_entitlement_update(&mut self) -> Option<Option<String>> {
+        self.entitlement_update.take()
     }
 
     /// Attaches the waker `AppSpec::setup` hands the app, so a delivered event asks for a frame.
@@ -451,6 +519,8 @@ impl Client {
         self.session = Session::SignedOut;
         self.services.clear();
         self.devices.clear();
+        self.groups.clear();
+        self.entitlement = None;
         // A client that has never talked to the network holds no jar and no session, so there is
         // nothing to drop: the new endpoint is simply the one the first command will use. (The app
         // can only hold a persisted cookie if the thread ran — restoring it is the first thing a
@@ -490,7 +560,16 @@ impl Client {
     }
 
     pub fn register(&mut self, name: impl Into<String>, node_id: impl Into<String>) {
-        self.send(Command::Register { name: name.into(), node_id: node_id.into() });
+        self.send(Command::Register {
+            name: name.into(),
+            node_id: node_id.into(),
+        });
+    }
+
+    pub fn mint_token(&mut self, node_id: impl Into<String>) {
+        self.send(Command::MintToken {
+            node_id: node_id.into(),
+        });
     }
 
     /// Takes the registration id once the UI has shown it.
@@ -555,6 +634,19 @@ impl Client {
                 self.error = None;
                 changed
             }
+            Event::Groups(groups) => {
+                let changed = self.groups != groups;
+                self.groups = groups;
+                self.error = None;
+                changed
+            }
+            Event::Entitlement(entitlement) => {
+                let changed = self.entitlement != entitlement;
+                self.entitlement_update = Some(entitlement.as_ref().map(|row| row.token.clone()));
+                self.entitlement = entitlement;
+                self.error = None;
+                changed
+            }
             Event::Registered(id) => {
                 self.registered = Some(id);
                 self.error = None;
@@ -562,7 +654,10 @@ impl Client {
             }
             Event::SignIn(phase) => {
                 let changed = self.sign_in != phase;
-                if matches!(phase, SignInPhase::Idle | SignInPhase::Waiting { .. } | SignInPhase::Exchanging) {
+                if matches!(
+                    phase,
+                    SignInPhase::Idle | SignInPhase::Waiting { .. } | SignInPhase::Exchanging
+                ) {
                     // A new attempt is not a leftover failure.
                     self.error = None;
                 }
@@ -617,12 +712,18 @@ mod tests {
     fn a_new_client_is_anonymous() {
         let mut client = Client::new(Endpoint::default());
         assert!(!client.session().signed_in());
-        assert!(!client.poll(), "a client without a thread has nothing to drain");
+        assert!(
+            !client.poll(),
+            "a client without a thread has nothing to drain"
+        );
     }
 
     #[test]
     fn a_typed_worker_url_is_a_checked_origin() {
-        assert_eq!(Endpoint::try_new("https://meshly.link"), Ok(Endpoint::default()));
+        assert_eq!(
+            Endpoint::try_new("https://meshly.link"),
+            Ok(Endpoint::default())
+        );
         assert_eq!(
             Endpoint::try_new("  https://staging.meshly.link/ ").map(|e| e.normalized().to_owned()),
             Ok("https://staging.meshly.link".to_owned())
@@ -630,33 +731,62 @@ mod tests {
         assert!(Endpoint::default().is_default());
         assert!(!Endpoint::new("https://staging.meshly.link").is_default());
         assert_eq!(Endpoint::try_new("   "), Err(EndpointError::Empty));
-        assert_eq!(Endpoint::try_new("meshly.link"), Err(EndpointError::MissingHost));
-        assert_eq!(Endpoint::try_new("ftp://meshly.link"), Err(EndpointError::Scheme));
-        assert_eq!(Endpoint::try_new("https://meshly.link/?x=1"), Err(EndpointError::NotAnOrigin));
+        assert_eq!(
+            Endpoint::try_new("meshly.link"),
+            Err(EndpointError::MissingHost)
+        );
+        assert_eq!(
+            Endpoint::try_new("ftp://meshly.link"),
+            Err(EndpointError::Scheme)
+        );
+        assert_eq!(
+            Endpoint::try_new("https://meshly.link/?x=1"),
+            Err(EndpointError::NotAnOrigin)
+        );
     }
 
     #[test]
     fn api_paths_join_without_doubling_slashes() {
-        let endpoint = Endpoint { base: "https://meshly.link/".into() };
+        let endpoint = Endpoint {
+            base: "https://meshly.link/".into(),
+        };
         assert_eq!(endpoint.normalized(), "https://meshly.link");
-        assert_eq!(endpoint.url("/api/me/services"), "https://meshly.link/api/me/services");
-        assert_eq!(Endpoint::new("https://meshly.link//").url("/x"), "https://meshly.link/x");
+        assert_eq!(
+            endpoint.url("/api/me/services"),
+            "https://meshly.link/api/me/services"
+        );
+        assert_eq!(
+            Endpoint::new("https://meshly.link//").url("/x"),
+            "https://meshly.link/x"
+        );
     }
 
     #[test]
     fn changing_the_endpoint_drops_the_session() {
         let mut client = Client::new(Endpoint::default());
-        client.session = Session::SignedIn(Account { name: "Ada".into(), email: "ada@example.com".into() });
+        client.session = Session::SignedIn(Account {
+            name: "Ada".into(),
+            email: "ada@example.com".into(),
+        });
         assert!(client.session().signed_in());
         client.set_endpoint(Endpoint::new("https://staging.meshly.link"));
-        assert!(!client.session().signed_in(), "a cookie for one origin is not a cookie for another");
+        assert!(
+            !client.session().signed_in(),
+            "a cookie for one origin is not a cookie for another"
+        );
     }
 
     #[test]
     fn an_account_labels_itself_with_the_name_then_the_address() {
-        let named = Account { name: "Ada".into(), email: "ada@example.com".into() };
+        let named = Account {
+            name: "Ada".into(),
+            email: "ada@example.com".into(),
+        };
         assert_eq!(named.label(), "Ada");
-        let unnamed = Account { name: String::new(), email: "ada@example.com".into() };
+        let unnamed = Account {
+            name: String::new(),
+            email: "ada@example.com".into(),
+        };
         assert_eq!(unnamed.label(), "ada@example.com");
     }
 }

@@ -25,22 +25,28 @@
 //! in a temp directory (`store_path`), the secrets in an in-memory seam (`MemorySecrets`), and the
 //! identity in `std::env::temp_dir()` (`identity_path`).
 
-use serde_json::Value;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use serde_json::Value;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use meshly_engine::{
-    BuiltTables, ConsumerPhase, ConsumerStatus, EngineConfig, EngineEvent, EngineStatus, LogLevel, PairOutcome,
-    PairedService, Phase, Transport,
+    AuthStatus, BuiltTables, ConsumerPhase, ConsumerStatus, DiscoveredPeer, DiscoveredService,
+    EngineConfig, EngineEvent, EngineStatus, GroupStatus, LogLevel, PairOutcome, PairedService,
+    Phase, Transport,
 };
-use meshly_net::{Account, Device, Event, ServiceRow, Session, SignInPhase};
-use meshly_store::{MemorySecrets, SecretStore, Store};
+use meshly_net::{Account, Device, Entitlement, Event, GroupRow, ServiceRow, Session, SignInPhase};
+use meshly_store::{
+    GroupSecretKind, MemorySecrets, SecretScope, SecretStore, StaticFolder, Store, StoredGroup,
+    secret_reference,
+};
 
 use crate::i18n::{self, lock_locale, t};
-use crate::state::{PairState, RowSource, State, Tab, WorkerUrlState, session_reference};
+use crate::state::{
+    PairState, RowSource, State, Tab, WorkerUrlState, entitlement_reference, session_reference,
+};
 use crate::view;
 
 const SIZE: (f32, f32) = (1000.0, 680.0);
@@ -69,7 +75,8 @@ fn identity_path() -> &'static Path {
 fn absent_server_node_id() -> &'static str {
     static NODE: OnceLock<String> = OnceLock::new();
     NODE.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("meshly-desktop-server-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("meshly-desktop-server-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp server identity directory");
         meshly_engine::node_id(Some(&dir.join("identity.key"))).expect("a server node id")
     })
@@ -96,7 +103,8 @@ fn secrets() -> &'static Arc<MemorySecrets> {
 fn static_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("meshly-desktop-static-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("meshly-desktop-static-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp static root");
         dir
     })
@@ -152,7 +160,10 @@ fn wait_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) 
         if done(&rt.state) {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for {what}");
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out waiting for {what}"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -169,7 +180,11 @@ fn flatten(value: &Value, out: &mut Vec<Node>) {
         label: value["name"].as_str().map(str::to_owned),
         key: value["key"].as_str().map(str::to_owned),
     });
-    for child in value["children"].as_array().map(Vec::as_slice).unwrap_or_default() {
+    for child in value["children"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
         flatten(child, out);
     }
 }
@@ -213,18 +228,24 @@ fn the_shell_has_a_sidebar_and_four_named_tabs() {
 
     // Four nav rows, each with a stable key and the expected accessible name.
     for tab in Tab::ALL {
-        let row = node(&nodes, tab.nav_key()).unwrap_or_else(|| panic!("no nav row keyed {:?}", tab.nav_key()));
+        let row = node(&nodes, tab.nav_key())
+            .unwrap_or_else(|| panic!("no nav row keyed {:?}", tab.nav_key()));
         assert_eq!(row.role, "list-item", "{tab:?} is a source-list row");
         assert_eq!(row.label.as_deref(), Some(view::tab_title(tab).as_str()));
     }
 
     // The toolbar names the open tab, and the engine badge states the phase.
     assert!(
-        nodes.iter().any(|n| n.role == "toolbar" && n.label.as_deref() == Some("Overview")),
+        nodes
+            .iter()
+            .any(|n| n.role == "toolbar" && n.label.as_deref() == Some("Overview")),
         "the toolbar names the open tab: {:?}",
         labels(&nodes)
     );
-    assert_eq!(node(&nodes, "engine-badge").and_then(|n| n.label.as_deref()), Some("Not connected"));
+    assert_eq!(
+        node(&nodes, "engine-badge").and_then(|n| n.label.as_deref()),
+        Some("Not connected")
+    );
 }
 
 #[test]
@@ -232,8 +253,14 @@ fn switching_tabs_changes_the_page_content() {
     let _guard = lock_locale();
     let mut rt = app_runtime();
 
-    assert!(rt.find(Tab::Overview.page_key()).is_some(), "Overview is the default page");
-    assert!(rt.find(Tab::Services.page_key()).is_none(), "only one page is mounted at a time");
+    assert!(
+        rt.find(Tab::Overview.page_key()).is_some(),
+        "Overview is the default page"
+    );
+    assert!(
+        rt.find(Tab::Services.page_key()).is_none(),
+        "only one page is mounted at a time"
+    );
     assert!(
         has_label(&nodes(&mut rt), "Not connected yet"),
         "the Overview identity card states the honest engine phase"
@@ -246,8 +273,14 @@ fn switching_tabs_changes_the_page_content() {
     rt.frame(1.0 / 60.0);
 
     assert_eq!(rt.state.tab, Tab::Services);
-    assert!(rt.find(Tab::Services.page_key()).is_some(), "the Services page mounted");
-    assert!(rt.find(Tab::Overview.page_key()).is_none(), "the Overview page unmounted");
+    assert!(
+        rt.find(Tab::Services.page_key()).is_some(),
+        "the Services page mounted"
+    );
+    assert!(
+        rt.find(Tab::Overview.page_key()).is_none(),
+        "the Overview page unmounted"
+    );
 
     // Content, not just a key: Services names what will live there and the Overview card is gone.
     let services_nodes = nodes(&mut rt);
@@ -266,7 +299,10 @@ fn switching_tabs_changes_the_page_content() {
         Some("scroll-view"),
         "the page root is the mounted scroll viewport"
     );
-    assert!(node(&services_nodes, "node-id").is_none(), "the Overview identity card unmounted");
+    assert!(
+        node(&services_nodes, "node-id").is_none(),
+        "the Overview identity card unmounted"
+    );
 
     // And back, through the sidebar.
     let (x, y) = rt.find(Tab::Overview.nav_key()).expect("overview nav row");
@@ -291,7 +327,9 @@ fn every_tab_page_mounts_and_names_itself() {
         let title = view::tab_title(tab);
         let nodes = nodes(&mut rt);
         assert!(
-            nodes.iter().any(|n| n.role == "toolbar" && n.label.as_deref() == Some(title.as_str())),
+            nodes
+                .iter()
+                .any(|n| n.role == "toolbar" && n.label.as_deref() == Some(title.as_str())),
             "{tab:?} names itself in the toolbar"
         );
         // Every tab says what will live there, so no screen is a blank box.
@@ -309,28 +347,40 @@ fn the_theme_control_drives_rune_color_scheme() {
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
 
-    let (x, y) = rt.find("theme-control/segment1").expect("the Dark segment of the theme control");
+    let (x, y) = rt
+        .find("theme-control/segment1")
+        .expect("the Dark segment of the theme control");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
 
     assert_eq!(rt.state.store.theme, meshly_store::Theme::Dark);
     assert_eq!(rt.state.scheme(), rune::ColorScheme::Dark);
-    assert!(rt.state.is_dark(false), "an explicit dark theme wins over a light system");
+    assert!(
+        rt.state.is_dark(false),
+        "an explicit dark theme wins over a light system"
+    );
 
-    let (x, y) = rt.find("theme-control/segment2").expect("the System segment of the theme control");
+    let (x, y) = rt
+        .find("theme-control/segment2")
+        .expect("the System segment of the theme control");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.store.theme, meshly_store::Theme::System);
     assert_eq!(rt.state.scheme(), rune::ColorScheme::System);
 
-    let (x, y) = rt.find("theme-control/segment0").expect("the Light segment of the theme control");
+    let (x, y) = rt
+        .find("theme-control/segment0")
+        .expect("the Light segment of the theme control");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.scheme(), rune::ColorScheme::Light);
-    assert!(!rt.state.is_dark(true), "an explicit dark theme wins over a dark system");
+    assert!(
+        !rt.state.is_dark(true),
+        "an explicit dark theme wins over a dark system"
+    );
 }
 
 #[test]
@@ -355,7 +405,9 @@ fn the_language_control_switches_the_catalog() {
         "the sidebar re-rendered in Chinese"
     );
     assert!(
-        nodes.iter().any(|n| n.role == "toolbar" && n.label.as_deref() == Some("偏好设置")),
+        nodes
+            .iter()
+            .any(|n| n.role == "toolbar" && n.label.as_deref() == Some("偏好设置")),
         "the toolbar followed the language"
     );
 
@@ -418,7 +470,10 @@ fn starting_the_engine_shows_the_real_node_id_on_overview() {
     // Nothing is read until the user starts the engine.
     assert!(rt.state.engine.node_id().is_none());
     let tree = nodes(&mut rt);
-    assert_eq!(node(&tree, "node-id").and_then(|n| n.label.as_deref()), Some("Not connected yet"));
+    assert_eq!(
+        node(&tree, "node-id").and_then(|n| n.label.as_deref()),
+        Some("Not connected yet")
+    );
     assert_eq!(
         node(&tree, "engine-toggle").and_then(|n| n.label.as_deref()),
         Some("Start engine")
@@ -432,9 +487,15 @@ fn starting_the_engine_shows_the_real_node_id_on_overview() {
     let (x, y) = rt.find("engine-toggle").expect("the Start engine button");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    wait_for(&mut rt, "the engine to load the identity", |s| s.engine.node_id().is_some());
+    wait_for(&mut rt, "the engine to load the identity", |s| {
+        s.engine.node_id().is_some()
+    });
 
-    assert!(rt.state.engine.is_running(), "the engine is up: {:?}", rt.state.engine.phase());
+    assert!(
+        rt.state.engine.is_running(),
+        "the engine is up: {:?}",
+        rt.state.engine.phase()
+    );
     let tree = nodes(&mut rt);
     assert_eq!(
         node(&tree, "node-id").and_then(|n| n.label.as_deref()),
@@ -460,7 +521,9 @@ fn starting_the_engine_shows_the_real_node_id_on_overview() {
     let (x, y) = rt.find("engine-toggle").expect("the Stop engine button");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    wait_for(&mut rt, "the engine to stop", |s| s.engine.phase() == &Phase::Stopped);
+    wait_for(&mut rt, "the engine to stop", |s| {
+        s.engine.phase() == &Phase::Stopped
+    });
     let tree = nodes(&mut rt);
     assert_eq!(
         node(&tree, "engine-badge").and_then(|n| n.label.as_deref()),
@@ -497,7 +560,10 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     fill(&mut rt, "control-node", absent_server_node_id());
     fill(&mut rt, "control-token", "test-group-token");
     click(&mut rt, "control-save");
-    assert!(rt.state.control_plane().is_some(), "server NodeID in the document, group token in the keychain seam");
+    assert!(
+        rt.state.control_plane().is_some(),
+        "server NodeID in the document, group token in the keychain seam"
+    );
     assert_eq!(
         node(&nodes(&mut rt), "control-state").and_then(|n| n.label.as_deref()),
         Some("Configured")
@@ -521,7 +587,11 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     assert_eq!(rt.state.store.direct.len(), 2, "{:?}", rt.state.notice);
 
     fill(&mut rt, "static-name", "files");
-    fill(&mut rt, "static-dir", static_root().to_str().expect("utf-8 path"));
+    fill(
+        &mut rt,
+        "static-dir",
+        static_root().to_str().expect("utf-8 path"),
+    );
     click(&mut rt, "static-add");
     assert_eq!(rt.state.store.statics.len(), 1, "{:?}", rt.state.notice);
 
@@ -533,9 +603,18 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
 
     // The rows are in the tree, each with its own switch and its own secret.
     let tree = nodes(&mut rt);
-    assert!(node(&tree, "direct-row-0").is_some(), "the first direct row");
-    assert!(node(&tree, "direct-row-1").is_some(), "the second direct row");
-    assert!(node(&tree, "static-row-0").is_some(), "the static folder row");
+    assert!(
+        node(&tree, "direct-row-0").is_some(),
+        "the first direct row"
+    );
+    assert!(
+        node(&tree, "direct-row-1").is_some(),
+        "the second direct row"
+    );
+    assert!(
+        node(&tree, "static-row-0").is_some(),
+        "the static folder row"
+    );
     assert!(node(&tree, "ssh-row-0").is_some(), "the published ssh row");
     assert!(node(&tree, "consume-row-0").is_some() && node(&tree, "consume-row-1").is_some());
     assert_eq!(
@@ -548,8 +627,16 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     let before = rt.state.is_enabled(&rt.state.store.direct[0].key());
     assert!(before, "a freshly added row is switched on");
     click(&mut rt, "consume-switch-0");
-    assert!(!rt.state.is_enabled(&rt.state.store.direct[0].key()), "the switch wrote enabled-services");
-    assert!(rt.state.store.enabled.contains_key(&rt.state.store.direct[0].key()));
+    assert!(
+        !rt.state.is_enabled(&rt.state.store.direct[0].key()),
+        "the switch wrote enabled-services"
+    );
+    assert!(
+        rt.state
+            .store
+            .enabled
+            .contains_key(&rt.state.store.direct[0].key())
+    );
 
     // Apply & Start.
     click(&mut rt, "services-apply");
@@ -563,10 +650,22 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
 
     // The engine's own view of what it was asked to run — read through the seam the view cannot
     // reach, from the `RootConfig` it handed to `meshly_core_client::run`.
-    let built = sink.lock().expect("spy").last().cloned().expect("a built config");
+    let built = sink
+        .lock()
+        .expect("spy")
+        .last()
+        .cloned()
+        .expect("a built config");
     assert!(built.validated, "{built:?}");
-    assert_eq!(built.server_node_id.as_deref(), Some(absent_server_node_id()));
-    assert_eq!(built.expose, Vec::<String>::new(), "M2 publishes static and ssh only");
+    assert_eq!(
+        built.server_node_id.as_deref(),
+        Some(absent_server_node_id())
+    );
+    assert_eq!(
+        built.expose,
+        Vec::<String>::new(),
+        "M2 publishes static and ssh only"
+    );
     assert_eq!(built.static_services, ["files"]);
     assert_eq!(built.ssh, ["box"]);
     assert_eq!(
@@ -574,7 +673,11 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
         Vec::<String>::new(),
         "the tcp row is switched off, and the ssh row must not land here"
     );
-    assert_eq!(built.ssh_forward, ["shell"], "a kind = ssh direct row is an [[ssh_forward]]");
+    assert_eq!(
+        built.ssh_forward,
+        ["shell"],
+        "a kind = ssh direct row is an [[ssh_forward]]"
+    );
 
     // Switch the tcp row back on and apply again: it lands in [[consume]] this time.
     click(&mut rt, "consume-switch-0");
@@ -582,10 +685,18 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     let deadline = Instant::now() + Duration::from_secs(20);
     while sink.lock().map(|built| built.len()).unwrap_or(0) < 2 {
         rt.frame(1.0 / 60.0);
-        assert!(Instant::now() < deadline, "the second apply never built a config");
+        assert!(
+            Instant::now() < deadline,
+            "the second apply never built a config"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
-    let built = sink.lock().expect("spy").last().cloned().expect("a built config");
+    let built = sink
+        .lock()
+        .expect("spy")
+        .last()
+        .cloned()
+        .expect("a built config");
     assert_eq!(built.consume, ["web"]);
     assert_eq!(built.ssh_forward, ["shell"]);
 
@@ -606,7 +717,11 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     while rt.state.engine.phase() != &Phase::Stopped {
         rt.frame(1.0 / 60.0);
         if Instant::now() > deadline {
-            panic!("stop never settled: phase={:?} status={:?}", rt.state.engine.phase(), rt.state.engine.status());
+            panic!(
+                "stop never settled: phase={:?} status={:?}",
+                rt.state.engine.phase(),
+                rt.state.engine.status()
+            );
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -634,22 +749,43 @@ fn a_generated_secret_reaches_the_keychain_and_the_clipboard_but_never_the_docum
         &rt.state.store.direct[0].id,
         "web",
     );
-    let secret = rt.state.secret(&reference).expect("the row's secret").to_owned();
-    assert_eq!(secret.len(), 16, "16 hex characters, like the Tauri client's");
+    let secret = rt
+        .state
+        .secret(&reference)
+        .expect("the row's secret")
+        .to_owned();
+    assert_eq!(
+        secret.len(),
+        16,
+        "16 hex characters, like the Tauri client's"
+    );
 
     // The copy button hands exactly that value to the clipboard seam.
     click(&mut rt, "direct-0-copy");
     rt.frame(1.0 / 60.0);
-    assert_eq!(board.text().map(|text| text.to_string()), Some(secret.clone()), "the copy button copies the secret");
+    assert_eq!(
+        board.text().map(|text| text.to_string()),
+        Some(secret.clone()),
+        "the copy button copies the secret"
+    );
 
     // The worker thread files it in the keychain seam …
     let deadline = Instant::now() + Duration::from_secs(10);
     while secrets().read(&reference).expect("keychain seam").is_none() {
         rt.frame(1.0 / 60.0);
-        assert!(Instant::now() < deadline, "the secret never reached the keychain seam");
+        assert!(
+            Instant::now() < deadline,
+            "the secret never reached the keychain seam"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(secrets().read(&reference).expect("keychain seam").as_deref(), Some(secret.as_str()));
+    assert_eq!(
+        secrets()
+            .read(&reference)
+            .expect("keychain seam")
+            .as_deref(),
+        Some(secret.as_str())
+    );
 
     // … and the document on disk does not contain it, under any key.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -659,10 +795,16 @@ fn a_generated_secret_reaches_the_keychain_and_the_clipboard_but_never_the_docum
         std::thread::sleep(Duration::from_millis(2));
     }
     let document = std::fs::read_to_string(store_path()).expect("the settings document");
-    assert!(!document.contains(&secret), "a shared_secret must never reach settings.json: {document}");
+    assert!(
+        !document.contains(&secret),
+        "a shared_secret must never reach settings.json: {document}"
+    );
     assert!(!document.contains("shared_secret"));
     assert!(!document.contains("sharedSecret"));
-    assert!(document.contains("direct-connections"), "the row itself is persisted");
+    assert!(
+        document.contains("direct-connections"),
+        "the row itself is persisted"
+    );
 }
 
 /// The Services rows draw the status the engine already produces: phase, transport, the port it
@@ -685,14 +827,22 @@ fn a_live_consumer_status_is_drawn_from_the_engine_snapshot() {
             keepalive_secs: None,
             created_at: 0,
         });
-        s.store.enabled.insert("direct-aaaaaaaa-shell:shell".to_owned(), true);
+        s.store
+            .enabled
+            .insert("direct-aaaaaaaa-shell:shell".to_owned(), true);
     });
     rt.frame(1.0 / 60.0);
 
     // Idle before anything is known.
     let tree = nodes(&mut rt);
-    assert_eq!(node(&tree, "consume-phase-0").and_then(|n| n.label.as_deref()), Some("Idle"));
-    assert_eq!(node(&tree, "consume-port-0").and_then(|n| n.label.as_deref()), Some("no port bound"));
+    assert_eq!(
+        node(&tree, "consume-phase-0").and_then(|n| n.label.as_deref()),
+        Some("Idle")
+    );
+    assert_eq!(
+        node(&tree, "consume-port-0").and_then(|n| n.label.as_deref()),
+        Some("no port bound")
+    );
 
     // One status event from the engine is all it takes.
     rt.update(|s, _| {
@@ -708,14 +858,26 @@ fn a_live_consumer_status_is_drawn_from_the_engine_snapshot() {
                 ..ConsumerStatus::default()
             },
         );
-        s.engine.apply(EngineEvent::Status(EngineStatus { consumers, ..EngineStatus::default() }));
+        s.engine.apply(EngineEvent::Status(EngineStatus {
+            consumers,
+            ..EngineStatus::default()
+        }));
     });
     rt.frame(1.0 / 60.0);
 
     let tree = nodes(&mut rt);
-    assert_eq!(node(&tree, "consume-phase-0").and_then(|n| n.label.as_deref()), Some("Live"));
-    assert_eq!(node(&tree, "consume-transport-0").and_then(|n| n.label.as_deref()), Some("direct"));
-    assert_eq!(node(&tree, "consume-port-0").and_then(|n| n.label.as_deref()), Some("port 42871"));
+    assert_eq!(
+        node(&tree, "consume-phase-0").and_then(|n| n.label.as_deref()),
+        Some("Live")
+    );
+    assert_eq!(
+        node(&tree, "consume-transport-0").and_then(|n| n.label.as_deref()),
+        Some("direct")
+    );
+    assert_eq!(
+        node(&tree, "consume-port-0").and_then(|n| n.label.as_deref()),
+        Some("port 42871")
+    );
     assert_eq!(
         node(&tree, "consume-hint-0").and_then(|n| n.label.as_deref()),
         Some("ssh -p 42871 ubuntu@127.0.0.1"),
@@ -740,12 +902,18 @@ fn the_control_plane_section_saves_and_clears() {
     fill(&mut rt, "control-node", absent_server_node_id());
     fill(&mut rt, "control-token", "group-token");
     click(&mut rt, "control-save");
-    assert_eq!(rt.state.store.control.server_node_id.as_deref(), Some(absent_server_node_id()));
+    assert_eq!(
+        rt.state.store.control.server_node_id.as_deref(),
+        Some(absent_server_node_id())
+    );
     let reference = meshly_store::secret_reference(meshly_store::SecretScope::ControlPlane, "", "");
     let deadline = Instant::now() + Duration::from_secs(10);
     while secrets().read(&reference).expect("keychain seam").is_none() {
         rt.frame(1.0 / 60.0);
-        assert!(Instant::now() < deadline, "the group token never reached the keychain seam");
+        assert!(
+            Instant::now() < deadline,
+            "the group token never reached the keychain seam"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 
@@ -802,19 +970,37 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
     rt.frame(1.0 / 60.0);
 
     let row = rt.state.store.direct.first().cloned().expect("a row");
-    assert_eq!(row.id, "direct-01234567-web", "the Tauri client's direct id, from server + service");
+    assert_eq!(
+        row.id, "direct-01234567-web",
+        "the Tauri client's direct id, from server + service"
+    );
     assert_eq!(row.service, "web");
-    assert_eq!(row.target_node_id, paired("web").server, "the payload's server anchors the row");
-    assert_eq!(row.local_bind, "127.0.0.1:19093", "the payload's loopback suggestion, used as-is");
-    assert!(rt.state.is_enabled(&row.key()), "an imported row is switched on");
+    assert_eq!(
+        row.target_node_id,
+        paired("web").server,
+        "the payload's server anchors the row"
+    );
+    assert_eq!(
+        row.local_bind, "127.0.0.1:19093",
+        "the payload's loopback suggestion, used as-is"
+    );
+    assert!(
+        rt.state.is_enabled(&row.key()),
+        "an imported row is switched on"
+    );
     assert!(rt.state.dirty, "the engine is not running this row yet");
     let reference = pairing_reference(&row.id, "web");
-    assert_eq!(rt.state.secret(&reference).map(str::to_owned), Some(paired("web").secret));
+    assert_eq!(
+        rt.state.secret(&reference).map(str::to_owned),
+        Some(paired("web").secret)
+    );
 
     // The code carried the control plane, so the row is usable without typing anything into
     // Preferences — which is the whole point of a pairing code on a fresh install.
     assert_eq!(
-        rt.state.control_plane().map(|control| control.server_node_id),
+        rt.state
+            .control_plane()
+            .map(|control| control.server_node_id),
         Some(paired("web").server)
     );
 
@@ -823,19 +1009,31 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
         node(&tree, "pair-added").and_then(|n| n.label.as_deref()),
         Some("Imported web. Press Apply & Start to connect it.")
     );
-    assert!(node(&tree, "pair-adopted").is_some(), "the card says where the control plane came from");
+    assert!(
+        node(&tree, "pair-adopted").is_some(),
+        "the card says where the control plane came from"
+    );
     assert!(node(&tree, "pair-dsh").is_none());
-    assert!(node(&tree, "direct-row-0").is_some(), "the row is on the page, not only in the document");
+    assert!(
+        node(&tree, "direct-row-0").is_some(),
+        "the row is on the page, not only in the document"
+    );
 
     // The worker thread files the secret in the keychain seam; the document never holds it.
     let deadline = Instant::now() + Duration::from_secs(10);
     while secrets().read(&reference).expect("keychain seam").is_none() {
         rt.frame(1.0 / 60.0);
-        assert!(Instant::now() < deadline, "the imported secret never reached the keychain seam");
+        assert!(
+            Instant::now() < deadline,
+            "the imported secret never reached the keychain seam"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(
-        secrets().read(&reference).expect("keychain seam").as_deref(),
+        secrets()
+            .read(&reference)
+            .expect("keychain seam")
+            .as_deref(),
         Some(paired("web").secret.as_str())
     );
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -845,7 +1043,10 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let document = std::fs::read_to_string(store_path()).expect("the settings document");
-    assert!(!document.contains(&paired("web").secret), "a pairing secret must never reach settings.json");
+    assert!(
+        !document.contains(&paired("web").secret),
+        "a pairing secret must never reach settings.json"
+    );
 }
 
 /// Re-pairing the same service after a rotation replaces the secret and **keeps** the address: a
@@ -866,14 +1067,31 @@ fn re_pairing_replaces_the_secret_and_keeps_the_address() {
     rotated.bind = Some("127.0.0.1:19099".to_owned());
     assert!(state.apply_pair_report(PairOutcome::Entry(rotated)));
 
-    assert_eq!(state.store.direct.len(), 1, "the same (server, service) is the same row");
-    assert_eq!(state.store.direct[0].local_bind, "127.0.0.1:19500", "the address the user chose stays");
+    assert_eq!(
+        state.store.direct.len(),
+        1,
+        "the same (server, service) is the same row"
+    );
+    assert_eq!(
+        state.store.direct[0].local_bind, "127.0.0.1:19500",
+        "the address the user chose stays"
+    );
     let reference = pairing_reference(&state.store.direct[0].id, "web");
-    assert_eq!(state.secret(&reference), Some("0a1b2c3d4e5f678901a1b2c3d4e5f6789"), "the rotated secret replaced the old one");
+    assert_eq!(
+        state.secret(&reference),
+        Some("0a1b2c3d4e5f678901a1b2c3d4e5f6789"),
+        "the rotated secret replaced the old one"
+    );
     match &state.pair {
         PairState::Added(edit) => {
-            assert!(edit.refreshed, "the card says it re-paired rather than added");
-            assert!(!edit.adopted, "a control plane was already adopted by the first code");
+            assert!(
+                edit.refreshed,
+                "the card says it re-paired rather than added"
+            );
+            assert!(
+                !edit.adopted,
+                "a control plane was already adopted by the first code"
+            );
         }
         other => panic!("a report, not {other:?}"),
     }
@@ -885,7 +1103,9 @@ fn re_pairing_replaces_the_secret_and_keeps_the_address() {
 fn a_payload_for_another_server_reports_the_mismatch() {
     let _guard = lock_locale();
     let mut state = State::in_memory();
-    state.store.control = meshly_store::ControlPlaneSettings { server_node_id: Some("f".repeat(64)) };
+    state.store.control = meshly_store::ControlPlaneSettings {
+        server_node_id: Some("f".repeat(64)),
+    };
     state.secrets.insert(
         meshly_store::secret_reference(meshly_store::SecretScope::ControlPlane, "", ""),
         "configured-group-token".to_owned(),
@@ -895,7 +1115,10 @@ fn a_payload_for_another_server_reports_the_mismatch() {
     match &state.pair {
         PairState::Added(edit) => {
             assert!(edit.mismatch, "the configured server is not the payload's");
-            assert!(!edit.adopted, "an existing control plane is never overwritten");
+            assert!(
+                !edit.adopted,
+                "an existing control plane is never overwritten"
+            );
         }
         other => panic!("a report, not {other:?}"),
     }
@@ -904,7 +1127,11 @@ fn a_payload_for_another_server_reports_the_mismatch() {
         Some("f".repeat(64).as_str()),
         "the configured control plane survives"
     );
-    assert_eq!(state.store.direct.len(), 1, "the row is still added: the user can fix the code or the setting");
+    assert_eq!(
+        state.store.direct.len(),
+        1,
+        "the row is still added: the user can fix the code or the setting"
+    );
 }
 
 /// A dsh payload is a row like any other, and the card says the one thing this client will not do
@@ -953,14 +1180,27 @@ fn a_payload_the_codec_cannot_read_says_so_in_the_card() {
         "the payload went to the engine thread: {:?}",
         rt.state.pair
     );
-    wait_for(&mut rt, "the codec to answer", |s| matches!(s.pair, PairState::Failed(_)));
+    wait_for(&mut rt, "the codec to answer", |s| {
+        matches!(s.pair, PairState::Failed(_))
+    });
 
     let tree = nodes(&mut rt);
-    let message = node(&tree, "pair-failed").and_then(|n| n.label.as_deref()).expect("the card's message");
-    assert!(message.starts_with("Could not read that pairing code: "), "{message}");
-    assert!(message.contains("meshly1."), "the codec's own reason is passed through: {message}");
+    let message = node(&tree, "pair-failed")
+        .and_then(|n| n.label.as_deref())
+        .expect("the card's message");
+    assert!(
+        message.starts_with("Could not read that pairing code: "),
+        "{message}"
+    );
+    assert!(
+        message.contains("meshly1."),
+        "the codec's own reason is passed through: {message}"
+    );
     assert!(rt.state.store.direct.is_empty(), "nothing was added");
-    assert_eq!(rt.state.forms.pair_payload.text, "hello", "a failed decode keeps the paste");
+    assert_eq!(
+        rt.state.forms.pair_payload.text, "hello",
+        "a failed decode keeps the paste"
+    );
 }
 
 /// The card is drawn from the catalog, not from English literals: the same state renders through the
@@ -978,7 +1218,10 @@ fn the_pairing_card_renders_from_the_chinese_catalog() {
     rt.frame(1.0 / 60.0);
 
     let tree = nodes(&mut rt);
-    assert_eq!(node(&tree, "pair-import").and_then(|n| n.label.as_deref()), Some("导入"));
+    assert_eq!(
+        node(&tree, "pair-import").and_then(|n| n.label.as_deref()),
+        Some("导入")
+    );
     assert_eq!(
         node(&tree, "pair-added").and_then(|n| n.label.as_deref()),
         Some("已导入 web。按“应用并启动”连接它。")
@@ -992,7 +1235,13 @@ const FAKE_NODE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456
 
 /// One device as `/api/me/devices` reports it, with a date that formats to a known day.
 fn a_device(id: &str, name: &str, created_at: i64, last_seen_at: Option<i64>) -> Device {
-    Device { id: id.to_owned(), name: name.to_owned(), node_id: FAKE_NODE.to_owned(), created_at, last_seen_at }
+    Device {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        node_id: FAKE_NODE.to_owned(),
+        created_at,
+        last_seen_at,
+    }
 }
 
 /// One granted service as `/api/me/services` reports it.
@@ -1027,7 +1276,10 @@ fn wait_secret(rt: &mut Runtime<State>, reference: &str, expected: Option<&str>)
     let start = Instant::now();
     while secrets().read(reference).expect("keychain seam").as_deref() != expected {
         rt.frame(1.0 / 60.0);
-        assert!(start.elapsed() < Duration::from_secs(10), "the keychain seam never held {expected:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the keychain seam never held {expected:?}"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -1042,10 +1294,19 @@ fn the_devices_page_asks_for_a_sign_in_when_signed_out() {
     rt.frame(1.0 / 60.0);
 
     let tree = nodes(&mut rt);
-    assert!(node(&tree, "page-devices").is_some(), "the page mounts without an account");
+    assert!(
+        node(&tree, "page-devices").is_some(),
+        "the page mounts without an account"
+    );
     assert!(has_label(&tree, "Sign in to see your devices"));
-    assert!(node(&tree, "devices-sign-in").is_some(), "a sign-in button, keyed for tests");
-    assert!(node(&tree, "devices-register").is_none(), "nothing to register into");
+    assert!(
+        node(&tree, "devices-sign-in").is_some(),
+        "a sign-in button, keyed for tests"
+    );
+    assert!(
+        node(&tree, "devices-register").is_none(),
+        "nothing to register into"
+    );
     assert!(node(&tree, "devices-list").is_none());
 }
 
@@ -1061,7 +1322,8 @@ fn signing_in_shows_the_handoff_and_cancel_returns_to_idle() {
     let opened = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&opened);
     rt.update(|s, _| {
-        s.net.opener(move |url: &str| recorded.lock().unwrap().push(url.to_owned()));
+        s.net
+            .opener(move |url: &str| recorded.lock().unwrap().push(url.to_owned()));
     });
     rt.frame(1.0 / 60.0);
 
@@ -1076,15 +1338,26 @@ fn signing_in_shows_the_handoff_and_cancel_returns_to_idle() {
     assert!(urls[0].contains("callback_port="), "{}", urls[0]);
 
     let tree = nodes(&mut rt);
-    assert!(node(&tree, "devices-url").is_some(), "the card shows the login URL");
+    assert!(
+        node(&tree, "devices-url").is_some(),
+        "the card shows the login URL"
+    );
     assert!(node(&tree, "devices-reopen").is_some());
     assert!(node(&tree, "devices-copy-link").is_some());
-    assert!(node(&tree, "devices-sign-in").is_none(), "no second attempt while one is in flight");
+    assert!(
+        node(&tree, "devices-sign-in").is_none(),
+        "no second attempt while one is in flight"
+    );
 
     click(&mut rt, "devices-cancel");
-    wait_for(&mut rt, "the cancel", |s| matches!(s.sign_in_phase(), SignInPhase::Idle));
+    wait_for(&mut rt, "the cancel", |s| {
+        matches!(s.sign_in_phase(), SignInPhase::Idle)
+    });
     let tree = nodes(&mut rt);
-    assert!(node(&tree, "devices-sign-in").is_some(), "the button comes back");
+    assert!(
+        node(&tree, "devices-sign-in").is_some(),
+        "the button comes back"
+    );
     assert!(node(&tree, "devices-url").is_none());
 }
 
@@ -1105,7 +1378,10 @@ fn the_session_cookie_lives_in_the_keychain_not_the_document() {
 
     // The document the store writes is settings.json: a session cookie must never appear in it.
     if let Ok(document) = std::fs::read_to_string(store_path()) {
-        assert!(!document.contains("session_token"), "the cookie must not reach settings.json");
+        assert!(
+            !document.contains("session_token"),
+            "the cookie must not reach settings.json"
+        );
     }
 
     rt.update(|s, _| {
@@ -1122,21 +1398,35 @@ fn the_session_cookie_lives_in_the_keychain_not_the_document() {
 fn cloud_rows_merge_ahead_of_direct_rows_and_keep_their_secret() {
     let _guard = lock_locale();
     let mut rt = app_runtime_sized(TALL);
-    signed_in(&mut rt, Vec::new(), vec![a_cloud_row("photos", "static"), a_cloud_row("web", "tcp")]);
+    signed_in(
+        &mut rt,
+        Vec::new(),
+        vec![a_cloud_row("photos", "static"), a_cloud_row("web", "tcp")],
+    );
 
     let candidates = rt.state.candidates();
     assert_eq!(candidates.len(), 2, "two cloud rows, no typed ones");
     assert_eq!(candidates[0].source, RowSource::Cloud);
-    assert_eq!(candidates[0].key, meshly_store::service_key("dev-home", "photos"));
+    assert_eq!(
+        candidates[0].key,
+        meshly_store::service_key("dev-home", "photos")
+    );
     assert_eq!(candidates[0].kind, meshly_store::ServiceKind::Static);
-    assert_eq!(candidates[0].local_bind, "127.0.0.1:19091", "the static default for `photos`");
-    assert_eq!(candidates[1].local_bind, "127.0.0.1:19090", "the tcp default for `web`");
+    assert_eq!(
+        candidates[0].local_bind, "127.0.0.1:19091",
+        "the static default for `photos`"
+    );
+    assert_eq!(
+        candidates[1].local_bind, "127.0.0.1:19090",
+        "the tcp default for `web`"
+    );
     assert_eq!(candidates[0].target_node_id, FAKE_NODE);
 
     // A cloud row is consumable exactly like a typed one: on, with a secret, it becomes a
     // `[[consume]]` row in the engine's tables.
     let key = candidates[0].key.clone();
-    let reference = meshly_store::secret_reference(meshly_store::SecretScope::Consume, "dev-home", "photos");
+    let reference =
+        meshly_store::secret_reference(meshly_store::SecretScope::Consume, "dev-home", "photos");
     rt.update(|s, _| {
         s.set_enabled(&key, true);
         s.generate_secret(&reference);
@@ -1145,7 +1435,10 @@ fn cloud_rows_merge_ahead_of_direct_rows_and_keep_their_secret() {
     assert_eq!(services.consume.len(), 1);
     assert_eq!(services.consume[0].name, "photos");
     assert_eq!(services.consume[0].local_bind, "127.0.0.1:19091");
-    assert!(!services.consume[0].shared_secret.is_empty(), "the generated secret went in");
+    assert!(
+        !services.consume[0].shared_secret.is_empty(),
+        "the generated secret went in"
+    );
 
     // A typed row joins the list after the cloud ones, and it gets no cloud badge: the badge is
     // what tells a reader where a row came from.
@@ -1164,12 +1457,27 @@ fn cloud_rows_merge_ahead_of_direct_rows_and_keep_their_secret() {
     });
     rt.frame(1.0 / 60.0);
     let tree = nodes(&mut rt);
-    assert_eq!(node(&tree, "consume-cloud-0").and_then(|n| n.label.as_deref()), Some("via cloud"));
-    assert!(node(&tree, "consume-row-2").is_some(), "the typed row is the third");
-    assert!(node(&tree, "consume-cloud-2").is_none(), "a typed row gets no cloud badge");
-    assert!(node(&tree, "consume-0-value").is_some(), "a cloud row shows its secret");
+    assert_eq!(
+        node(&tree, "consume-cloud-0").and_then(|n| n.label.as_deref()),
+        Some("via cloud")
+    );
+    assert!(
+        node(&tree, "consume-row-2").is_some(),
+        "the typed row is the third"
+    );
+    assert!(
+        node(&tree, "consume-cloud-2").is_none(),
+        "a typed row gets no cloud badge"
+    );
+    assert!(
+        node(&tree, "consume-0-value").is_some(),
+        "a cloud row shows its secret"
+    );
     assert!(node(&tree, "consume-0-copy").is_some(), "and can copy it");
-    assert!(node(&tree, "consume-2-value").is_none(), "a typed row repeats no control here");
+    assert!(
+        node(&tree, "consume-2-value").is_none(),
+        "a typed row repeats no control here"
+    );
 }
 
 /// Devices are what the account is for: the page lists them with the day they were registered and
@@ -1181,7 +1489,12 @@ fn the_devices_page_lists_the_accounts_devices() {
     signed_in(
         &mut rt,
         vec![
-            a_device("dev-home", "home-server", 1_764_547_200_000, Some(1_765_000_000_000)),
+            a_device(
+                "dev-home",
+                "home-server",
+                1_764_547_200_000,
+                Some(1_765_000_000_000),
+            ),
             a_device("dev-laptop", "macbook", 1_765_000_000_000, None),
         ],
         Vec::new(),
@@ -1192,14 +1505,33 @@ fn the_devices_page_lists_the_accounts_devices() {
     let tree = nodes(&mut rt);
     assert!(node(&tree, "devices-register").is_some());
     assert!(node(&tree, "devices-list").is_some());
-    assert!(node(&tree, "devices-sign-in").is_none(), "signed in: no sign-in card");
-    assert_eq!(node(&tree, "device-name-0").and_then(|n| n.label.as_deref()), Some("home-server"));
-    assert_eq!(node(&tree, "device-name-1").and_then(|n| n.label.as_deref()), Some("macbook"));
-    assert!(has_label(&tree, "registered 2025-12-01"), "a registration day, from unix ms");
+    assert!(
+        node(&tree, "devices-sign-in").is_none(),
+        "signed in: no sign-in card"
+    );
+    assert_eq!(
+        node(&tree, "device-name-0").and_then(|n| n.label.as_deref()),
+        Some("home-server")
+    );
+    assert_eq!(
+        node(&tree, "device-name-1").and_then(|n| n.label.as_deref()),
+        Some("macbook")
+    );
+    assert!(
+        has_label(&tree, "registered 2025-12-01"),
+        "a registration day, from unix ms"
+    );
     assert!(has_label(&tree, "last seen 2025-12-06"));
-    assert!(has_label(&tree, "never seen"), "a device that has never dialled says so");
+    assert!(
+        has_label(&tree, "never seen"),
+        "a device that has never dialled says so"
+    );
     assert!(node(&tree, "device-copy-1").is_some());
-    assert_eq!(node(&tree, "devices-node").map(|n| n.label.clone()), None, "no open form on a list row");
+    assert_eq!(
+        node(&tree, "devices-node").map(|n| n.label.clone()),
+        None,
+        "no open form on a list row"
+    );
 }
 
 /// Registering this Host needs two things the app will not invent: the engine's identity and a
@@ -1213,20 +1545,35 @@ fn registering_this_host_needs_the_engine_and_a_name() {
 
     // No engine run yet: there is no NodeID to register, and the page says where it comes from.
     rt.update(|s, _| assert!(!s.register_host()));
-    rt.update(|s, _| assert_eq!(s.register_notice.as_deref(), Some(t!("devices.register.node.missing"))));
+    rt.update(|s, _| {
+        assert_eq!(
+            s.register_notice.as_deref(),
+            Some(t!("devices.register.node.missing"))
+        )
+    });
 
     rt.update(|s, _| s.engine.start());
-    wait_for(&mut rt, "the engine identity", |s| s.engine.node_id().is_some());
+    wait_for(&mut rt, "the engine identity", |s| {
+        s.engine.node_id().is_some()
+    });
 
     // The NodeID is there; the name is not. Still no request.
     rt.update(|s, _| assert!(!s.register_host()));
-    rt.update(|s, _| assert_eq!(s.register_notice.as_deref(), Some(t!("devices.register.name.required"))));
+    rt.update(|s, _| {
+        assert_eq!(
+            s.register_notice.as_deref(),
+            Some(t!("devices.register.name.required"))
+        )
+    });
 
     // The card shows the real NodeID and an enabled Register button once both halves exist.
     rt.update(|s, _| s.forms.register_name.text = "my-macbook".to_owned());
     rt.frame(1.0 / 60.0);
     let tree = nodes(&mut rt);
-    assert!(node(&tree, "register-node").is_some(), "the engine's NodeID is on the card");
+    assert!(
+        node(&tree, "register-node").is_some(),
+        "the engine's NodeID is on the card"
+    );
     assert!(node(&tree, "register-submit").is_some());
 }
 
@@ -1271,10 +1618,13 @@ fn the_devices_page_renders_from_the_chinese_catalog() {
     rt.frame(1.0 / 60.0);
 
     let tree = nodes(&mut rt);
-    assert!(has_label(&tree, "登录后查看你的设备"), "{:?}", labels(&tree));
+    assert!(
+        has_label(&tree, "登录后查看你的设备"),
+        "{:?}",
+        labels(&tree)
+    );
     assert!(has_label(&tree, "登录…"));
 }
-
 
 /// The Worker URL row is a real control over the client's origin: a good address is stored in the
 /// document and points the client at it, a bad one changes neither, and "Use default" drops the
@@ -1290,7 +1640,10 @@ fn the_worker_url_row_saves_refuses_and_resets() {
     click(&mut rt, "worker-save");
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
-        assert_eq!(s.store.worker_url.as_deref(), Some("https://Staging.meshly.link"));
+        assert_eq!(
+            s.store.worker_url.as_deref(),
+            Some("https://Staging.meshly.link")
+        );
         assert_eq!(s.net.endpoint().normalized(), "https://Staging.meshly.link");
         assert_eq!(s.worker, WorkerUrlState::Saved);
         assert_eq!(s.worker_origin(), "https://Staging.meshly.link");
@@ -1307,8 +1660,14 @@ fn the_worker_url_row_saves_refuses_and_resets() {
     click(&mut rt, "worker-save");
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
-        assert_eq!(s.worker, WorkerUrlState::Invalid(meshly_net::EndpointError::MissingHost));
-        assert_eq!(s.store.worker_url.as_deref(), Some("https://Staging.meshly.link"));
+        assert_eq!(
+            s.worker,
+            WorkerUrlState::Invalid(meshly_net::EndpointError::MissingHost)
+        );
+        assert_eq!(
+            s.store.worker_url.as_deref(),
+            Some("https://Staging.meshly.link")
+        );
         assert_eq!(s.net.endpoint().normalized(), "https://Staging.meshly.link");
     });
     let tree = nodes(&mut rt);
@@ -1320,7 +1679,10 @@ fn the_worker_url_row_saves_refuses_and_resets() {
     click(&mut rt, "worker-reset");
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
-        assert_eq!(s.store.worker_url, None, "the default is the absence of an override");
+        assert_eq!(
+            s.store.worker_url, None,
+            "the default is the absence of an override"
+        );
         assert_eq!(s.net.endpoint(), &meshly_net::Endpoint::default());
         assert_eq!(s.forms.worker_url.text, "");
         assert_eq!(s.worker, WorkerUrlState::Reset);
@@ -1328,13 +1690,18 @@ fn the_worker_url_row_saves_refuses_and_resets() {
 
     // The document on disk is what the next launch reads.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(store_path()).is_ok_and(|d| d.contains("worker-url") || d.contains("theme")) {
+    while !std::fs::read_to_string(store_path())
+        .is_ok_and(|d| d.contains("worker-url") || d.contains("theme"))
+    {
         rt.frame(1.0 / 60.0);
         assert!(Instant::now() < deadline, "the document was never written");
         std::thread::sleep(Duration::from_millis(2));
     }
     let document = std::fs::read_to_string(store_path()).expect("the settings document");
-    assert!(!document.contains("Staging.meshly.link"), "the reset dropped the override: {document}");
+    assert!(
+        !document.contains("Staging.meshly.link"),
+        "the reset dropped the override: {document}"
+    );
 }
 
 /// The log pane shows what the engine logged, newest last: `poll` drains the engine's lines into a
@@ -1362,9 +1729,19 @@ fn the_log_pane_keeps_the_tail_and_copies_it() {
     });
     rt.frame(1.0 / 60.0);
     let tree = nodes(&mut rt);
-    assert!(node(&tree, "logs-empty").is_none(), "the empty state gives way to the lines");
-    assert!(has_label(&tree, "INFO  meshly_engine: identity loaded: 0123"), "{:?}", labels(&tree));
-    assert!(has_label(&tree, "WARN  meshly_core_client::consume: shell dial failed"));
+    assert!(
+        node(&tree, "logs-empty").is_none(),
+        "the empty state gives way to the lines"
+    );
+    assert!(
+        has_label(&tree, "INFO  meshly_engine: identity loaded: 0123"),
+        "{:?}",
+        labels(&tree)
+    );
+    assert!(has_label(
+        &tree,
+        "WARN  meshly_core_client::consume: shell dial failed"
+    ));
 
     // Copy hands over every line, one per row, with the level in a column of its own.
     rt.use_clipboard(board());
@@ -1386,13 +1763,20 @@ fn the_log_pane_keeps_the_tail_and_copies_it() {
     });
     rt.update(|s, _| {
         assert_eq!(s.logs.len(), crate::state::LOG_CAPACITY);
-        assert_eq!(s.logs.front().map(|l| l.line.as_str()), Some("line 3"), "oldest lines go first");
+        assert_eq!(
+            s.logs.front().map(|l| l.line.as_str()),
+            Some("line 3"),
+            "oldest lines go first"
+        );
     });
 
     click(&mut rt, "logs-clear");
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| assert!(s.logs.is_empty()));
-    assert!(node(&nodes(&mut rt), "logs-empty").is_some(), "clearing brings the empty state back");
+    assert!(
+        node(&nodes(&mut rt), "logs-empty").is_some(),
+        "clearing brings the empty state back"
+    );
 }
 
 /// How many extra lines the log test pushes past the cap: enough to prove the ring rolls, few
@@ -1417,12 +1801,27 @@ fn cmd_b_collapses_the_sidebar() {
     assert!(rt.state.sidebar.is_open());
 
     let before = nodes(&mut rt).len();
-    rt.key(KeyEvent { key: Key::Text("b".into()), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.key(KeyEvent {
+        key: Key::Text("b".into()),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.sidebar.is_open(), "⌘B collapses the sidebar");
-    assert!(nodes(&mut rt).len() < before, "a collapsed sidebar leaves fewer nodes to read");
+    assert!(
+        nodes(&mut rt).len() < before,
+        "a collapsed sidebar leaves fewer nodes to read"
+    );
 
-    rt.key(KeyEvent { key: Key::Text("b".into()), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.key(KeyEvent {
+        key: Key::Text("b".into()),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
     rt.frame(1.0 / 60.0);
     assert!(rt.state.sidebar.is_open(), "⌘B again opens it");
     assert!(node(&nodes(&mut rt), "nav-services").is_some());
@@ -1431,9 +1830,17 @@ fn cmd_b_collapses_the_sidebar() {
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
     fill(&mut rt, "worker-url", "abc");
-    rt.key(KeyEvent { key: Key::Text("b".into()), mods: Mods::default() });
+    rt.key(KeyEvent {
+        key: Key::Text("b".into()),
+        mods: Mods::default(),
+    });
     rt.frame(1.0 / 60.0);
-    rt.update(|s, _| assert_eq!(s.forms.worker_url.text, "abcb", "a bare b went into the field"));
+    rt.update(|s, _| {
+        assert_eq!(
+            s.forms.worker_url.text, "abcb",
+            "a bare b went into the field"
+        )
+    });
     assert!(rt.state.sidebar.is_open(), "and the sidebar stayed open");
 }
 
@@ -1461,7 +1868,6 @@ fn a_live_row_counts_its_streams() {
     assert!(!has_label(&tree, "0 streams"));
 }
 
-
 /// Launch at login is an OS registration, and the row is honest about it: the switch shows what
 /// the OS says (not what was clicked), a headless run never touches the real login items, and a
 /// debug binary that cannot register says so instead of pretending.
@@ -1471,7 +1877,9 @@ fn the_launch_at_login_row_reads_and_writes_the_system() {
     let mut rt = app_runtime();
     rt.update(|s, _| s.tab = Tab::Preferences);
     // The read is a task: wait for its answer rather than assuming the first frame has it.
-    wait_for(&mut rt, "the login item read", |s| s.system.login.status.is_some());
+    wait_for(&mut rt, "the login item read", |s| {
+        s.system.login.status.is_some()
+    });
 
     // A capture or a test must never park an icon in the menu bar.
     rt.update(|s, _| assert!(!s.system.has_tray(), "headless runs have no tray"));
@@ -1480,7 +1888,10 @@ fn the_launch_at_login_row_reads_and_writes_the_system() {
     rt.frame(1.0 / 60.0);
     let tree = nodes(&mut rt);
     assert!(node(&tree, "preferences-system").is_some());
-    assert!(node(&tree, "login-switch").is_some(), "the row has its switch");
+    assert!(
+        node(&tree, "login-switch").is_some(),
+        "the row has its switch"
+    );
 
     // Turn it on: the answer (not the click) is what the row shows, and the memory backend the
     // headless run uses never writes an autostart entry.
@@ -1515,15 +1926,22 @@ fn tray_actions_drive_the_same_engine_calls_as_the_window() {
     let mut rt = app_runtime();
 
     rt.update(|s, _| s.system.inject_action(crate::system::TrayAction::Start));
-    wait_for(&mut rt, "the tray's Start", |s| matches!(s.engine.phase(), Phase::Running { .. }));
+    wait_for(&mut rt, "the tray's Start", |s| {
+        matches!(s.engine.phase(), Phase::Running { .. })
+    });
 
     rt.update(|s, _| s.system.inject_action(crate::system::TrayAction::Stop));
-    wait_for(&mut rt, "the tray's Stop", |s| matches!(s.engine.phase(), Phase::Stopped));
+    wait_for(&mut rt, "the tray's Stop", |s| {
+        matches!(s.engine.phase(), Phase::Stopped)
+    });
 
     // `Open` is a no-op in a headless run (there is no window to raise) and must not panic.
     rt.update(|s, _| s.system.inject_action(crate::system::TrayAction::Open));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.system.take_actions().is_empty(), "every action was consumed by poll");
+    assert!(
+        rt.state.system.take_actions().is_empty(),
+        "every action was consumed by poll"
+    );
 }
 
 #[test]
@@ -1563,7 +1981,10 @@ fn preferences_update_controls_reflect_states_and_surface_on_overview() {
         target: meshly_updater::InstallTarget::MacApp(PathBuf::from("/Applications/meshly.app")),
     };
     rt.update(|s, _| {
-        s.updater.inject(meshly_updater::Event::Available { info: info.clone(), silent: false });
+        s.updater.inject(meshly_updater::Event::Available {
+            info: info.clone(),
+            silent: false,
+        });
     });
     rt.frame(1.0 / 60.0);
 
@@ -1582,11 +2003,13 @@ fn preferences_update_controls_reflect_states_and_surface_on_overview() {
 
     // Download progress renders percentage.
     rt.update(|s, _| {
-        s.updater.inject(meshly_updater::Event::Phase(meshly_updater::UpdatePhase::Downloading {
-            version: "0.2.0".to_owned(),
-            downloaded: 500_000,
-            total: Some(1_000_000),
-        }));
+        s.updater.inject(meshly_updater::Event::Phase(
+            meshly_updater::UpdatePhase::Downloading {
+                version: "0.2.0".to_owned(),
+                downloaded: 500_000,
+                total: Some(1_000_000),
+            },
+        ));
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
@@ -1599,7 +2022,10 @@ fn preferences_update_controls_reflect_states_and_surface_on_overview() {
     blocked.target =
         meshly_updater::InstallTarget::Blocked(meshly_updater::InstallBlockReason::Unbundled);
     rt.update(|s, _| {
-        s.updater.inject(meshly_updater::Event::Available { info: blocked, silent: false });
+        s.updater.inject(meshly_updater::Event::Available {
+            info: blocked,
+            silent: false,
+        });
         s.tab = Tab::Overview;
     });
     rt.frame(1.0 / 60.0);
@@ -1611,4 +2037,243 @@ fn preferences_update_controls_reflect_states_and_surface_on_overview() {
     assert!(node(&tree, "update-block-reason").is_some());
     assert!(node(&tree, "update-install").is_none());
     assert!(node(&tree, "update-open").is_some());
+}
+
+// --- P7 ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_password_group_keeps_its_secret_in_the_keychain_and_builds_an_empty_secret() {
+    let _guard = lock_locale();
+    let sink: Arc<Mutex<Vec<BuiltTables>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.engine.spy(Arc::clone(&sink)));
+
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "group-name", "homelab");
+    fill(&mut rt, "group-secret", "group-password");
+    click(&mut rt, "group-add");
+    assert_eq!(rt.state.store.groups.len(), 1, "{:?}", rt.state.notice);
+    assert_eq!(
+        rt.state.store.groups[0],
+        StoredGroup {
+            name: "homelab".to_owned(),
+            kind: GroupSecretKind::Password
+        }
+    );
+    let reference = secret_reference(SecretScope::Group, "", "homelab");
+    assert_eq!(rt.state.secret(&reference), Some("group-password"));
+    let document = serde_json::to_string(&rt.state.store).expect("the document serializes");
+    assert!(
+        !document.contains("group-password"),
+        "the password never reaches settings.json: {document}"
+    );
+    assert!(document.contains("homelab"));
+
+    click(&mut rt, "joined-group-remove");
+    assert!(rt.state.store.groups.is_empty());
+    assert_eq!(
+        rt.state.secret(&reference),
+        None,
+        "the keychain entry is deleted with the row"
+    );
+
+    // Re-add it and apply with a service whose shared secret is empty: a password group's derived
+    // data key is what that service uses, so the config must still validate.
+    fill(&mut rt, "group-name", "homelab");
+    fill(&mut rt, "group-secret", "group-password");
+    click(&mut rt, "group-add");
+    assert_eq!(
+        rt.state.store.groups.len(),
+        1,
+        "re-add failed: {:?}",
+        rt.state.notice
+    );
+    rt.update(|s, _| {
+        s.forms.control_node.text = absent_server_node_id().to_owned();
+        s.forms.control_token.text.clear();
+        assert!(
+            s.save_control_plane(),
+            "a joined group makes the legacy token optional: {:?}",
+            s.notice
+        );
+        s.store.statics.push(StaticFolder {
+            name: "files".to_owned(),
+            root_dir: static_root().to_string_lossy().into_owned(),
+            allow_directory_listing: false,
+        });
+        s.apply();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sink.lock().map(|built| built.len()).unwrap_or(0) == 0 {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the engine never built a config");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let built = sink
+        .lock()
+        .expect("spy")
+        .last()
+        .cloned()
+        .expect("a built config");
+    assert!(
+        built.validated,
+        "an empty shared_secret is the group data key: {built:?}"
+    );
+    assert_eq!(built.groups, ["homelab"]);
+    assert!(!built.has_auth_token);
+
+    rt.update(|s, _| s.engine.stop());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rt.state.engine.phase() != &Phase::Stopped {
+        rt.frame(1.0 / 60.0);
+        assert!(
+            Instant::now() < deadline,
+            "stop never settled: {:?}",
+            rt.state.engine.phase()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn overview_renders_groups_peers_services_and_the_entitlement() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    let mut groups = std::collections::BTreeMap::new();
+    groups.insert(
+        "homelab".to_owned(),
+        GroupStatus {
+            kind: "derived".to_owned(),
+            scope_key_prefix: "g1:01234567".to_owned(),
+            control_phase: meshly_engine::ControlPhase::Registered,
+            last_error: None,
+            peers: vec![DiscoveredPeer {
+                node_id: "ab".repeat(32),
+                label: Some("box-two".to_owned()),
+                services: vec![DiscoveredService {
+                    name: "web".to_owned(),
+                    kind: Some("tcp".to_owned()),
+                    requires_service_secret: false,
+                }],
+            }],
+        },
+    );
+    rt.update(|s, _| {
+        s.tab = Tab::Overview;
+        s.engine.apply(EngineEvent::Status(EngineStatus {
+            groups,
+            auth: AuthStatus {
+                signed_in: true,
+                plan: Some("pro".to_owned()),
+                scopes: vec![
+                    "meshly.core.relay".to_owned(),
+                    "meshly.core.publish".to_owned(),
+                ],
+                ..AuthStatus::default()
+            },
+            ..EngineStatus::default()
+        }));
+    });
+    rt.frame(1.0 / 60.0);
+    let labels: String = nodes(&mut rt)
+        .into_iter()
+        .filter_map(|node| node.label)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    for expected in ["homelab", "box-two", "web", "Plan: pro", "relay", "publish"] {
+        assert!(
+            labels.contains(expected),
+            "the overview shows {expected:?}: {labels}"
+        );
+    }
+}
+
+#[test]
+fn signed_out_still_renders_every_tab_and_says_mesh_only() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    let tree = nodes(&mut rt);
+    for key in [
+        "nav-overview",
+        "nav-services",
+        "nav-devices",
+        "nav-preferences",
+    ] {
+        assert!(
+            node(&tree, key).is_some(),
+            "the shell keeps {key} while signed out"
+        );
+    }
+    let labels: String = tree
+        .into_iter()
+        .filter_map(|node| node.label)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(labels.contains("Mesh-only (signed out)"), "{labels}");
+}
+
+#[test]
+fn devices_renders_cloud_groups() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| {
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Ada".to_owned(),
+            email: "ada@example.com".to_owned(),
+        })));
+        s.net.inject(Event::Groups(vec![GroupRow {
+            id: "grp-1".to_owned(),
+            name: "homelab-cloud".to_owned(),
+            role: "owner".to_owned(),
+            scope_key_prefix: "g1:012345678".to_owned(),
+            device_count: 2,
+            created_at: 1_765_000_000_000,
+        }]));
+        s.tab = Tab::Devices;
+    });
+    rt.frame(1.0 / 60.0);
+    let labels: String = nodes(&mut rt)
+        .into_iter()
+        .filter_map(|node| node.label)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    for expected in ["homelab-cloud", "owner", "g1:012345678", "2 devices"] {
+        assert!(
+            labels.contains(expected),
+            "the Devices tree shows {expected:?}: {labels}"
+        );
+    }
+}
+
+#[test]
+fn an_entitlement_token_lives_in_the_keychain_and_sign_out_clears_it() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    let reference = entitlement_reference();
+    let token = "header.payload.signature";
+
+    rt.update(|s, _| {
+        s.net.inject(Event::Entitlement(Some(Entitlement {
+            token: token.to_owned(),
+            expires_at: 1_765_003_600,
+            node_id: FAKE_NODE.to_owned(),
+            plan: "pro".to_owned(),
+            scopes: vec!["meshly.core.relay".to_owned()],
+        })));
+        s.sync_net();
+    });
+    wait_secret(&mut rt, &reference, Some(token));
+    assert_eq!(rt.state.entitlement_token(), Some(token.to_owned()));
+    if let Ok(document) = std::fs::read_to_string(store_path()) {
+        assert!(
+            !document.contains(token),
+            "the entitlement token must never reach settings.json"
+        );
+    }
+
+    rt.update(|s, _| s.sign_out());
+    wait_secret(&mut rt, &reference, None);
+    assert_eq!(rt.state.entitlement_token(), None);
 }

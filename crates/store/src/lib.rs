@@ -67,6 +67,8 @@ pub mod keys {
     /// Added by this client (M2): the self-hosted control plane's server NodeID. The group token
     /// that goes with it lives in the keychain, never here.
     pub const CONTROL_PLANE: &str = "control-plane";
+    /// Added by P7: joined group names and credential kinds. Secrets live in the keychain.
+    pub const GROUPS: &str = "groups";
     /// Added by the updater: whether launch checks for updates (`None` = true).
     pub const CHECK_UPDATES: &str = "check-updates";
 }
@@ -81,6 +83,7 @@ pub const ALL_KEYS: &[&str] = &[
     keys::THEME,
     keys::WORKER_URL,
     keys::CONTROL_PLANE,
+    keys::GROUPS,
     keys::CHECK_UPDATES,
 ];
 
@@ -123,6 +126,10 @@ pub enum SecretScope {
     /// The meshly.link session cookie. Not a shared secret: an HTTP session the app persists so a
     /// launch can restore the session without sending the user back to the browser.
     Session,
+    /// One joined group's password or legacy token, keyed by group name.
+    Group,
+    /// The P6 entitlement token minted for this device's NodeID.
+    Entitlement,
 }
 
 /// The stable reference of one row's secret, as filed in the keychain and as the key of the
@@ -134,6 +141,8 @@ pub fn secret_reference(scope: SecretScope, id: &str, service: &str) -> String {
         SecretScope::Ssh => format!("ssh/{service}"),
         SecretScope::ControlPlane => "control-plane/group-token".to_owned(),
         SecretScope::Session => "session/meshly-link".to_owned(),
+        SecretScope::Group => format!("group/{service}"),
+        SecretScope::Entitlement => "session/entitlement-token".to_owned(),
     }
 }
 
@@ -214,6 +223,24 @@ impl ServiceKind {
             _ => ServiceKind::Tcp,
         }
     }
+}
+
+/// Whether a joined group's keychain secret is a password or a legacy token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupSecretKind {
+    #[default]
+    Password,
+    Token,
+}
+
+/// One joined group in `settings.json`: name + credential kind, never the secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredGroup {
+    pub name: String,
+    #[serde(default)]
+    pub kind: GroupSecretKind,
 }
 
 /// One direct connection: a peer reached by NodeID and service name, with no account.
@@ -303,8 +330,15 @@ pub struct Store {
     pub statics: Vec<StaticFolder>,
     #[serde(default, rename = "control-plane")]
     pub control: ControlPlaneSettings,
+    /// Joined node groups (P7); secrets live under `SecretScope::Group`.
+    #[serde(default, rename = "groups")]
+    pub groups: Vec<StoredGroup>,
     /// Whether the app silently checks GitHub Releases on launch (`None` = enabled).
-    #[serde(default, rename = "check-updates", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        rename = "check-updates",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub check_updates: Option<bool>,
 }
 
@@ -352,7 +386,9 @@ impl Store {
         } else {
             let base = std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+                })?;
             Some(base)
         }
     }
@@ -429,7 +465,10 @@ fn legacy_secrets(raw: &serde_json::Value) -> Vec<LegacySecret> {
     let mut found = Vec::new();
     if let Some(rows) = raw.get(keys::DIRECT_CONNECTIONS).and_then(|v| v.as_array()) {
         for row in rows {
-            let secret = row.get("sharedSecret").and_then(|v| v.as_str()).unwrap_or_default();
+            let secret = row
+                .get("sharedSecret")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             let (Some(id), Some(service)) = (
                 row.get("id").and_then(|v| v.as_str()),
                 row.get("service").and_then(|v| v.as_str()),
@@ -444,10 +483,16 @@ fn legacy_secrets(raw: &serde_json::Value) -> Vec<LegacySecret> {
             }
         }
     }
-    for (key, scope) in [(keys::STATIC_FOLDERS, SecretScope::Static), (keys::SSH_SERVERS, SecretScope::Ssh)] {
+    for (key, scope) in [
+        (keys::STATIC_FOLDERS, SecretScope::Static),
+        (keys::SSH_SERVERS, SecretScope::Ssh),
+    ] {
         if let Some(rows) = raw.get(key).and_then(|v| v.as_array()) {
             for row in rows {
-                let secret = row.get("shared_secret").and_then(|v| v.as_str()).unwrap_or_default();
+                let secret = row
+                    .get("shared_secret")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
                 let Some(name) = row.get("name").and_then(|v| v.as_str()) else {
                     continue;
                 };
@@ -499,7 +544,9 @@ pub struct KeychainSecrets {
 
 impl KeychainSecrets {
     pub fn system() -> KeychainSecrets {
-        KeychainSecrets { credentials: rune::credentials::Credentials::system() }
+        KeychainSecrets {
+            credentials: rune::credentials::Credentials::system(),
+        }
     }
 }
 
@@ -514,7 +561,11 @@ impl SecretStore for KeychainSecrets {
 
     fn write(&self, reference: &str, secret: &str) -> Result<(), SecretError> {
         self.credentials
-            .write(&keychain_service(reference), SECRET_ACCOUNT, secret.as_bytes())
+            .write(
+                &keychain_service(reference),
+                SECRET_ACCOUNT,
+                secret.as_bytes(),
+            )
             .map_err(|error| SecretError(format!("keychain write {reference}: {error}")))
     }
 
@@ -538,13 +589,20 @@ impl MemorySecrets {
 
     /// Every reference currently held, for a test's assertion.
     pub fn references(&self) -> Vec<String> {
-        self.entries.lock().map(|map| map.keys().cloned().collect()).unwrap_or_default()
+        self.entries
+            .lock()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
     }
 }
 
 impl SecretStore for MemorySecrets {
     fn read(&self, reference: &str) -> Result<Option<String>, SecretError> {
-        Ok(self.entries.lock().ok().and_then(|map| map.get(reference).cloned()))
+        Ok(self
+            .entries
+            .lock()
+            .ok()
+            .and_then(|map| map.get(reference).cloned()))
     }
 
     fn write(&self, reference: &str, secret: &str) -> Result<(), SecretError> {
@@ -578,7 +636,10 @@ pub enum StoreEvent {
     /// The document reached the disk.
     Saved,
     /// One secret's current value (`None` when the keychain has none).
-    Secret { reference: String, secret: Option<String> },
+    Secret {
+        reference: String,
+        secret: Option<String>,
+    },
     /// A file or keychain call failed; the message is the platform's own.
     Failed(String),
 }
@@ -601,14 +662,20 @@ struct Link {
 
 impl fmt::Debug for StoreIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoreIo").field("path", &self.path).finish_non_exhaustive()
+        f.debug_struct("StoreIo")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
     }
 }
 
 impl StoreIo {
     /// A handle for `path` whose secrets go to `secrets`.
     pub fn new(path: PathBuf, secrets: Arc<dyn SecretStore>) -> StoreIo {
-        StoreIo { path, secrets, link: None }
+        StoreIo {
+            path,
+            secrets,
+            link: None,
+        }
     }
 
     /// The document's path, for a test's assertions.
@@ -638,7 +705,10 @@ impl StoreIo {
 
     /// Files one secret in the keychain.
     pub fn write_secret(&mut self, reference: &str, secret: &str) {
-        self.send(Job::WriteSecret { reference: reference.to_owned(), secret: secret.to_owned() });
+        self.send(Job::WriteSecret {
+            reference: reference.to_owned(),
+            secret: secret.to_owned(),
+        });
     }
 
     /// Removes one secret from the keychain.
@@ -649,7 +719,11 @@ impl StoreIo {
     /// Takes every event the worker produced since the last call.
     pub fn poll(&mut self) -> Vec<StoreEvent> {
         match self.link.as_ref() {
-            Some(link) => link.inbox.lock().map(|mut queued| std::mem::take(&mut *queued)).unwrap_or_default(),
+            Some(link) => link
+                .inbox
+                .lock()
+                .map(|mut queued| std::mem::take(&mut *queued))
+                .unwrap_or_default(),
             None => Vec::new(),
         }
     }
@@ -769,10 +843,20 @@ fn getrandom(buffer: &mut [u8]) -> Result<(), ()> {
 /// Whether `raw` is a NodeID this client accepts: 64 lowercase hex characters (what
 /// `meshly-core-client id` prints) or the unpadded base32 form of the same key.
 pub fn is_valid_node_id(raw: &str) -> bool {
-    let hex = raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    let base32 = (52..=56).contains(&raw.len())
-        && raw.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'));
+    let hex = raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    let base32 = raw.len() == 52
+        && raw
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7'));
     hex || base32
+}
+
+/// Match `meshly-core`'s group-name rule: 1..=64 UTF-8 bytes, no control characters.
+pub fn is_valid_group_name(raw: &str) -> bool {
+    !raw.trim().is_empty() && raw.len() <= 64 && !raw.chars().any(char::is_control)
 }
 
 /// Whether `raw` is a service name the engine accepts (`[a-z0-9-]{1,32}`, no leading, trailing or
@@ -781,7 +865,10 @@ pub fn is_valid_service_name(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 32 {
         return false;
     }
-    if !raw.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
         return false;
     }
     !(raw.starts_with('-') || raw.ends_with('-') || raw.contains("--"))
@@ -823,9 +910,18 @@ mod tests {
     #[test]
     fn secret_accounts_are_per_service() {
         assert_eq!(secret_account("dev-1", "web"), "dev-1/web");
-        assert_ne!(secret_account("dev-1", "web"), secret_account("dev-1", "ssh"));
-        assert_eq!(secret_reference(SecretScope::Consume, "dev-1", "web"), "consume/dev-1/web");
-        assert_eq!(keychain_service("consume/dev-1/web"), "meshly-desktop/consume/dev-1/web");
+        assert_ne!(
+            secret_account("dev-1", "web"),
+            secret_account("dev-1", "ssh")
+        );
+        assert_eq!(
+            secret_reference(SecretScope::Consume, "dev-1", "web"),
+            "consume/dev-1/web"
+        );
+        assert_eq!(
+            keychain_service("consume/dev-1/web"),
+            "meshly-desktop/consume/dev-1/web"
+        );
         assert_ne!(
             secret_reference(SecretScope::Static, "", "web"),
             secret_reference(SecretScope::Ssh, "", "web"),
@@ -848,7 +944,11 @@ mod tests {
     fn a_document_round_trips_through_the_file() {
         let dir = temp_dir("round-trip");
         let path = dir.join("settings.json");
-        let mut store = Store { theme: Theme::Dark, locale: Some("zh".to_owned()), ..Store::default() };
+        let mut store = Store {
+            theme: Theme::Dark,
+            locale: Some("zh".to_owned()),
+            ..Store::default()
+        };
         store.enabled.insert("direct-abc-web".to_owned(), true);
         store.direct.push(DirectConnection {
             id: "direct-abc-web".to_owned(),
@@ -876,17 +976,30 @@ mod tests {
         store.save_to(&path).expect("save");
 
         let text = std::fs::read_to_string(&path).expect("read");
-        for key in ["enabled-services", "direct-connections", "ssh-servers", "static-folders", "control-plane"] {
-            assert!(text.contains(key), "{key} is written under the Tauri client's own name");
+        for key in [
+            "enabled-services",
+            "direct-connections",
+            "ssh-servers",
+            "static-folders",
+            "control-plane",
+        ] {
+            assert!(
+                text.contains(key),
+                "{key} is written under the Tauri client's own name"
+            );
         }
         let (back, legacy) = Store::load_from(&path).expect("load");
         assert_eq!(back, store);
-        assert!(legacy.is_empty(), "this client never writes a secret into the document");
+        assert!(
+            legacy.is_empty(),
+            "this client never writes a secret into the document"
+        );
     }
 
     #[test]
     fn a_missing_file_is_an_empty_document() {
-        let (store, legacy) = Store::load_from(&temp_dir("missing").join("nope.json")).expect("load");
+        let (store, legacy) =
+            Store::load_from(&temp_dir("missing").join("nope.json")).expect("load");
         assert!(store.is_default());
         assert!(legacy.is_empty());
     }
@@ -896,7 +1009,10 @@ mod tests {
         let path = temp_dir("corrupt").join("settings.json");
         std::fs::write(&path, "{not json").expect("write");
         assert!(Store::load_from(&path).is_err());
-        assert!(path.with_extension("json.corrupt").exists(), "the bad file is kept for a human");
+        assert!(
+            path.with_extension("json.corrupt").exists(),
+            "the bad file is kept for a human"
+        );
     }
 
     #[test]
@@ -923,8 +1039,14 @@ mod tests {
         assert_eq!(store.direct[0].kind, ServiceKind::Ssh);
         assert_eq!(store.statics.len(), 1);
         assert_eq!(store.ssh.len(), 1);
-        assert_eq!(legacy.len(), 3, "every plaintext secret is offered to the keychain");
-        assert!(legacy.iter().any(|s| s.reference == "consume/direct-aaaa-ssh/ssh" && s.secret == "deadbeefdeadbeef"));
+        assert_eq!(
+            legacy.len(),
+            3,
+            "every plaintext secret is offered to the keychain"
+        );
+        assert!(legacy.iter().any(
+            |s| s.reference == "consume/direct-aaaa-ssh/ssh" && s.secret == "deadbeefdeadbeef"
+        ));
 
         // The next write drops them: this client's rows have no secret field at all.
         store.save_to(&path).expect("save");
@@ -939,7 +1061,10 @@ mod tests {
         let secrets = MemorySecrets::new();
         assert_eq!(secrets.read("static/files").expect("read"), None);
         secrets.write("static/files", "abc").expect("write");
-        assert_eq!(secrets.read("static/files").expect("read"), Some("abc".to_owned()));
+        assert_eq!(
+            secrets.read("static/files").expect("read"),
+            Some("abc".to_owned())
+        );
         secrets.delete("static/files").expect("delete");
         assert_eq!(secrets.read("static/files").expect("read"), None);
     }
@@ -956,7 +1081,18 @@ mod tests {
     #[test]
     fn node_ids_and_service_names_are_validated() {
         assert!(is_valid_node_id(&"a".repeat(64)));
-        assert!(is_valid_node_id(&"a".repeat(52)), "unpadded base32 of the same key");
+        assert!(
+            is_valid_node_id(&"a".repeat(52)),
+            "unpadded RFC 4648 base32, lower case"
+        );
+        assert!(
+            is_valid_node_id(&"A".repeat(52)),
+            "unpadded RFC 4648 base32, upper case"
+        );
+        assert!(
+            !is_valid_node_id(&"a".repeat(56)),
+            "legacy z-base32 is rejected"
+        );
         assert!(!is_valid_node_id(&"A".repeat(64)), "hex is lower case");
         assert!(!is_valid_node_id("short"));
         assert!(is_valid_service_name("web-1"));
@@ -965,5 +1101,71 @@ mod tests {
         assert!(!is_valid_service_name("web--1"));
         assert!(is_valid_addr("127.0.0.1:0"));
         assert!(!is_valid_addr("localhost"));
+    }
+
+    #[test]
+    fn joined_groups_round_trip_and_default_to_password() {
+        let dir = temp_dir("groups");
+        let path = dir.join("settings.json");
+        let store = Store {
+            groups: vec![
+                StoredGroup {
+                    name: "homelab".to_owned(),
+                    kind: GroupSecretKind::Password,
+                },
+                StoredGroup {
+                    name: "legacy".to_owned(),
+                    kind: GroupSecretKind::Token,
+                },
+            ],
+            ..Store::default()
+        };
+        store.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("\"groups\""));
+        assert!(
+            !text.contains("secret"),
+            "only the kind is stored, never the secret"
+        );
+        let (back, legacy) = Store::load_from(&path).expect("load");
+        assert_eq!(back.groups, store.groups);
+        assert!(legacy.is_empty());
+    }
+
+    #[test]
+    fn a_document_without_groups_still_loads() {
+        let path = temp_dir("no-groups").join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write");
+        let (store, legacy) = Store::load_from(&path).expect("load");
+        assert_eq!(store.theme, Theme::Dark);
+        assert!(store.groups.is_empty());
+        assert!(legacy.is_empty());
+    }
+
+    #[test]
+    fn group_and_entitlement_secrets_have_stable_keychain_references() {
+        assert_eq!(
+            secret_reference(SecretScope::Group, "", "homelab"),
+            "group/homelab"
+        );
+        assert_eq!(
+            secret_reference(SecretScope::Entitlement, "", ""),
+            "session/entitlement-token"
+        );
+        assert_eq!(
+            keychain_service("group/homelab"),
+            "meshly-desktop/group/homelab"
+        );
+        assert!(ALL_KEYS.contains(&"groups"));
+    }
+
+    #[test]
+    fn group_names_match_the_engine_rule() {
+        assert!(is_valid_group_name("homelab"));
+        assert!(is_valid_group_name("Home Lab"));
+        assert!(!is_valid_group_name(""));
+        assert!(!is_valid_group_name("   "));
+        assert!(!is_valid_group_name(&"a".repeat(65)));
+        assert!(!is_valid_group_name("bad\nname"));
     }
 }

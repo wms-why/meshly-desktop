@@ -13,12 +13,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use reqwest::cookie::CookieStore;
 use rune::Waker;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
-use reqwest::cookie::CookieStore;
 use tokio::time::timeout;
 
 use crate::api;
@@ -101,9 +101,15 @@ impl Worker {
         waker: Arc<Mutex<Option<Waker>>>,
     ) -> Worker {
         let jar = Arc::new(reqwest::cookie::Jar::default());
-        let http = api::http(Arc::clone(&jar)).expect("a reqwest client with no TLS overrides builds");
+        let http =
+            api::http(Arc::clone(&jar)).expect("a reqwest client with no TLS overrides builds");
         Worker {
-            shared: Shared { inbox, waker, cookie: Arc::new(Mutex::new(None)), login_url: Arc::new(Mutex::new(None)) },
+            shared: Shared {
+                inbox,
+                waker,
+                cookie: Arc::new(Mutex::new(None)),
+                login_url: Arc::new(Mutex::new(None)),
+            },
             runtime: None,
             endpoint,
             jar,
@@ -140,6 +146,7 @@ impl Worker {
             Command::SignOut => self.sign_out(),
             Command::Refresh => self.refresh(),
             Command::Register { name, node_id } => self.register(&name, &node_id),
+            Command::MintToken { node_id } => self.mint_token(&node_id),
         }
     }
 
@@ -157,7 +164,8 @@ impl Worker {
                 Some(account) => {
                     let services = api::services(&http, &endpoint).await?;
                     let devices = api::devices(&http, &endpoint).await?;
-                    Ok(Some((account, services, devices)))
+                    let groups = api::groups(&http, &endpoint).await?;
+                    Ok(Some((account, services, devices, groups)))
                 }
             }
         }) {
@@ -166,11 +174,13 @@ impl Worker {
             Err(error) => return self.shared.emit(Event::Failed(error)),
         };
         match outcome {
-            Ok(Some((account, services, devices))) => {
+            Ok(Some((account, services, devices, groups))) => {
                 self.shared.emit(Event::Session(Session::SignedIn(account)));
-                self.shared.emit_cookie(export_cookie(&self.jar, &self.endpoint));
+                self.shared
+                    .emit_cookie(export_cookie(&self.jar, &self.endpoint));
                 self.shared.emit(Event::Services(services));
                 self.shared.emit(Event::Devices(devices));
+                self.shared.emit(Event::Groups(groups));
             }
             Ok(None) => {
                 self.forget_jar();
@@ -178,6 +188,8 @@ impl Worker {
                 self.shared.emit_cookie(None);
                 self.shared.emit(Event::Services(Vec::new()));
                 self.shared.emit(Event::Devices(Vec::new()));
+                self.shared.emit(Event::Groups(Vec::new()));
+                self.shared.emit(Event::Entitlement(None));
             }
             Err(error) => self.shared.emit(Event::Failed(error)),
         }
@@ -197,7 +209,8 @@ impl Worker {
         let runtime = match self.runtime() {
             Ok(runtime) => runtime.handle().clone(),
             Err(error) => {
-                self.shared.emit(Event::SignIn(SignInPhase::Failed(error.to_string())));
+                self.shared
+                    .emit(Event::SignIn(SignInPhase::Failed(error.to_string())));
                 self.shared.emit(Event::Failed(error));
                 return;
             }
@@ -212,7 +225,8 @@ impl Worker {
     fn open(&self, url: &str) {
         if let Err(error) = self.opener.open(url) {
             let reason = format!("could not open the browser: {error}");
-            self.shared.emit(Event::SignIn(SignInPhase::Failed(reason.clone())));
+            self.shared
+                .emit(Event::SignIn(SignInPhase::Failed(reason.clone())));
             self.shared.emit(Event::Failed(ApiError::Transport(reason)));
         }
     }
@@ -238,6 +252,8 @@ impl Worker {
         self.shared.emit_cookie(None);
         self.shared.emit(Event::Services(Vec::new()));
         self.shared.emit(Event::Devices(Vec::new()));
+        self.shared.emit(Event::Groups(Vec::new()));
+        self.shared.emit(Event::Entitlement(None));
     }
 
     // --- Register -----------------------------------------------------------------------------
@@ -247,7 +263,9 @@ impl Worker {
         let endpoint = self.endpoint.clone();
         let name = name.to_owned();
         let node_id = node_id.to_owned();
-        let outcome = match self.block_on(async move { api::register(&http, &endpoint, &name, &node_id).await }) {
+        let outcome = match self
+            .block_on(async move { api::register(&http, &endpoint, &name, &node_id).await })
+        {
             Ok(outcome) => outcome,
             Err(error) => return self.shared.emit(Event::Failed(error)),
         };
@@ -264,12 +282,45 @@ impl Worker {
         }
     }
 
+    // --- Entitlement --------------------------------------------------------------------------
+
+    fn mint_token(&mut self, node_id: &str) {
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let node_id = node_id.to_owned();
+        let outcome =
+            match self.block_on(async move { api::mint_token(&http, &endpoint, &node_id).await }) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if error == ApiError::Unauthorized {
+                        self.shared.emit(Event::Session(Session::SignedOut));
+                    }
+                    self.shared.emit(Event::Entitlement(None));
+                    self.shared.emit(Event::Failed(error));
+                    return;
+                }
+            };
+        match outcome {
+            Ok(Some(entitlement)) => self.shared.emit(Event::Entitlement(Some(entitlement))),
+            // 503: no signing key on this deployment. Not a banner-worthy failure.
+            Ok(None) => self.shared.emit(Event::Entitlement(None)),
+            Err(error) => {
+                if error == ApiError::Unauthorized {
+                    self.shared.emit(Event::Session(Session::SignedOut));
+                }
+                self.shared.emit(Event::Entitlement(None));
+                self.shared.emit(Event::Failed(error));
+            }
+        }
+    }
+
     // --- Plumbing -----------------------------------------------------------------------------
 
     fn runtime(&mut self) -> Result<&Runtime, ApiError> {
         if self.runtime.is_none() {
-            let runtime = Runtime::new()
-                .map_err(|error| ApiError::Transport(format!("could not start the network runtime: {error}")))?;
+            let runtime = Runtime::new().map_err(|error| {
+                ApiError::Transport(format!("could not start the network runtime: {error}"))
+            })?;
             self.runtime = Some(runtime);
         }
         // `Some` was just ensured; the unwrap names that rather than looping.
@@ -322,10 +373,20 @@ async fn handoff(
     let port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(error) => {
-            return fail(&shared, format!("could not read the loopback address: {error}"));
+            return fail(
+                &shared,
+                format!("could not read the loopback address: {error}"),
+            );
         }
     };
-    let url = format!("{}/login?client=meshly-client&callback_port={port}", endpoint.normalized());
+    let state = match random_state() {
+        Ok(state) => state,
+        Err(reason) => return fail(&shared, reason),
+    };
+    let url = format!(
+        "{}/login?client=meshly-client&callback_port={port}&state={state}",
+        endpoint.normalized()
+    );
     shared.set_login_url(Some(url.clone()));
     shared.emit(Event::SignIn(SignInPhase::Waiting { url: url.clone() }));
 
@@ -334,18 +395,15 @@ async fn handoff(
         return fail(&shared, format!("could not open the browser: {error}"));
     }
 
-    let accepted = timeout(HANDOFF_TIMEOUT, listener.accept()).await;
-    let mut stream = match accepted {
-        Err(_) => return fail(&shared, "the browser did not come back in 60 seconds".to_owned()),
-        Ok(Err(error)) => return fail(&shared, format!("the loopback connection failed: {error}")),
-        Ok(Ok((stream, _))) => stream,
-    };
-
-    let token = read_token(&mut stream).await;
-    // The browser gets its answer either way: a "done" page it can read, or a 400 it can report.
-    let _ = write_page(&mut stream, if token.is_some() { 200 } else { 400 }).await;
-    let Some(token) = token else {
-        return fail(&shared, "the loopback request carried no handoff token".to_owned());
+    let token = match timeout(HANDOFF_TIMEOUT, wait_for_callback(&listener, &state)).await {
+        Err(_) => {
+            return fail(
+                &shared,
+                "the browser did not come back in 60 seconds".to_owned(),
+            );
+        }
+        Ok(Err(reason)) => return fail(&shared, reason),
+        Ok(Ok(token)) => token,
     };
 
     shared.emit(Event::SignIn(SignInPhase::Exchanging));
@@ -369,7 +427,10 @@ async fn handoff(
             shared.set_login_url(None);
             shared.emit_cookie(None);
             shared.emit(Event::Session(Session::SignedOut));
-            fail(&shared, "the handoff exchange set no session cookie".to_owned());
+            fail(
+                &shared,
+                "the handoff exchange set no session cookie".to_owned(),
+            );
         }
         Err(error) => {
             shared.set_login_url(None);
@@ -388,6 +449,10 @@ async fn fetch_lists(shared: &Shared, http: &reqwest::Client, endpoint: &Endpoin
         Ok(devices) => shared.emit(Event::Devices(devices)),
         Err(error) => shared.emit(Event::Failed(error)),
     }
+    match api::groups(http, endpoint).await {
+        Ok(groups) => shared.emit(Event::Groups(groups)),
+        Err(error) => shared.emit(Event::Failed(error)),
+    }
 }
 
 fn fail(shared: &Shared, message: String) {
@@ -395,42 +460,94 @@ fn fail(shared: &Shared, message: String) {
     shared.emit(Event::SignIn(SignInPhase::Failed(message)));
 }
 
-/// Pulls `?token=…` out of the request-target on the first request line.
+/// A 128-bit hex CSRF nonce from the OS CSPRNG. The web route echoes it; a
+/// stray local request cannot inject a token without it.
+fn random_state() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| format!("could not generate a CSRF state: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+const MAX_STRAY_CALLBACKS: usize = 32;
+
+/// Waits for the one callback that carries both a token and our CSRF state.
+/// Every other request gets a 400 and the wait continues, bounded so a local
+/// flood cannot keep the handoff alive forever.
+async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Result<String, String> {
+    let mut strays = 0usize;
+    loop {
+        if strays >= MAX_STRAY_CALLBACKS {
+            return Err("too many invalid callback requests on the sign-in port".to_owned());
+        }
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .map_err(|error| format!("the loopback connection failed: {error}"))?;
+        let (route, token, state) = read_callback(&mut stream).await;
+        let accepted = route == "/auth/callback"
+            && state.as_deref() == Some(expected_state)
+            && token.is_some();
+        // The browser gets its answer either way: "done", or a 400 it can report.
+        let _ = write_page(&mut stream, if accepted { 200 } else { 400 }).await;
+        if accepted {
+            return Ok(token.expect("accepted callbacks have a token"));
+        }
+        strays += 1;
+    }
+}
+
+/// Reads the first request line and returns `(route, token, state)`.
 ///
-/// We speak no more HTTP than that: the head is read up to its blank line (a `read` returns
-/// whatever arrived, and a browser may split one request across two packets), and then only the
-/// first line and one query parameter are looked at. No keep-alive, no body, no header validation.
-/// The token is generated by meshly-web as alphanumerics, so it needs no URL decoding.
-async fn read_token(stream: &mut TcpStream) -> Option<String> {
+/// We speak no more HTTP than the head: no keep-alive, no body, no header
+/// validation. Token/state values are alphanumeric/hex, so they need no URL
+/// decoding.
+async fn read_callback(stream: &mut TcpStream) -> (String, Option<String>, Option<String>) {
     let mut buffer = vec![0u8; REQUEST_BUF_BYTES];
     let mut filled = 0;
     while filled < buffer.len() {
         if find(&buffer[..filled], b"\r\n\r\n").is_some() {
             break;
         }
-        let read = stream.read(&mut buffer[filled..]).await.ok()?;
+        let Ok(read) = stream.read(&mut buffer[filled..]).await else {
+            return (String::new(), None, None);
+        };
         if read == 0 {
             break;
         }
         filled += read;
     }
-    let request = std::str::from_utf8(&buffer[..filled]).ok()?;
-    let first_line = request.lines().next()?;
+    let Ok(request) = std::str::from_utf8(&buffer[..filled]) else {
+        return (String::new(), None, None);
+    };
+    let Some(first_line) = request.lines().next() else {
+        return (String::new(), None, None);
+    };
     let mut parts = first_line.split_whitespace();
-    let _method = parts.next()?;
-    let target = parts.next()?;
-    let query = target.split_once('?').map(|(_, query)| query)?;
+    let _method = parts.next();
+    let Some(target) = parts.next() else {
+        return (String::new(), None, None);
+    };
+    let (route, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut token = None;
+    let mut state = None;
     for pair in query.split('&') {
-        let (key, value) = pair.split_once('=')?;
-        if key == "token" && !value.is_empty() {
-            return Some(value.to_owned());
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "token" if !value.is_empty() => token = Some(value.to_owned()),
+            "state" if !value.is_empty() => state = Some(value.to_owned()),
+            _ => {}
         }
     }
-    None
+    (route.to_owned(), token, state)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|window| window == needle)
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
 }
 
 async fn write_page(stream: &mut TcpStream, status: u16) -> std::io::Result<()> {
@@ -498,22 +615,38 @@ mod tests {
     fn a_cookie_header_round_trips_through_a_fresh_jar() {
         let endpoint = Endpoint::new("https://meshly.link");
         let jar = reqwest::cookie::Jar::default();
-        restore_cookie(&jar, &endpoint, "better-auth.session_token=abc123; better-auth.session_data.a=dGVzdA==");
+        restore_cookie(
+            &jar,
+            &endpoint,
+            "better-auth.session_token=abc123; better-auth.session_data.a=dGVzdA==",
+        );
         let header = export_cookie(&jar, &endpoint).expect("the jar has the cookies back");
-        assert!(header.contains("better-auth.session_token=abc123"), "{header}");
-        assert!(header.contains("better-auth.session_data.a=dGVzdA=="), "a padded value keeps its =: {header}");
+        assert!(
+            header.contains("better-auth.session_token=abc123"),
+            "{header}"
+        );
+        assert!(
+            header.contains("better-auth.session_data.a=dGVzdA=="),
+            "a padded value keeps its =: {header}"
+        );
     }
 
     #[test]
     fn a_cookie_for_another_origin_is_not_exported() {
         let jar = reqwest::cookie::Jar::default();
         restore_cookie(&jar, &Endpoint::new("https://meshly.link"), "session=abc");
-        assert_eq!(export_cookie(&jar, &Endpoint::new("https://staging.meshly.link")), None);
+        assert_eq!(
+            export_cookie(&jar, &Endpoint::new("https://staging.meshly.link")),
+            None
+        );
     }
 
     #[test]
     fn an_empty_jar_exports_nothing() {
         let jar = reqwest::cookie::Jar::default();
-        assert_eq!(export_cookie(&jar, &Endpoint::new("https://meshly.link")), None);
+        assert_eq!(
+            export_cookie(&jar, &Endpoint::new("https://meshly.link")),
+            None
+        );
     }
 }

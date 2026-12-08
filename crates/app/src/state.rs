@@ -38,13 +38,15 @@ use rune::{ColorScheme, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
 use meshly_engine::{
-    Command, ConsumeRow, ConsumerPhase, ControlPlane, Engine, EngineConfig, LogLevel, PairOutcome, PairedService, Phase,
-    Services, SshForwardRow, SshRow, StaticRow,
+    Command, ConsumeRow, ConsumerPhase, ControlPlane, Engine, EngineConfig, GroupCredential,
+    JoinedGroup, LogLevel, PairOutcome, PairedService, Phase, Services, SshForwardRow, SshRow,
+    StaticRow,
 };
 use meshly_net::{Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
 use meshly_store::{
-    ControlPlaneSettings, DirectConnection, MemorySecrets, SecretScope, SecretStore, ServiceKind, SshServer,
-    StaticFolder, Store, StoreEvent, StoreIo, Theme, generate_secret, is_valid_addr, is_valid_node_id,
+    ControlPlaneSettings, DirectConnection, GroupSecretKind, MemorySecrets, SecretScope,
+    SecretStore, ServiceKind, SshServer, StaticFolder, Store, StoreEvent, StoreIo, StoredGroup,
+    Theme, generate_secret, is_valid_addr, is_valid_group_name, is_valid_node_id,
     is_valid_service_name, secret_reference, service_key,
 };
 use meshly_updater::{DEFAULT_RELEASES_URL, Updater};
@@ -136,6 +138,12 @@ pub struct Forms {
     pub register_name: TextEdit,
     /// The Worker URL field. Empty means the build's default; the placeholder shows it.
     pub worker_url: TextEdit,
+    /// A joined group's display name and its password/legacy token. The secret goes to the
+    /// keychain, never the document.
+    pub group_name: TextEdit,
+    pub group_secret: TextEdit,
+    /// Index into `GroupSecretKind`: 0 password, 1 legacy token.
+    pub group_kind: usize,
 }
 
 /// What the Worker URL field last did, so its own line can say so.
@@ -334,6 +342,9 @@ pub struct State {
     pub session_restored: bool,
     /// What the Worker URL field last did.
     pub worker: WorkerUrlState,
+    /// The `(email, node_id)` this session has already asked for an entitlement token, so a
+    /// frame loop does not mint on every poll.
+    pub entitlement_requested_for: Option<(String, String)>,
     /// The engine's log lines, oldest first, capped at [`LOG_CAPACITY`].
     pub logs: VecDeque<LogLine>,
     /// Everything outside the window: the launch-at-login registration, the tray, notifications.
@@ -358,11 +369,17 @@ impl State {
             // run follows the system, and writes nothing.
             store.theme = Theme::System;
         }
-        let mut state = State::with_store(store, path, Arc::new(meshly_store::KeychainSecrets::system()));
+        let mut state = State::with_store(
+            store,
+            path,
+            Arc::new(meshly_store::KeychainSecrets::system()),
+        );
         for secret in legacy {
             // A Tauri-era document's plaintext secret is moved into the keychain and dropped
             // from the document by the next save.
-            state.secrets.insert(secret.reference.clone(), secret.secret.clone());
+            state
+                .secrets
+                .insert(secret.reference.clone(), secret.secret.clone());
             state.io.write_secret(&secret.reference, &secret.secret);
         }
         state
@@ -402,6 +419,7 @@ impl State {
             cloud: Vec::new(),
             register_notice: None,
             session_restored: false,
+            entitlement_requested_for: None,
             worker: WorkerUrlState::Quiet,
             logs: VecDeque::new(),
             system: System::new(),
@@ -414,7 +432,10 @@ impl State {
     pub fn in_memory() -> State {
         State::with_store(
             Store::default(),
-            std::env::temp_dir().join(format!("meshly-desktop-in-memory-{}.json", std::process::id())),
+            std::env::temp_dir().join(format!(
+                "meshly-desktop-in-memory-{}.json",
+                std::process::id()
+            )),
             Arc::new(MemorySecrets::new()),
         )
     }
@@ -509,9 +530,26 @@ impl State {
             .iter()
             .map(|row| secret_reference(SecretScope::Consume, &row.id, &row.service))
             .collect();
-        out.extend(self.store.statics.iter().map(|row| secret_reference(SecretScope::Static, "", &row.name)));
-        out.extend(self.store.ssh.iter().map(|row| secret_reference(SecretScope::Ssh, "", &row.name)));
+        out.extend(
+            self.store
+                .statics
+                .iter()
+                .map(|row| secret_reference(SecretScope::Static, "", &row.name)),
+        );
+        out.extend(
+            self.store
+                .ssh
+                .iter()
+                .map(|row| secret_reference(SecretScope::Ssh, "", &row.name)),
+        );
         out.push(secret_reference(SecretScope::ControlPlane, "", ""));
+        out.extend(
+            self.store
+                .groups
+                .iter()
+                .map(|group| secret_reference(SecretScope::Group, "", &group.name)),
+        );
+        out.push(entitlement_reference());
         out.push(session_reference());
         out
     }
@@ -564,7 +602,11 @@ impl State {
         }
         let bind = {
             let typed = trimmed(&self.forms.direct_bind);
-            if typed.is_empty() { default_local_bind(&service, kind) } else { typed }
+            if typed.is_empty() {
+                default_local_bind(&service, kind)
+            } else {
+                typed
+            }
         };
         if !is_valid_addr(&bind) {
             self.notice = Some(t!("services.error.addr").to_owned());
@@ -635,7 +677,11 @@ impl State {
             return false;
         }
         let listing = self.forms.static_listing;
-        self.store.statics.push(StaticFolder { name: name.clone(), root_dir: dir, allow_directory_listing: listing });
+        self.store.statics.push(StaticFolder {
+            name: name.clone(),
+            root_dir: dir,
+            allow_directory_listing: listing,
+        });
         self.generate_secret(&secret_reference(SecretScope::Static, "", &name));
         self.forms.static_name.text.clear();
         self.forms.static_dir.text.clear();
@@ -677,7 +723,13 @@ impl State {
             (!typed.is_empty()).then_some(typed)
         };
         let keepalive = trimmed(&self.forms.ssh_keepalive).parse::<u64>().ok();
-        self.store.ssh.push(SshServer { name: name.clone(), local_addr: addr, user, keepalive_secs: keepalive, enabled: true });
+        self.store.ssh.push(SshServer {
+            name: name.clone(),
+            local_addr: addr,
+            user,
+            keepalive_secs: keepalive,
+            enabled: true,
+        });
         self.generate_secret(&secret_reference(SecretScope::Ssh, "", &name));
         self.forms.ssh_name.text.clear();
         self.forms.ssh_user.text.clear();
@@ -745,7 +797,15 @@ impl State {
     /// of the same code lands on the same row — and a re-pairing after a rotation replaces the secret
     /// without repointing an address a running tunnel may already be bound to.
     fn add_paired(&mut self, service: PairedService) -> PairEdit {
-        let PairedService { server, group, service, secret, bind, dsh, .. } = service;
+        let PairedService {
+            server,
+            group,
+            service,
+            secret,
+            bind,
+            dsh,
+            ..
+        } = service;
         let id = DirectConnection::make_id(&server, &service);
         let existing = self.store.direct.iter().any(|row| row.id == id);
         if !existing {
@@ -776,7 +836,9 @@ impl State {
         let configured = self.store.control.server_node_id.clone();
         let adopted = configured.is_none() && !self.secrets.contains_key(&control);
         if adopted {
-            self.store.control = ControlPlaneSettings { server_node_id: Some(server.clone()) };
+            self.store.control = ControlPlaneSettings {
+                server_node_id: Some(server.clone()),
+            };
             self.io.write_secret(&control, &group);
             self.secrets.insert(control, group);
         }
@@ -786,7 +848,13 @@ impl State {
         // control plane in one document.
         self.set_enabled(&service_key(&id, &service), true);
         self.forms.pair_payload.text.clear();
-        PairEdit { service, refreshed: existing, adopted, mismatch, dsh }
+        PairEdit {
+            service,
+            refreshed: existing,
+            adopted,
+            mismatch,
+            dsh,
+        }
     }
 
     // --- Account (meshly-web) -----------------------------------------------------------------
@@ -804,6 +872,11 @@ impl State {
     /// The devices meshly.link knows about, for the Devices page.
     pub fn devices(&self) -> &[Device] {
         self.net.devices()
+    }
+
+    /// The cloud groups this account belongs to (P7).
+    pub fn groups(&self) -> &[meshly_net::GroupRow] {
+        self.net.groups()
     }
 
     /// The last call's failure, in the words the account blocks show.
@@ -839,11 +912,16 @@ impl State {
     /// `enabled-services` stay, keyed by `serviceKey`, so signing back in restores the same rows.
     pub fn sign_out(&mut self) {
         self.register_notice = None;
+        self.entitlement_requested_for = None;
+        self.clear_entitlement();
         self.net.sign_out();
     }
 
     /// Asks meshly.link again for the session, the devices and the cloud rows.
     pub fn refresh_account(&mut self) {
+        // A manual Refresh is also the retry affordance after a transient mint failure or a plan
+        // upgrade, so forget the "already asked" marker and let `sync_net` mint again.
+        self.entitlement_requested_for = None;
         self.net.refresh();
     }
 
@@ -899,6 +977,53 @@ impl State {
             self.forms.register_name.text.clear();
             changed = true;
         }
+        if let Some(entitlement) = self.net.take_entitlement_update() {
+            let token = match entitlement {
+                Some(token) => {
+                    let reference = entitlement_reference();
+                    self.secrets.insert(reference.clone(), token.clone());
+                    self.io.write_secret(&reference, &token);
+                    Some(token)
+                }
+                None => {
+                    self.clear_entitlement();
+                    None
+                }
+            };
+            // An already-running engine keeps its config until the next Apply. A sign-in (or
+            // sign-out) must take effect immediately, but only the auth token may change here:
+            // preserve the control plane, joined groups and the services the running engine has,
+            // so unsaved form edits are not swept into the restart.
+            if self.engine.is_running()
+                && self.engine.config().control.is_some()
+                && self.engine.config().auth_token != token
+            {
+                let services = self.engine.config().services.clone();
+                let mut config = self.engine.config().clone();
+                config.auth_token = token;
+                self.engine.configure(config);
+                self.engine.apply_services(services);
+            }
+            changed = true;
+        }
+        // Mint once per `(account, node)`. `inject` in tests never starts the net thread, so the
+        // headless runs stay offline.
+        if !tooling_run()
+            && let Some(account) = self.net.session().account()
+            && let Some(node) = self.engine.node_id()
+        {
+            let key = (account.email.clone(), node.as_str().to_owned());
+            let held = self
+                .net
+                .entitlement()
+                .is_some_and(|row| row.node_id == node.as_str() && row.expires_at > unix_now());
+            if self.entitlement_requested_for.as_ref() != Some(&key) {
+                self.entitlement_requested_for = Some(key);
+                if !held {
+                    self.net.mint_token(node.as_str());
+                }
+            }
+        }
         changed
     }
 
@@ -931,8 +1056,14 @@ impl State {
         };
         // The default is the absence of an override, not an override that happens to spell it:
         // a document without the key is what a fresh install has.
-        self.store.worker_url = if endpoint.is_default() { None } else { Some(endpoint.normalized().to_owned()) };
+        self.store.worker_url = if endpoint.is_default() {
+            None
+        } else {
+            Some(endpoint.normalized().to_owned())
+        };
         self.forms.worker_url.text = self.store.worker_url.clone().unwrap_or_default();
+        self.entitlement_requested_for = None;
+        self.clear_entitlement();
         self.net.set_endpoint(endpoint);
         self.worker = WorkerUrlState::Saved;
         self.persist();
@@ -943,6 +1074,8 @@ impl State {
     pub fn reset_worker_url(&mut self) {
         self.store.worker_url = None;
         self.forms.worker_url.text.clear();
+        self.entitlement_requested_for = None;
+        self.clear_entitlement();
         self.net.set_endpoint(Endpoint::default());
         self.worker = WorkerUrlState::Reset;
         self.persist();
@@ -990,11 +1123,98 @@ impl State {
     /// from the document, the group token from the keychain.
     pub fn control_plane(&self) -> Option<ControlPlane> {
         let server_node_id = self.store.control.server_node_id.clone()?;
-        let group_token = self.secret(&secret_reference(SecretScope::ControlPlane, "", ""))?.to_owned();
-        if server_node_id.is_empty() || group_token.is_empty() {
+        if server_node_id.is_empty() {
             return None;
         }
-        Some(ControlPlane { server_node_id, group_token })
+        let group_token = self
+            .secret(&secret_reference(SecretScope::ControlPlane, "", ""))
+            .unwrap_or_default()
+            .to_owned();
+        // A multi-group config needs the server NodeID but not a legacy token.
+        if group_token.is_empty() && self.store.groups.is_empty() {
+            return None;
+        }
+        Some(ControlPlane {
+            server_node_id,
+            group_token,
+        })
+    }
+
+    /// The joined groups, credentials resolved from the keychain.
+    pub fn joined_groups(&self) -> Vec<JoinedGroup> {
+        self.store
+            .groups
+            .iter()
+            .filter_map(|group| {
+                let secret = self.secret(&secret_reference(SecretScope::Group, "", &group.name))?;
+                if secret.is_empty() {
+                    return None;
+                }
+                let credential = match group.kind {
+                    GroupSecretKind::Password => GroupCredential::Password(secret.to_owned()),
+                    GroupSecretKind::Token => GroupCredential::Token(secret.to_owned()),
+                };
+                Some(JoinedGroup {
+                    name: group.name.clone(),
+                    credential,
+                })
+            })
+            .collect()
+    }
+
+    /// The entitlement token the engine should present, if one is stored.
+    pub fn entitlement_token(&self) -> Option<String> {
+        self.secret(&entitlement_reference()).map(str::to_owned)
+    }
+
+    /// Adds a joined group: name in the document, secret only in the keychain.
+    pub fn add_group(&mut self) -> bool {
+        self.notice = None;
+        let name = trimmed(&self.forms.group_name);
+        let secret = trimmed(&self.forms.group_secret);
+        if !is_valid_group_name(&name) {
+            self.notice = Some(t!("preferences.groups.error.name").to_owned());
+            return false;
+        }
+        if self.store.groups.iter().any(|group| group.name == name) {
+            self.notice = Some(t!("preferences.groups.error.duplicate").to_owned());
+            return false;
+        }
+        if secret.is_empty() {
+            self.notice = Some(t!("preferences.groups.error.secret").to_owned());
+            return false;
+        }
+        let kind = if self.forms.group_kind == 1 {
+            GroupSecretKind::Token
+        } else {
+            GroupSecretKind::Password
+        };
+        let reference = secret_reference(SecretScope::Group, "", &name);
+        self.io.write_secret(&reference, &secret);
+        self.secrets.insert(reference, secret);
+        self.store.groups.push(StoredGroup { name, kind });
+        self.forms.group_name.text.clear();
+        self.forms.group_secret.text.clear();
+        self.touch();
+        true
+    }
+
+    /// Removes one joined group and erases its keychain secret.
+    pub fn remove_group(&mut self, index: usize) {
+        if index >= self.store.groups.len() {
+            return;
+        }
+        let group = self.store.groups.remove(index);
+        let reference = secret_reference(SecretScope::Group, "", &group.name);
+        self.secrets.remove(&reference);
+        self.io.delete_secret(&reference);
+        self.touch();
+    }
+
+    fn clear_entitlement(&mut self) {
+        let reference = entitlement_reference();
+        self.secrets.remove(&reference);
+        self.io.delete_secret(&reference);
     }
 
     /// Saves the self-hosted control plane: server NodeID into the document, group token into the
@@ -1006,14 +1226,22 @@ impl State {
             self.notice = Some(t!("services.error.node").to_owned());
             return false;
         }
-        if token.is_empty() {
+        // A joined group needs no legacy token; with no groups the token is still required.
+        if token.is_empty() && self.store.groups.is_empty() {
             self.notice = Some(t!("preferences.control.error.token").to_owned());
             return false;
         }
-        self.store.control = ControlPlaneSettings { server_node_id: Some(node) };
+        self.store.control = ControlPlaneSettings {
+            server_node_id: Some(node),
+        };
         let reference = secret_reference(SecretScope::ControlPlane, "", "");
-        self.io.write_secret(&reference, &token);
-        self.secrets.insert(reference, token);
+        if token.is_empty() {
+            self.secrets.remove(&reference);
+            self.io.delete_secret(&reference);
+        } else {
+            self.io.write_secret(&reference, &token);
+            self.secrets.insert(reference, token);
+        }
         self.forms.control_token.text.clear();
         self.notice = None;
         self.touch();
@@ -1042,7 +1270,11 @@ impl State {
                 name: row.name.clone(),
                 root_dir: PathBuf::from(&row.root_dir),
                 allow_directory_listing: row.allow_directory_listing,
-                shared_secret: self.secret(&secret_reference(SecretScope::Static, "", &row.name)).unwrap_or_default().to_owned(),
+                shared_secret: self
+                    .secret(&secret_reference(SecretScope::Static, "", &row.name))
+                    .unwrap_or_default()
+                    .to_owned(),
+                groups: Vec::new(),
             });
         }
         for row in &self.store.ssh {
@@ -1052,16 +1284,27 @@ impl State {
             services.ssh.push(SshRow {
                 name: row.name.clone(),
                 local_addr: row.local_addr.clone(),
-                shared_secret: self.secret(&secret_reference(SecretScope::Ssh, "", &row.name)).unwrap_or_default().to_owned(),
+                shared_secret: self
+                    .secret(&secret_reference(SecretScope::Ssh, "", &row.name))
+                    .unwrap_or_default()
+                    .to_owned(),
                 user: row.user.clone(),
                 keepalive_secs: row.keepalive_secs,
+                groups: Vec::new(),
             });
         }
         for row in self.candidates() {
             if !self.is_enabled(&row.key) {
                 continue;
             }
-            let secret = self.secret(&secret_reference(SecretScope::Consume, &row.id, &row.service)).unwrap_or_default().to_owned();
+            let secret = self
+                .secret(&secret_reference(
+                    SecretScope::Consume,
+                    &row.id,
+                    &row.service,
+                ))
+                .unwrap_or_default()
+                .to_owned();
             if row.kind == ServiceKind::Ssh {
                 services.ssh_forward.push(SshForwardRow {
                     name: row.service.clone(),
@@ -1069,12 +1312,14 @@ impl State {
                     shared_secret: secret,
                     user: row.user.clone(),
                     keepalive_secs: row.keepalive_secs,
+                    group: None,
                 });
             } else {
                 services.consume.push(ConsumeRow {
                     name: row.service.clone(),
                     local_bind: row.local_bind.clone(),
                     shared_secret: secret,
+                    group: None,
                 });
             }
         }
@@ -1091,6 +1336,8 @@ impl State {
         self.engine.configure(EngineConfig {
             identity_path: self.engine.config().identity_path.clone(),
             control: self.control_plane(),
+            groups: self.joined_groups(),
+            auth_token: self.entitlement_token(),
             services: self.services(),
         });
         self.engine.apply_services(self.services());
@@ -1115,9 +1362,21 @@ fn tooling_run() -> bool {
     rune::tooling::headless_run().is_some()
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// The keychain reference of the meshly.link session cookie.
 pub fn session_reference() -> String {
     secret_reference(SecretScope::Session, "", "")
+}
+
+/// The keychain reference of the P6 entitlement token.
+pub fn entitlement_reference() -> String {
+    secret_reference(SecretScope::Entitlement, "", "")
 }
 
 /// A Device row's registration time, `YYYY-MM-DD` in UTC, for the Devices list.
@@ -1126,7 +1385,8 @@ pub fn format_day(unix_ms: i64) -> String {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let day_of_era = z - era * 146_097;
-    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let year = year_of_era + era * 400;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let mp = (5 * day_of_year + 2) / 153;
@@ -1204,8 +1464,13 @@ pub fn setup(state: &mut State, waker: Waker) {
 pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     // The consumers' phases before the engine's events land: a *transition* into `Failed` is what
     // a notification is for, not the state itself (which would notify every frame).
-    let before: Vec<(String, ConsumerPhase)> =
-        state.engine.status().consumers.iter().map(|(name, row)| (name.clone(), row.phase)).collect();
+    let before: Vec<(String, ConsumerPhase)> = state
+        .engine
+        .status()
+        .consumers
+        .iter()
+        .map(|(name, row)| (name.clone(), row.phase))
+        .collect();
     let failed_before = match state.engine.phase() {
         Phase::Failed(message) => Some(message.clone()),
         _ => None,
@@ -1259,7 +1524,9 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         match meshly_updater::spawn_relaunch(&target, std::process::id()) {
             Ok(()) => tx.quit(),
             Err(error) => {
-                state.updater.inject(meshly_updater::Event::InstallFailed(error));
+                state
+                    .updater
+                    .inject(meshly_updater::Event::InstallFailed(error));
                 changed = true;
             }
         }
@@ -1292,7 +1559,11 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
 ///
 /// The decision is made here, on the frame thread — a notification posted while the window is in
 /// front is noise, and [`System::notify`] checks that before it spawns the post.
-fn notify_transitions(state: &mut State, before: &[(String, ConsumerPhase)], failed_before: Option<&str>) {
+fn notify_transitions(
+    state: &mut State,
+    before: &[(String, ConsumerPhase)],
+    failed_before: Option<&str>,
+) {
     let failures: Vec<(String, String)> = state
         .engine
         .status()
@@ -1301,7 +1572,9 @@ fn notify_transitions(state: &mut State, before: &[(String, ConsumerPhase)], fai
         .filter(|(_, row)| row.phase == ConsumerPhase::Failed)
         .filter(|(name, _)| {
             // Only the transition counts: a row that was already failed is not news.
-            !before.iter().any(|(was, phase)| was == *name && *phase == ConsumerPhase::Failed)
+            !before
+                .iter()
+                .any(|(was, phase)| was == *name && *phase == ConsumerPhase::Failed)
         })
         .map(|(name, row)| (name.clone(), row.last_error.clone().unwrap_or_default()))
         .collect();
@@ -1314,7 +1587,9 @@ fn notify_transitions(state: &mut State, before: &[(String, ConsumerPhase)], fai
     }
     for (name, row) in &state.engine.status().consumers {
         if row.phase == ConsumerPhase::Live
-            && before.iter().any(|(was, phase)| was == name && *phase == ConsumerPhase::Failed)
+            && before
+                .iter()
+                .any(|(was, phase)| was == name && *phase == ConsumerPhase::Failed)
         {
             state.system.clear_notification(format!("tunnel-{name}"));
         }
@@ -1365,8 +1640,10 @@ fn services_preview(s: &mut State) {
     ] {
         let id = DirectConnection::make_id(node, service);
         let key = service_key(&id, service);
-        s.secrets
-            .insert(secret_reference(SecretScope::Consume, &id, service), "0123456789abcdef".to_owned());
+        s.secrets.insert(
+            secret_reference(SecretScope::Consume, &id, service),
+            "0123456789abcdef".to_owned(),
+        );
         s.store.enabled.insert(key, true);
         s.store.direct.push(DirectConnection {
             id,
@@ -1379,13 +1656,19 @@ fn services_preview(s: &mut State) {
             created_at: 0,
         });
     }
-    s.secrets.insert(secret_reference(SecretScope::Static, "", "files"), "0123456789abcdef".to_owned());
+    s.secrets.insert(
+        secret_reference(SecretScope::Static, "", "files"),
+        "0123456789abcdef".to_owned(),
+    );
     s.store.statics.push(StaticFolder {
         name: "files".to_owned(),
         root_dir: "/srv/files".to_owned(),
         allow_directory_listing: true,
     });
-    s.secrets.insert(secret_reference(SecretScope::Ssh, "", "box"), "0123456789abcdef".to_owned());
+    s.secrets.insert(
+        secret_reference(SecretScope::Ssh, "", "box"),
+        "0123456789abcdef".to_owned(),
+    );
     s.store.ssh.push(SshServer {
         name: "box".to_owned(),
         local_addr: "127.0.0.1:22".to_owned(),
@@ -1408,10 +1691,12 @@ fn services_preview(s: &mut State) {
             ..meshly_engine::ConsumerStatus::default()
         },
     );
-    s.engine.apply(meshly_engine::EngineEvent::Status(meshly_engine::EngineStatus {
-        consumers,
-        ..meshly_engine::EngineStatus::default()
-    }));
+    s.engine.apply(meshly_engine::EngineEvent::Status(
+        meshly_engine::EngineStatus {
+            consumers,
+            ..meshly_engine::EngineStatus::default()
+        },
+    ));
     // One row the account sees at meshly.link: it arrives as a net event and `sync_net` maps it, so
     // the scene exercises the same path a real fetch takes. The merge puts it first, and its "via
     // cloud" badge and secret control only exist for cloud rows.
@@ -1424,8 +1709,13 @@ fn services_preview(s: &mut State) {
         expires_at: None,
     }]));
     s.sync_net();
-    s.store.enabled.insert(service_key("dev-home", "photos"), true);
-    s.secrets.insert(secret_reference(SecretScope::Consume, "dev-home", "photos"), "89abcdef01234567".to_owned());
+    s.store
+        .enabled
+        .insert(service_key("dev-home", "photos"), true);
+    s.secrets.insert(
+        secret_reference(SecretScope::Consume, "dev-home", "photos"),
+        "89abcdef01234567".to_owned(),
+    );
     // A pairing import that had just landed: the card's success line, plus the sentence a code that
     // carried the control plane adds to it.
     s.pair = PairState::Added(PairEdit {
@@ -1449,16 +1739,19 @@ fn devices(s: &mut State) {
 /// page's layout without a network, and `net.inject` is the seam the app's tests use too.
 fn account_preview(s: &mut State) {
     s.tab = Tab::Devices;
-    s.net.inject(meshly_net::Event::Session(Session::SignedIn(meshly_net::Account {
-        name: "Ada Lovelace".to_owned(),
-        email: "ada@meshly.link".to_owned(),
-    })));
+    s.net.inject(meshly_net::Event::Session(Session::SignedIn(
+        meshly_net::Account {
+            name: "Ada Lovelace".to_owned(),
+            email: "ada@meshly.link".to_owned(),
+        },
+    )));
     s.net.inject(meshly_net::Event::Services(vec![ServiceRow {
         device_id: "dev-home".to_owned(),
         device_name: "home-server".to_owned(),
         service: "photos".to_owned(),
         kind: "static".to_owned(),
-        target_node_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        target_node_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .to_owned(),
         expires_at: None,
     }]));
     s.net.inject(meshly_net::Event::Devices(vec![
@@ -1486,9 +1779,10 @@ fn account_preview(s: &mut State) {
 /// needs a browser to look at.
 fn account_waiting(s: &mut State) {
     s.tab = Tab::Preferences;
-    s.net.inject(meshly_net::Event::SignIn(SignInPhase::Waiting {
-        url: "https://meshly.link/login?client=meshly-client&callback_port=52143".to_owned(),
-    }));
+    s.net
+        .inject(meshly_net::Event::SignIn(SignInPhase::Waiting {
+            url: "https://meshly.link/login?client=meshly-client&callback_port=52143".to_owned(),
+        }));
     s.sync_net();
 }
 
@@ -1521,11 +1815,15 @@ fn preferences_log(s: &mut State) {
         "meshly_core_client::consume: web -> connected",
         "meshly_core_client::consume: files listening on 127.0.0.1:19090",
     ] {
-        s.logs.push_back(LogLine { level: LogLevel::Info, line: line.to_owned() });
+        s.logs.push_back(LogLine {
+            level: LogLevel::Info,
+            line: line.to_owned(),
+        });
     }
     s.logs.push_back(LogLine {
         level: LogLevel::Warn,
-        line: "meshly_core_client::consume: shell dial failed: direct and relay both timed out".to_owned(),
+        line: "meshly_core_client::consume: shell dial failed: direct and relay both timed out"
+            .to_owned(),
     });
 }
 
@@ -1631,9 +1929,15 @@ mod tests {
         let mut state = State::in_memory();
         state.store.theme = Theme::Light;
         assert_eq!(state.scheme(), ColorScheme::Light);
-        assert!(!state.is_dark(true), "an explicit light theme wins over a dark system");
+        assert!(
+            !state.is_dark(true),
+            "an explicit light theme wins over a dark system"
+        );
         state.store.theme = Theme::Dark;
-        assert!(state.is_dark(false), "an explicit dark theme wins over a light system");
+        assert!(
+            state.is_dark(false),
+            "an explicit dark theme wins over a light system"
+        );
         state.set_theme(Theme::System);
         assert!(state.is_dark(true), "system follows the OS");
         assert!(!state.is_dark(false));
@@ -1649,7 +1953,10 @@ mod tests {
         assert!(state.set_locale(zh));
         assert_eq!(state.locale, zh);
         assert_eq!(state.store.locale.as_deref(), Some("zh"));
-        assert!(!state.set_locale(zh), "picking the same language again changes nothing");
+        assert!(
+            !state.set_locale(zh),
+            "picking the same language again changes nothing"
+        );
         state.set_locale(0);
     }
 
@@ -1683,7 +1990,11 @@ mod tests {
         };
         let merged = merge_rows(std::slice::from_ref(&cloud), std::slice::from_ref(&direct));
         assert_eq!(merged.len(), 1, "one row per serviceKey(id, service)");
-        assert_eq!(merged[0].source, RowSource::Cloud, "the cloud row wins, as in the Tauri client");
+        assert_eq!(
+            merged[0].source,
+            RowSource::Cloud,
+            "the cloud row wins, as in the Tauri client"
+        );
         assert_eq!(merged[0].key, "dev-1:web");
 
         // A direct row for a *different* service on the same device survives.
@@ -1724,18 +2035,30 @@ mod tests {
             state.secrets.insert(reference, "s3cret".to_owned());
         }
         // Only the ssh row is switched on.
-        state.store.enabled.insert("direct-aaaaaaaa-shell:shell".to_owned(), true);
+        state
+            .store
+            .enabled
+            .insert("direct-aaaaaaaa-shell:shell".to_owned(), true);
 
         let services = state.services();
-        assert!(services.consume.is_empty(), "a disabled row is not published");
+        assert!(
+            services.consume.is_empty(),
+            "a disabled row is not published"
+        );
         assert_eq!(services.ssh_forward.len(), 1);
         assert_eq!(services.ssh_forward[0].name, "shell");
         assert_eq!(services.ssh_forward[0].user.as_deref(), Some("ubuntu"));
 
-        state.store.enabled.insert("direct-aaaaaaaa-web:web".to_owned(), true);
+        state
+            .store
+            .enabled
+            .insert("direct-aaaaaaaa-web:web".to_owned(), true);
         let services = state.services();
         assert_eq!(services.consume.len(), 1);
         assert_eq!(services.consume[0].name, "web");
-        assert!(services.ssh_forward.iter().all(|row| row.name != "web"), "kind = ssh never lands in [[consume]]");
+        assert!(
+            services.ssh_forward.iter().all(|row| row.name != "web"),
+            "kind = ssh never lands in [[consume]]"
+        );
     }
 }

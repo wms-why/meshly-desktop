@@ -56,6 +56,10 @@ Bumping:
   is signed in. Devices may *say* its list needs an account; it still draws.
 - **`shared_secret` lives in the system keychain** (`rune::credentials`), never in the JSON document.
   A copy button for it is not optional — it is the only way a user gets the secret to another device.
+- **Group secrets and entitlement tokens live only in the keychain.** A joined group's password or
+  legacy token is filed under `SecretScope::Group` (`group/<name>`); the P6 entitlement token is
+  `SecretScope::Entitlement` (`session/entitlement-token`). `settings.json` stores only
+  `{ name, kind }` for a group — never a credential.
 - **`{id}/{service}` is the service key.** Cloud rows and direct rows merge by it; do not invent a
   second identity.
 - **The meshly.link session is the cookie jar**, and the jar's cookie is a keychain secret
@@ -67,6 +71,13 @@ Bumping:
   not put an icon in the menu bar, register a login item, post a notification or claim the
   single-instance name: gate every one of them on `rune::is_headless()` (see `system::attach`), and
   let `rune::login_item`'s own in-memory backend stand in for the OS in tests.
+
+## NodeIDs
+
+The canonical NodeID is **64 lowercase hex characters**, matching
+`docs/open-core-feature-gating.md §9`. The 52-character unpadded RFC 4648 base32 form is accepted on
+input and normalized to hex; the legacy 56-character z-base32 form is rejected. Every surface
+(`overview`, devices, logs) prints the canonical hex form.
 
 ## Packaging
 
