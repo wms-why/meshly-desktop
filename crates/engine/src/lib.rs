@@ -113,6 +113,16 @@ pub fn node_id(identity_path: Option<&Path>) -> Result<String, IdentityError> {
     core_client::node_id(identity_path).map_err(|error| IdentityError(format!("{error:#}")))
 }
 
+/// A fresh public uuid (`https://{uuid}.{base domain}`) for a row the user just published.
+///
+/// meshly-core's own generator — canonical lowercase v4, hyphenated — because the server indexes
+/// the reverse map with exactly this string: a locally invented format would be refused at the
+/// `Publish` frame, or worse, reachable through two spellings. The identifier is not a credential
+/// (it is the address a visitor uses) but it is not a log line either; see [`ExposeRow`]'s `Debug`.
+pub fn new_public_uuid() -> String {
+    meshly_core_common::uuid::new_public_uuid()
+}
+
 // --- Shared contract types --------------------------------------------------------------------
 
 /// A meshly node identity: the public half of `identity.key`, rendered the way meshly-core prints
@@ -478,6 +488,28 @@ pub struct AuthStatus {
     pub warning: Option<String>,
 }
 
+/// Where one public (`uuid`) endpoint stands, as meshly-core reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PublisherPhase {
+    /// Declared in the config, not yet acknowledged by the server.
+    #[default]
+    Pending,
+    /// The server answered; `public_url` is live.
+    Published,
+    /// The server refused (an old server, a uuid collision). Group access is unaffected.
+    Failed,
+}
+
+/// One public endpoint, keyed by **service name** (the same name the row carries).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublisherRow {
+    pub phase: PublisherPhase,
+    /// The authoritative `https://{uuid}.{base domain}` from the server's own acknowledgement.
+    /// Never assembled here: the base domain is the server's to name.
+    pub public_url: Option<String>,
+    pub last_error: Option<String>,
+}
+
 /// Everything the status plumbing carries: the control plane plus one row per consumer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineStatus {
@@ -485,6 +517,8 @@ pub struct EngineStatus {
     pub consumers: BTreeMap<String, ConsumerStatus>,
     /// Per-group state and discovery, keyed by local group name.
     pub groups: BTreeMap<String, GroupStatus>,
+    /// Public (`uuid`) endpoints, keyed by service name. A service without a uuid has no row.
+    pub publishers: BTreeMap<String, PublisherRow>,
     /// P6 entitlement/auth status; default is signed out.
     pub auth: AuthStatus,
 }
@@ -552,17 +586,20 @@ impl Services {
 
 /// One `[[expose]]` row. Addresses stay strings here: the engine parses them, so `app` never
 /// names a meshly-core type and a bad address surfaces as the engine's own message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExposeRow {
     pub name: String,
     pub local_addr: String,
     pub shared_secret: String,
     /// Groups this service is visible to; empty = the only joined group.
     pub groups: Vec<String>,
+    /// Public publishing identifier; `None` = group-only, reachable through the HMAC handshake
+    /// alone. Set, the server relays `https://{uuid}.{base domain}` to this service.
+    pub uuid: Option<String>,
 }
 
 /// One `[[static]]` row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StaticRow {
     pub name: String,
     pub root_dir: PathBuf,
@@ -570,6 +607,38 @@ pub struct StaticRow {
     pub shared_secret: String,
     /// Groups this service is visible to; empty = the only joined group.
     pub groups: Vec<String>,
+    /// Public publishing identifier; `None` = group-only (see [`ExposeRow::uuid`]).
+    pub uuid: Option<String>,
+}
+
+// A `uuid` is the address a stranger can reach: it is the only part of a published service that is
+// safe to hand out, which is exactly why a log line (or a panic's `Debug`) must not hand it out. The
+// derived `Debug` would print it verbatim, so these two rows redact it the way `EngineConfig`
+// redacts its entitlement token. It stays in `PartialEq`: two rows differing only by uuid are two
+// different publishes.
+impl fmt::Debug for ExposeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExposeRow")
+            .field("name", &self.name)
+            .field("local_addr", &self.local_addr)
+            .field("shared_secret", &self.shared_secret.as_str().len())
+            .field("groups", &self.groups)
+            .field("uuid", &self.uuid.as_ref().map(|_| "\u{2026}"))
+            .finish()
+    }
+}
+
+impl fmt::Debug for StaticRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticRow")
+            .field("name", &self.name)
+            .field("root_dir", &self.root_dir)
+            .field("allow_directory_listing", &self.allow_directory_listing)
+            .field("shared_secret", &self.shared_secret.as_str().len())
+            .field("groups", &self.groups)
+            .field("uuid", &self.uuid.as_ref().map(|_| "\u{2026}"))
+            .finish()
+    }
 }
 
 /// One `[[ssh]]` row (provider side).
@@ -1387,6 +1456,7 @@ fn idle_status(control: bool) -> EngineStatus {
         },
         consumers: BTreeMap::new(),
         groups: BTreeMap::new(),
+        publishers: BTreeMap::new(),
         auth: AuthStatus::default(),
     }
 }
@@ -1453,7 +1523,7 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
             local_addr: addr("expose", &row.name, &row.local_addr)?,
             shared_secret: secret(&row.shared_secret),
             groups: row.groups.clone(),
-            uuid: None,
+            uuid: public_uuid("expose", &row.name, row.uuid.as_deref())?,
         });
     }
     for row in &services.statics {
@@ -1463,8 +1533,33 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
             allow_directory_listing: row.allow_directory_listing,
             shared_secret: secret(&row.shared_secret),
             groups: row.groups.clone(),
-            uuid: None,
+            uuid: public_uuid("static", &row.name, row.uuid.as_deref())?,
         });
+    }
+    // One uuid is one public endpoint. Two services sharing it would make the server's reverse
+    // map ambiguous (upstream refuses it too), and the two names are what a user can act on, so the
+    // sentence names them rather than echoing the identifier.
+    let mut published: Vec<(&str, &str, &str)> = Vec::new();
+    for (table, name, uuid) in root
+        .expose
+        .iter()
+        .map(|row| ("expose", row.name.as_str(), row.uuid.as_deref()))
+        .chain(
+            root.static_services
+                .iter()
+                .map(|row| ("static", row.name.as_str(), row.uuid.as_deref())),
+        )
+    {
+        let Some(uuid) = uuid else { continue };
+        if let Some((previous_table, previous_name, _)) =
+            published.iter().find(|(_, _, seen)| *seen == uuid)
+        {
+            return Err(format!(
+                "{table} {name:?}: that public identifier is already used by \
+                 {previous_table} {previous_name:?} — each uuid is one endpoint"
+            ));
+        }
+        published.push((table, name, uuid));
     }
     for row in &services.ssh {
         root.ssh.push(core_config::SshExposeConfig {
@@ -1501,6 +1596,23 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
 fn secret(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// A row's public uuid, checked by meshly-core's own validator before it reaches the config.
+///
+/// Upstream validates again (and rejects duplicates) when the config is loaded, but its message
+/// names a TOML table and a line the user never wrote: this layer is what the UI shows. No uuid
+/// parser of our own — the canonical form is meshly-core's to define, and one implementation means
+/// one answer for input the UI generated itself.
+fn public_uuid(table: &str, name: &str, raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    meshly_core_common::uuid::validate_public_uuid(raw).map_err(|_| {
+        format!(
+            "{table} {name:?}: the public identifier must be a 36-character lowercase v4 uuid \
+             (for example 3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70)"
+        )
+    })?;
+    Ok(Some(raw.to_owned()))
 }
 
 fn addr(table: &str, name: &str, raw: &str) -> Result<std::net::SocketAddr, String> {
@@ -1625,6 +1737,21 @@ fn translate_status(status: core_client::RuntimeSnapshot) -> EngineStatus {
                 (name, group)
             })
             .collect(),
+        // The key is the service name: that is what a published row and its status agree on, and
+        // it is the only identity both sides have. `PublisherStatus::uuid` is deliberately not
+        // mirrored — the row's own document already holds it.
+        publishers: status
+            .publishers
+            .into_iter()
+            .map(|(name, publisher)| {
+                let row = PublisherRow {
+                    phase: translate_publisher(publisher.state),
+                    public_url: publisher.public_url,
+                    last_error: publisher.last_error,
+                };
+                (name, row)
+            })
+            .collect(),
         auth: AuthStatus {
             signed_in: status.auth.signed_in,
             source: status.auth.source,
@@ -1634,6 +1761,14 @@ fn translate_status(status: core_client::RuntimeSnapshot) -> EngineStatus {
             expires_at: status.auth.expires_at,
             warning: status.auth.warning,
         },
+    }
+}
+
+fn translate_publisher(state: core_client::PublisherState) -> PublisherPhase {
+    match state {
+        core_client::PublisherState::Pending => PublisherPhase::Pending,
+        core_client::PublisherState::Published => PublisherPhase::Published,
+        core_client::PublisherState::Failed => PublisherPhase::Failed,
     }
 }
 
@@ -2007,6 +2142,7 @@ mod tests {
                 local_addr: "127.0.0.1:8080".to_owned(),
                 shared_secret: "s3cret".to_owned(),
                 groups: Vec::new(),
+                uuid: None,
             }],
             statics: vec![StaticRow {
                 name: "files".to_owned(),
@@ -2014,6 +2150,7 @@ mod tests {
                 allow_directory_listing: true,
                 shared_secret: "s3cret".to_owned(),
                 groups: Vec::new(),
+                uuid: None,
             }],
             ssh: vec![SshRow {
                 name: "shell".to_owned(),
@@ -2072,6 +2209,7 @@ mod tests {
                     local_addr: "127.0.0.1:8080".to_owned(),
                     shared_secret: "  ".to_owned(),
                     groups: Vec::new(),
+                    uuid: None,
                 }],
                 ..Services::default()
             },
@@ -2208,6 +2346,40 @@ mod tests {
         assert!(!credential.contains("password-secret"));
     }
 
+    /// A published row's uuid is not a credential but it is the address a stranger can reach, so
+    /// neither `Debug` nor an error message may print it. Both rows redact it, and the shared
+    /// secret with it.
+    #[test]
+    fn a_published_row_keeps_its_uuid_and_secret_out_of_debug_and_errors() {
+        const UUID: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let services = Services {
+            expose: vec![ExposeRow {
+                name: "tcp".to_owned(),
+                local_addr: "127.0.0.1:8080".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+                groups: Vec::new(),
+                uuid: Some(UUID.to_owned()),
+            }],
+            statics: vec![StaticRow {
+                name: "files".to_owned(),
+                root_dir: std::env::temp_dir(),
+                allow_directory_listing: false,
+                shared_secret: "s3cret".to_owned(),
+                groups: Vec::new(),
+                uuid: Some(UUID.to_owned()),
+            }],
+            ..Services::default()
+        };
+        let debug = format!("{services:?}");
+        assert!(!debug.contains(UUID), "a uuid is never printed: {debug}");
+        assert!(!debug.contains("s3cret"), "nor a service secret: {debug}");
+        assert!(debug.contains("files") && debug.contains("tcp"), "{debug}");
+
+        let error = root_config(&config_with(services))
+            .expect_err("both rows name the same endpoint");
+        assert!(!error.contains(UUID), "nor in a refusal: {error}");
+    }
+
     #[test]
     fn the_five_tables_land_in_the_five_engine_sections() {
         let root = root_config(&config_with(tables())).expect("the tables build");
@@ -2223,6 +2395,136 @@ mod tests {
         assert!(root.static_services[0].allow_directory_listing);
         assert_eq!(root.consume[0].local_bind.port(), 0);
         root.validate().expect("a complete client config validates");
+    }
+
+    #[test]
+    fn a_public_uuid_reaches_the_config_and_a_group_only_row_stays_none() {
+        const UUID: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let services = Services {
+            expose: vec![ExposeRow {
+                name: "tcp".to_owned(),
+                local_addr: "127.0.0.1:8080".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+                groups: Vec::new(),
+                uuid: Some(UUID.to_owned()),
+            }],
+            statics: vec![StaticRow {
+                name: "files".to_owned(),
+                root_dir: std::env::temp_dir(),
+                allow_directory_listing: false,
+                shared_secret: "s3cret".to_owned(),
+                groups: Vec::new(),
+                uuid: None,
+            }],
+            ..Services::default()
+        };
+        let root = root_config(&config_with(services)).expect("the tables build");
+        assert_eq!(
+            root.expose[0].uuid.as_deref(),
+            Some(UUID),
+            "the uuid is the config's public endpoint"
+        );
+        assert_eq!(
+            root.static_services[0].uuid, None,
+            "no uuid means group-only, exactly as before"
+        );
+        root.validate()
+            .expect("a public endpoint on a client config validates");
+    }
+
+    #[test]
+    fn a_malformed_or_duplicated_public_uuid_is_refused_with_a_sentence() {
+        let row = |uuid: &str| StaticRow {
+            name: "files".to_owned(),
+            root_dir: std::env::temp_dir(),
+            allow_directory_listing: false,
+            shared_secret: "s3cret".to_owned(),
+            groups: Vec::new(),
+            uuid: Some(uuid.to_owned()),
+        };
+        for bad in [
+            "not-a-uuid",
+            // Uppercase is a second spelling of the same endpoint, so it is refused.
+            "3F2A1C9E-7B4D-4A10-9C2E-6F8B1D3A5C70",
+            "3f2a1c9e7b4d4a109c2e6f8b1d3a5c70",
+        ] {
+            let error = root_config(&config_with(Services {
+                statics: vec![row(bad)],
+                ..Services::default()
+            }))
+            .expect_err("a malformed uuid is refused");
+            assert!(error.contains("static"), "{error}");
+            assert!(error.contains("files"), "{error}");
+            assert!(
+                error.contains("36-character lowercase v4 uuid"),
+                "the message says what a uuid has to look like: {error}"
+            );
+            assert!(!error.contains(bad), "the message does not echo the value");
+        }
+
+        // One uuid is one endpoint: two rows cannot share it.
+        let shared = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let error = root_config(&config_with(Services {
+            expose: vec![ExposeRow {
+                name: "tcp".to_owned(),
+                local_addr: "127.0.0.1:8080".to_owned(),
+                shared_secret: "s3cret".to_owned(),
+                groups: Vec::new(),
+                uuid: Some(shared.to_owned()),
+            }],
+            statics: vec![row(shared)],
+            ..Services::default()
+        }))
+        .expect_err("a duplicate uuid is refused");
+        assert!(error.contains("\"files\""), "{error}");
+        assert!(error.contains("expose \"tcp\""), "the earlier row is named: {error}");
+        assert!(!error.contains(shared), "the message does not echo the value");
+    }
+
+    #[test]
+    fn public_endpoint_status_translates_through_the_three_phases() {
+        let mut snapshot = snapshot(core_client::ControlState::Registered, None);
+        snapshot.publishers = BTreeMap::from([
+            (
+                "files".to_owned(),
+                core_client::PublisherStatus {
+                    state: core_client::PublisherState::Published,
+                    uuid: Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".to_owned()),
+                    public_url: Some("https://3f2a1c9e.example.test".to_owned()),
+                    last_error: None,
+                },
+            ),
+            (
+                "tcp".to_owned(),
+                core_client::PublisherStatus {
+                    state: core_client::PublisherState::Pending,
+                    ..core_client::PublisherStatus::default()
+                },
+            ),
+            (
+                "photos".to_owned(),
+                core_client::PublisherStatus {
+                    state: core_client::PublisherState::Failed,
+                    last_error: Some("the server does not relay".to_owned()),
+                    ..core_client::PublisherStatus::default()
+                },
+            ),
+        ]);
+
+        let status = translate_status(snapshot);
+        assert_eq!(status.publishers.len(), 3, "keyed by service name");
+        let files = &status.publishers["files"];
+        assert_eq!(files.phase, PublisherPhase::Published);
+        assert_eq!(files.public_url.as_deref(), Some("https://3f2a1c9e.example.test"));
+        assert_eq!(files.last_error, None);
+        assert_eq!(status.publishers["tcp"].phase, PublisherPhase::Pending);
+        let photos = &status.publishers["photos"];
+        assert_eq!(photos.phase, PublisherPhase::Failed);
+        assert_eq!(photos.last_error.as_deref(), Some("the server does not relay"));
+        assert_eq!(
+            photos.public_url, None,
+            "a refused endpoint has no URL to show"
+        );
     }
 
     #[test]

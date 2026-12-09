@@ -334,11 +334,16 @@ mod tests {
     }
 
     #[test]
-    fn nav_icons_are_square_tintable_strokes() {
-        for icon in icons::NAV {
+    fn icons_are_square_tintable_strokes() {
+        for icon in icons::ALL {
             assert!(icon.view > 0.0, "{} has a view box", icon.name);
-            assert!(icon.body.contains("currentColor"), "{} takes the text colour", icon.name);
+            assert!(
+                icon.body.contains("currentColor"),
+                "{} takes the text colour",
+                icon.name
+            );
             assert!(!icon.body.contains("rgb("), "{} is flat, not painted", icon.name);
+            assert!(icon.body.len() > 40, "{} has a body", icon.name);
         }
     }
 }
