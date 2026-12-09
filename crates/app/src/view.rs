@@ -944,11 +944,186 @@ fn static_row(s: &State, index: usize, row: &meshly_store::StaticFolder, k: &Kit
             })
             .font(k.ty.caption())
             .color(k.c.text_faint),
+            public_controls(s, index, row, k),
         ],
         secret_controls(s, &reference, &format!("static-{index}"), k),
         move |s: &mut State| s.remove_static(index),
         k,
     )
+}
+
+/// The uuid of a row with its characters hidden: the shape of the identifier, and nothing a
+/// reader (or a screenshot of this window) could type into a browser.
+fn masked_uuid(uuid: &str) -> String {
+    uuid.chars()
+        .map(|c| if c == '-' { '-' } else { '\u{2022}' })
+        .collect()
+}
+
+/// One static row's public-publishing block: the identifier, its reveal and copy controls, what the
+/// engine says about the endpoint, and the two buttons that change it.
+///
+/// Masked by default. The uuid is not a credential (it is in the document, not the keychain), but it
+/// *is* the address a stranger can reach, so the shell shows it the way it shows a secret and never
+/// on its own.
+fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder, k: &Kit) -> El {
+    let shell = |mut children: Vec<El>| {
+        // Publishing or un-publishing only takes effect on the next Apply & Start. For a public
+        // endpoint that gap is the misleading one — it stays live (or stays dark) while the row
+        // already says otherwise — so the block repeats what the apply bar says, right where the
+        // button was pressed.
+        if s.dirty {
+            children.push(
+                text(t!("services.apply.dirty"))
+                    .key(format!("static-{index}-public-dirty"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        col()
+            .key(format!("static-{index}-public"))
+            .w_full()
+            .gap(6.0)
+            .padding(8.0)
+            .fill(k.c.bg_deep)
+            .radius(k.radius.sm)
+            .items_start()
+            .children(children)
+    };
+
+    let Some(uuid) = folder.uuid.as_deref() else {
+        return shell(vec![
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(t!("services.public.group_only"))
+                        .key(format!("static-{index}-public-group-only"))
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new(t!("services.public.publish"))
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| s.publish_static(index))
+                        .build(k)
+                        .key(format!("static-{index}-publish")),
+                ),
+        ]);
+    };
+
+    let revealed = s.uuid_revealed(&folder.name);
+    let shown = if revealed {
+        uuid.to_owned()
+    } else {
+        masked_uuid(uuid)
+    };
+    let copy_uuid = uuid.to_owned();
+    let mut children = vec![
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(t!("services.public.title"))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+            )
+            .child(
+                text(shown)
+                    .key(format!("static-{index}-uuid"))
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .truncate_middle()
+                    .grow(1.0),
+            )
+            .child(
+                Button::new(if revealed {
+                    t!("services.public.hide")
+                } else {
+                    t!("services.public.reveal")
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(if revealed { &icons::EYE_OFF } else { &icons::EYE })
+                .on_press(move |s: &mut State| s.toggle_uuid_visibility(index))
+                .build(k)
+                .key(format!("static-{index}-reveal")),
+            )
+            .child(
+                Button::new(t!("services.public.copy"))
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy_uuid.clone()))
+                    .build(k)
+                    .key(format!("static-{index}-uuid-copy")),
+            )
+            .child(
+                Button::new(t!("services.public.unpublish"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.unpublish_static(index))
+                    .build(k)
+                    .key(format!("static-{index}-unpublish")),
+            ),
+    ];
+    // What the engine says about this endpoint. No entry yet means the row has not reached a
+    // server this run (the row is one Apply & Start away), so the block says nothing extra.
+    if let Some(publisher) = s.engine.status().publishers.get(&folder.name) {
+        children.push(match publisher.phase {
+            meshly_engine::PublisherPhase::Pending => text(t!("services.public.pending"))
+                .key(format!("static-{index}-public-state"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+            meshly_engine::PublisherPhase::Published => {
+                let url = publisher.public_url.clone().unwrap_or_default();
+                let copy_url = url.clone();
+                let mut line = row().w_full().gap(8.0).center_y().child(
+                    text(t!("services.public.published"))
+                        .key(format!("static-{index}-public-state"))
+                        .font(k.ty.caption())
+                        .color(tokens(k.dark).success),
+                );
+                if !url.is_empty() {
+                    line = line
+                        .child(
+                            text(url)
+                                .key(format!("static-{index}-public-url"))
+                                .font(k.ty.mono)
+                                .color(k.c.text_base)
+                                .truncate_middle()
+                                .grow(1.0),
+                        )
+                        .child(
+                            Button::new(t!("services.public.copy_url"))
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                                    tx.copy(copy_url.clone())
+                                })
+                                .build(k)
+                                .key(format!("static-{index}-public-url-copy")),
+                        );
+                }
+                line
+            }
+            meshly_engine::PublisherPhase::Failed => text(tf!(
+                "services.public.failed",
+                "message" => publisher.last_error.clone().unwrap_or_default()
+            ))
+            .key(format!("static-{index}-public-state"))
+            .font(k.ty.caption())
+            .color(tokens(k.dark).destructive)
+            .wrap()
+            .w_full(),
+        });
+    }
+    shell(children)
 }
 
 fn ssh_row(s: &State, index: usize, row: &meshly_store::SshServer, k: &Kit) -> El {

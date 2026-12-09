@@ -217,6 +217,7 @@ fn a_consumer_reaches_live_over_a_direct_path_and_its_port_accepts_a_connection(
                 local_addr: format!("127.0.0.1:{backend_port}"),
                 shared_secret: SECRET.to_owned(),
                 groups: Vec::new(),
+                uuid: None,
             }],
             ..Services::default()
         },

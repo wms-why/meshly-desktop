@@ -29,7 +29,7 @@
 //! `Send` handles whose worker threads live in `rune::task::serve`; the values they hand back
 //! arrive through [`poll`], on this thread, between frames.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -323,6 +323,10 @@ pub struct State {
     pub io: StoreIo,
     /// In-memory secrets, keyed by [`meshly_store::secret_reference`]. Never serialized.
     pub secrets: BTreeMap<String, String>,
+    /// The static rows whose public uuid is drawn in the clear, by service name. A display choice,
+    /// not a document key: a fresh launch starts masked, which is the safe default for an address
+    /// a stranger can reach.
+    pub public_revealed: BTreeSet<String>,
     /// The config the engine is running no longer matches the store: Apply & Start says so.
     pub dirty: bool,
     /// The last thing a form refused to do, in the engine's or this crate's own words.
@@ -412,6 +416,7 @@ impl State {
             io: StoreIo::new(path, secrets),
             store,
             secrets: BTreeMap::new(),
+            public_revealed: BTreeSet::new(),
             dirty: false,
             notice: None,
             pair: PairState::Quiet,
@@ -681,6 +686,7 @@ impl State {
             name: name.clone(),
             root_dir: dir,
             allow_directory_listing: listing,
+            uuid: None,
         });
         self.generate_secret(&secret_reference(SecretScope::Static, "", &name));
         self.forms.static_name.text.clear();
@@ -696,10 +702,60 @@ impl State {
             return;
         }
         let row = self.store.statics.remove(index);
+        self.public_revealed.remove(&row.name);
         let reference = secret_reference(SecretScope::Static, "", &row.name);
         self.secrets.remove(&reference);
         self.io.delete_secret(&reference);
         self.touch();
+    }
+
+    // --- Public publishing --------------------------------------------------------------------
+
+    /// Publishes one static folder on the internet: a row with no uuid gets one from
+    /// meshly-core's own generator, a row that has one keeps it (re-publishing is idempotent, so
+    /// the address a user may already have shared does not change under them).
+    ///
+    /// The uuid lives in the document: it has to reach `RootConfig`, and it is not a credential.
+    /// The endpoint appears on the next Apply & Start, like every other table change.
+    pub fn publish_static(&mut self, index: usize) {
+        let Some(row) = self.store.statics.get_mut(index) else {
+            return;
+        };
+        if row.uuid.is_none() {
+            row.uuid = Some(meshly_engine::new_public_uuid());
+        }
+        // A uuid just generated is shown at once: the user pressed Publish to get one, and hiding
+        // it would make the button look like it did nothing.
+        self.public_revealed.insert(row.name.clone());
+        self.touch();
+    }
+
+    /// Stops publishing one static folder. The uuid goes, so the endpoint disappears on the next
+    /// Apply & Start; group access is untouched.
+    pub fn unpublish_static(&mut self, index: usize) {
+        let Some(row) = self.store.statics.get_mut(index) else {
+            return;
+        };
+        row.uuid = None;
+        self.public_revealed.remove(&row.name);
+        self.touch();
+    }
+
+    /// Shows or hides one row's uuid. Display state only: neither the document nor the engine
+    /// knows about it, so it never marks the config dirty.
+    pub fn toggle_uuid_visibility(&mut self, index: usize) {
+        let Some(row) = self.store.statics.get(index) else {
+            return;
+        };
+        let name = row.name.clone();
+        if !self.public_revealed.remove(&name) {
+            self.public_revealed.insert(name);
+        }
+    }
+
+    /// Whether one static row's uuid is drawn in the clear.
+    pub fn uuid_revealed(&self, name: &str) -> bool {
+        self.public_revealed.contains(name)
     }
 
     /// Adds a published SSH server from the form.
@@ -1275,6 +1331,7 @@ impl State {
                     .unwrap_or_default()
                     .to_owned(),
                 groups: Vec::new(),
+                uuid: row.uuid.clone(),
             });
         }
         for row in &self.store.ssh {
@@ -1664,6 +1721,15 @@ fn services_preview(s: &mut State) {
         name: "files".to_owned(),
         root_dir: "/srv/files".to_owned(),
         allow_directory_listing: true,
+        uuid: Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".to_owned()),
+    });
+    // A second folder with no uuid: the preview shows both halves of the block (a published
+    // endpoint and a group-only row) without a server to talk to.
+    s.store.statics.push(StaticFolder {
+        name: "dropbox".to_owned(),
+        root_dir: "/srv/dropbox".to_owned(),
+        allow_directory_listing: false,
+        uuid: None,
     });
     s.secrets.insert(
         secret_reference(SecretScope::Ssh, "", "box"),
@@ -1694,6 +1760,14 @@ fn services_preview(s: &mut State) {
     s.engine.apply(meshly_engine::EngineEvent::Status(
         meshly_engine::EngineStatus {
             consumers,
+            publishers: std::collections::BTreeMap::from([(
+                "files".to_owned(),
+                meshly_engine::PublisherRow {
+                    phase: meshly_engine::PublisherPhase::Published,
+                    public_url: Some("https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example".to_owned()),
+                    last_error: None,
+                },
+            )]),
             ..meshly_engine::EngineStatus::default()
         },
     ));
