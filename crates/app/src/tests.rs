@@ -728,6 +728,170 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     println!("stop took {:?}", started.elapsed());
 }
 
+/// The public-publishing block on a static row: group-only by default, one press mints meshly-core's
+/// own uuid, the identifier is masked until asked for, and the engine's three phases each draw
+/// their own line.
+#[test]
+fn a_static_rows_public_uuid_is_minted_masked_and_status_drawn() {
+    let _guard = lock_locale();
+    let board = rune::clipboard::memory();
+    let mut rt = app_runtime_sized(TALL);
+    rt.use_clipboard(&board);
+
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "static-name", "files");
+    fill(
+        &mut rt,
+        "static-dir",
+        static_root().to_str().expect("utf-8 path"),
+    );
+    click(&mut rt, "static-add");
+    assert_eq!(rt.state.store.statics.len(), 1, "{:?}", rt.state.notice);
+    assert_eq!(rt.state.store.statics[0].uuid, None, "a new row is group-only");
+
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "static-0-public-group-only").and_then(|n| n.label.as_deref()),
+        Some("Group-only: reachable inside the group, not on the public internet.")
+    );
+    assert!(
+        node(&tree, "static-0-publish").is_some(),
+        "a group-only row offers the publish button"
+    );
+    // The change is not live until Apply & Start: the block says so itself, in the apply bar's own
+    // words, right under the button that was just pressed.
+    assert_eq!(
+        node(&tree, "static-0-public-dirty").and_then(|n| n.label.as_deref()),
+        Some("Configuration changed — press Apply & Start to restart the engine.")
+    );
+    assert!(
+        node(&tree, "static-0-uuid").is_none(),
+        "there is nothing to mask until the row has a uuid"
+    );
+
+    // Publish: the uuid is meshly-core's own (canonical lowercase v4, hyphenated), it is in the
+    // document rather than the keychain, and the endpoint waits for the next Apply & Start.
+    click(&mut rt, "static-0-publish");
+    let uuid = rt.state.store.statics[0]
+        .uuid
+        .clone()
+        .expect("publishing mints a uuid");
+    assert_eq!(uuid.len(), 36, "canonical hyphenated form: {uuid}");
+    assert_eq!(uuid, uuid.to_lowercase(), "lowercase only: {uuid}");
+    assert!(rt.state.dirty, "the endpoint appears on the next apply");
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "static-0-uuid").and_then(|n| n.label.as_deref()),
+        Some(uuid.as_str()),
+        "the identifier a user just generated is shown at once, not hidden"
+    );
+
+    // The eye hides it again: same length and hyphens, no characters.
+    click(&mut rt, "static-0-reveal");
+    let tree = nodes(&mut rt);
+    let masked = node(&tree, "static-0-uuid")
+        .and_then(|n| n.label.clone())
+        .expect("the masked identifier");
+    assert_ne!(masked, uuid);
+    assert_eq!(masked.chars().count(), uuid.chars().count());
+    assert_eq!(
+        masked.chars().filter(|c| *c == '-').count(),
+        4,
+        "the shape of a uuid, with none of it: {masked}"
+    );
+    assert!(
+        !masked.chars().any(|c| c.is_ascii_hexdigit()),
+        "nothing readable: {masked}"
+    );
+
+    // Copy hands the real identifier to the clipboard, whatever the mask shows.
+    click(&mut rt, "static-0-uuid-copy");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        board.text().map(|text| text.to_string()),
+        Some(uuid.clone())
+    );
+
+    // The engine's three phases, each in its own line.
+    let publish = |rt: &mut Runtime<State>, row: meshly_engine::PublisherRow| {
+        let name = rt.state.store.statics[0].name.clone();
+        rt.update(|s, _| {
+            s.engine
+                .apply(EngineEvent::Status(EngineStatus {
+                    publishers: std::collections::BTreeMap::from([(name.clone(), row)]),
+                    ..EngineStatus::default()
+                }))
+        });
+        rt.frame(1.0 / 60.0);
+    };
+    let state_line = |rt: &mut Runtime<State>| {
+        node(&nodes(rt), "static-0-public-state")
+            .and_then(|n| n.label.clone())
+            .unwrap_or_default()
+    };
+
+    publish(
+        &mut rt,
+        meshly_engine::PublisherRow {
+            phase: meshly_engine::PublisherPhase::Pending,
+            public_url: None,
+            last_error: None,
+        },
+    );
+    assert_eq!(state_line(&mut rt), "Publishing…");
+
+    publish(
+        &mut rt,
+        meshly_engine::PublisherRow {
+            phase: meshly_engine::PublisherPhase::Published,
+            public_url: Some("https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example".to_owned()),
+            last_error: None,
+        },
+    );
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "static-0-public-state").and_then(|n| n.label.as_deref()),
+        Some("Live")
+    );
+    assert_eq!(
+        node(&tree, "static-0-public-url").and_then(|n| n.label.as_deref()),
+        Some("https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example"),
+        "the URL is the server's own, never assembled here"
+    );
+
+    publish(
+        &mut rt,
+        meshly_engine::PublisherRow {
+            phase: meshly_engine::PublisherPhase::Failed,
+            public_url: None,
+            last_error: Some("the server does not relay".to_owned()),
+        },
+    );
+    assert_eq!(
+        state_line(&mut rt),
+        "The server refused this endpoint: the server does not relay"
+    );
+
+    // Stop publishing: the uuid goes, and the row is group-only again.
+    click(&mut rt, "static-0-unpublish");
+    assert_eq!(rt.state.store.statics[0].uuid, None);
+    let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "static-0-public-group-only").is_some(),
+        "the block is back to group-only"
+    );
+    assert!(node(&tree, "static-0-uuid").is_none());
+    assert!(
+        node(&tree, "static-0-public-dirty").is_some(),
+        "un-publishing waits for Apply & Start too, and the block says so"
+    );
+    assert!(
+        rt.state.dirty,
+        "stopping publishing is a table change, like every other: Apply & Start applies it"
+    );
+}
+
 /// Secrets: generated in the GUI, filed in the keychain seam, never in the JSON document, and
 /// handed to the clipboard seam by the copy button.
 #[test]
@@ -1175,8 +1339,11 @@ fn a_payload_the_codec_cannot_read_says_so_in_the_card() {
 
     fill(&mut rt, "pair-payload", "hello");
     click(&mut rt, "pair-import");
+    // The codec runs on the engine thread and answers off-frame, so under load the import can
+    // already be `Failed` by the time this line runs: the race is in the test, not the app. What
+    // this test is about is that the payload left the UI thread; `wait_for` below pins the result.
     assert!(
-        matches!(rt.state.pair, PairState::Reading),
+        matches!(rt.state.pair, PairState::Reading | PairState::Failed(_)),
         "the payload went to the engine thread: {:?}",
         rt.state.pair
     );
@@ -2101,6 +2268,7 @@ fn a_password_group_keeps_its_secret_in_the_keychain_and_builds_an_empty_secret(
             name: "files".to_owned(),
             root_dir: static_root().to_string_lossy().into_owned(),
             allow_directory_listing: false,
+            uuid: None,
         });
         s.apply();
     });

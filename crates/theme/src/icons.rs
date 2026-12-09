@@ -43,5 +43,30 @@ pub static KEY: Icon = Icon {
     body: r#"<circle cx="5.1" cy="8" r="2.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M7.7 8H13.6M11.4 8V10.2M9.6 8V9.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
 };
 
+/// An eye: reveals a value the row keeps masked (a public uuid).
+pub static EYE: Icon = Icon {
+    name: "meshly-eye",
+    view: 16.0,
+    body: r#"<path d="M1.9 8C3.4 4.9 5.5 3.4 8 3.4C10.5 3.4 12.6 4.9 14.1 8C12.6 11.1 10.5 12.6 8 12.6C5.5 12.6 3.4 11.1 1.9 8Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><circle cx="8" cy="8" r="2.1" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+};
+
+/// The same eye struck through: the value goes back behind the mask.
+pub static EYE_OFF: Icon = Icon {
+    name: "meshly-eye-off",
+    view: 16.0,
+    body: r#"<path d="M3.4 4.6C2.7 5.3 2.2 6.1 1.9 8C3.4 11.1 5.5 12.6 8 12.6C9.1 12.6 10.1 12.3 11 11.7M12.9 10.6C13.4 9.8 13.8 9 14.1 8C12.6 4.9 10.5 3.4 8 3.4C7.4 3.4 6.8 3.5 6.3 3.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.6 2.6L13.4 13.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M6.6 6.8C6.4 7.2 6.3 7.6 6.3 8C6.3 8.9 7.1 9.7 8 9.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
 /// Every app glyph, for the test that keeps them square and tintable.
 pub static NAV: [&Icon; 5] = [&OVERVIEW, &SERVICES, &DEVICES, &PREFERENCES, &KEY];
+
+/// Every glyph this file declares, navigation and controls alike.
+pub static ALL: [&Icon; 7] = [
+    &OVERVIEW,
+    &SERVICES,
+    &DEVICES,
+    &PREFERENCES,
+    &KEY,
+    &EYE,
+    &EYE_OFF,
+];

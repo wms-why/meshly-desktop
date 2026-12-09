@@ -276,12 +276,32 @@ impl DirectConnection {
 }
 
 /// One static folder this device publishes (`[[static]]`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticFolder {
     pub name: String,
     pub root_dir: String,
     #[serde(default)]
     pub allow_directory_listing: bool,
+    /// Public publishing identifier; `None` = group-only.
+    ///
+    /// In the **document**, not the keychain: it has to appear in the `RootConfig` the engine
+    /// builds, and it is no more a secret than the URL it becomes. It is still never logged (see
+    /// the manual `Debug`), because it is the address a stranger can reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+}
+
+/// The uuid is the one part of a row that is not for a log line, so `Debug` prints its presence
+/// and not its value. `PartialEq` keeps it: two rows differing only by uuid are two publishes.
+impl fmt::Debug for StaticFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticFolder")
+            .field("name", &self.name)
+            .field("root_dir", &self.root_dir)
+            .field("allow_directory_listing", &self.allow_directory_listing)
+            .field("uuid", &self.uuid.as_ref().map(|_| "\u{2026}"))
+            .finish()
+    }
 }
 
 /// One SSH server this device publishes (`[[ssh]]`).
@@ -964,6 +984,7 @@ mod tests {
             name: "files".to_owned(),
             root_dir: "/tmp".to_owned(),
             allow_directory_listing: true,
+            uuid: Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".to_owned()),
         });
         store.ssh.push(SshServer {
             name: "ssh".to_owned(),
@@ -994,6 +1015,45 @@ mod tests {
             legacy.is_empty(),
             "this client never writes a secret into the document"
         );
+    }
+
+    #[test]
+    fn a_static_folders_public_uuid_round_trips_and_stays_out_of_the_debug_output() {
+        let dir = temp_dir("uuid");
+        let path = dir.join("settings.json");
+        const UUID: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let mut store = Store::default();
+        store.statics.push(StaticFolder {
+            name: "files".to_owned(),
+            root_dir: "/tmp".to_owned(),
+            allow_directory_listing: false,
+            uuid: Some(UUID.to_owned()),
+        });
+        store.save_to(&path).expect("save");
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains(UUID),
+            "the uuid is a document key: the engine cannot publish without it"
+        );
+        let (back, legacy) = Store::load_from(&path).expect("load");
+        assert_eq!(back.statics[0].uuid.as_deref(), Some(UUID));
+        assert!(legacy.is_empty(), "a uuid is not a keychain secret");
+
+        // A row with no uuid writes no key at all, and the document's shape is unchanged.
+        let plain = Store {
+            statics: vec![StaticFolder {
+                uuid: None,
+                ..back.statics[0].clone()
+            }],
+            ..Store::default()
+        };
+        plain.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("uuid"), "no uuid means no key: {text}");
+
+        // `Debug` is what a log line or a panic message would print.
+        assert!(!format!("{back:?}").contains(UUID), "a uuid is never debug-printed");
     }
 
     #[test]
@@ -1038,6 +1098,10 @@ mod tests {
         assert_eq!(store.direct.len(), 1);
         assert_eq!(store.direct[0].kind, ServiceKind::Ssh);
         assert_eq!(store.statics.len(), 1);
+        assert_eq!(
+            store.statics[0].uuid, None,
+            "a document written before public publishing has no uuid, and parses"
+        );
         assert_eq!(store.ssh.len(), 1);
         assert_eq!(
             legacy.len(),
