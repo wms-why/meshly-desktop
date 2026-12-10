@@ -293,7 +293,7 @@ pub struct StaticFolder {
     pub allow_directory_listing: bool,
     /// Public publishing identifier; `None` = group-only.
     ///
-    /// In the **document**, not the keychain: it has to appear in the `RootConfig` the engine
+    /// In the **document**, not the keychain: it has to appear in the `ClientConfig` the engine
     /// builds, and it is no more a secret than the URL it becomes. It is still never logged (see
     /// the manual `Debug`), because it is the address a stranger can reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]

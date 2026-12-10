@@ -183,12 +183,12 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
 ## What M2 added
 
 - **`engine` owns the tables.** `EngineConfig::services` is a typed `Services` value (`expose`,
-  `statics`, `ssh`, `consume`, `ssh_forward`); `root_config` turns it into meshly-core's
-  `RootConfig`, calls `validate()` and surfaces the message as `EngineEvent::ConfigError` instead of
+  `statics`, `ssh`, `consume`, `ssh_forward`); `client_config` turns it into meshly-core's
+  `ClientConfig`, calls `validate()` and surfaces the message as `EngineEvent::ConfigError` instead of
   starting a half-configured engine. `Engine::apply_services` sends one job that tears the previous
   run down (cancel, join, endpoint closed) before binding anything new.
 - **A test seam that the UI cannot reach.** `Engine::spy` records a `BuiltTables` read back out of
-  the `RootConfig` the engine actually handed to `run`; the app's login-free flow test asserts the
+  the `ClientConfig` the engine actually handed to `run`; the app's login-free flow test asserts the
   table shapes through it.
 - **`app` draws the rows.** `state::merge_rows` merges the cloud and direct sources by
   `serviceKey(id, service)` (cloud rows first, as in the Tauri client); the Services page renders

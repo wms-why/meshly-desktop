@@ -12,8 +12,11 @@ description = "Runs meshly-core in process and exposes it to the desktop UI as t
 # history. Bump it the way the Rune pin is bumped — deliberately, in its own commit, with
 # `cargo build && cargo test` afterwards.
 [dependencies]
-meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "8ad0202cc0e00947c3910509d43834bfb8dfce86" }
-meshly-core-common = { git = "https://github.com/wms-why/meshly-core", rev = "8ad0202cc0e00947c3910509d43834bfb8dfce86" }
+# Default features are off: the engine embeds the client *library*, so it must not drag in the
+# CLI's `clap`/`tracing-subscriber`/`reqwest` stack or the `update`/`license`/`server-config`
+# planes of `common`. Only `pair-image` is kept — the pairing codec renders and scans QR images.
+meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "8409259cf1c0d58de04e3dc1985f8d77338c0a83", default-features = false, features = ["pair-image"] }
+meshly-core-common = { git = "https://github.com/wms-why/meshly-core", rev = "8409259cf1c0d58de04e3dc1985f8d77338c0a83", default-features = false }
 # `rune::task::serve` (the long-lived engine thread) and `rune::Waker` (the frame wake-up).
 rune = { workspace = true }
 # The engine's own runtime: `meshly_core_client::run` runs on the caller's tokio, and never on the

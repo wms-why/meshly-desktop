@@ -812,7 +812,7 @@ impl State {
     /// meshly-core's own generator, a row that has one keeps it (re-publishing is idempotent, so
     /// the address a user may already have shared does not change under them).
     ///
-    /// The uuid lives in the document: it has to reach `RootConfig`, and it is not a credential.
+    /// The uuid lives in the document: it has to reach `ClientConfig`, and it is not a credential.
     /// The endpoint appears on the next Apply & Start, like every other table change.
     pub fn publish_static(&mut self, index: usize) {
         let Some(row) = self.store.statics.get_mut(index) else {
