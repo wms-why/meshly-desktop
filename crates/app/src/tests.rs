@@ -99,7 +99,7 @@ fn secrets() -> &'static Arc<MemorySecrets> {
     SECRETS.get_or_init(|| Arc::new(MemorySecrets::new()))
 }
 
-/// A directory that exists, for a published static folder (`RootConfig::validate` checks it).
+/// A directory that exists, for a published static folder (`ClientConfig::validate` checks it).
 fn static_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -649,7 +649,7 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     }
 
     // The engine's own view of what it was asked to run — read through the seam the view cannot
-    // reach, from the `RootConfig` it handed to `meshly_core_client::run`.
+    // reach, from the `ClientConfig` it handed to `meshly_core_client::run`.
     let built = sink
         .lock()
         .expect("spy")

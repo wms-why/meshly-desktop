@@ -63,11 +63,11 @@ Bumping:
 - **`{id}/{service}` is the service key.** Cloud rows and direct rows merge by it; do not invent a
   second identity.
 - **A public `uuid` lives in the document, never in the keychain — and never in a log.** It has to
-  reach `RootConfig`, so it is a field of the row (`static-folders`) and the UI masks it until the
+  reach `ClientConfig`, so it is a field of the row (`static-folders`) and the UI masks it until the
   user asks for it; but it is also the address a stranger can reach, so it is the one non-credential
   that `Debug` redacts (`ExposeRow`, `StaticRow`, `StaticFolder` have manual impls) and no
   `tracing` line may format. Mint it only with `meshly_engine::new_public_uuid` (meshly-core's own
-  canonical-v4 generator) and check it only in `root_config`, which is also what refuses a duplicate
+  canonical-v4 generator) and check it only in `client_config`, which is also what refuses a duplicate
   across `[[expose]]` + `[[static]]`.
 - **The meshly.link session is the cookie jar**, and the jar's cookie is a keychain secret
   (`session/meshly-link`), not a document field. No token file, no refresh-token logic, no password

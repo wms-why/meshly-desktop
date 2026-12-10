@@ -558,7 +558,7 @@ impl fmt::Debug for EngineConfig {
 }
 
 /// The engine's five service tables, in this crate's own types. `app` fills these from its store;
-/// [`root_config`] turns them into meshly-core's `RootConfig`, and the *table* a row lands in is
+/// [`client_config`] turns them into meshly-core's `ClientConfig`, and the *table* a row lands in is
 /// the encoding of its kind (`ssh` forward vs plain consume).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Services {
@@ -681,7 +681,7 @@ pub type SpySink = Arc<Mutex<Vec<BuiltTables>>>;
 /// The worker thread's handle on that sink, installable after the thread started.
 type SpySlot = Arc<Mutex<Option<SpySink>>>;
 
-/// The tables the engine actually built, read back out of the `RootConfig` it handed to
+/// The tables the engine actually built, read back out of the `ClientConfig` it handed to
 /// `meshly_core_client::run`.
 ///
 /// This is a **test seam**: it is recorded on the engine thread and read through
@@ -699,7 +699,7 @@ pub struct BuiltTables {
     pub groups: Vec<String>,
     /// Whether an entitlement token was supplied. Never the token itself.
     pub has_auth_token: bool,
-    /// Whether `RootConfig::validate()` accepted it.
+    /// Whether `ClientConfig::validate()` accepted it.
     pub validated: bool,
     /// Why it was rejected, when it was.
     pub error: Option<String>,
@@ -1227,8 +1227,8 @@ impl Worker {
             return;
         }
 
-        let root = match root_config(&config) {
-            Ok(root) => root,
+        let client = match client_config(&config) {
+            Ok(client) => client,
             Err(message) => {
                 self.record(BuiltTables {
                     error: Some(message.clone()),
@@ -1238,7 +1238,7 @@ impl Worker {
                 return;
             }
         };
-        let mut built = BuiltTables::from_root(&root);
+        let mut built = BuiltTables::from_client_config(&client);
         built.has_auth_token = config
             .auth_token
             .as_deref()
@@ -1253,7 +1253,7 @@ impl Worker {
                 self.reject(NO_CONTROL_PLANE.to_owned());
                 return;
             }
-            if let Err(error) = root.validate() {
+            if let Err(error) = client.validate() {
                 let message = format!("{error}");
                 built.error = Some(message.clone());
                 self.record(built);
@@ -1307,7 +1307,7 @@ impl Worker {
         let driven = handle.spawn(async move {
             // `anyhow::Result` down to a `String` here: the UI shows the engine's message, and
             // this crate takes no dependency on `anyhow` for one type.
-            core_client::run_with_auth(root, auth, token, events)
+            core_client::run_with_auth(client, auth, token, events)
                 .await
                 .map_err(|error| format!("{error:#}"))
         });
@@ -1467,11 +1467,11 @@ fn idle_status(control: bool) -> EngineStatus {
 /// [`Services::ssh_forward`], a published SSH server in [`Services::ssh`]. `validate()` runs on
 /// the result — M2 has services, so a config can now be complete — and its message is what the UI
 /// shows when it is not.
-fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::RootConfig, String> {
+fn client_config(config: &EngineConfig) -> Result<meshly_core_common::config::ClientConfig, String> {
     use meshly_core_common::config as core_config;
 
     let services = &config.services;
-    let mut root = core_config::RootConfig {
+    let mut client = core_config::ClientConfig {
         common: core_config::CommonConfig {
             identity_path: config.identity_path.clone(),
             ..core_config::CommonConfig::default()
@@ -1480,11 +1480,11 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
             .control
             .as_ref()
             .map(|control| control.server_node_id.clone()),
-        ..core_config::RootConfig::default()
+        ..core_config::ClientConfig::default()
     };
 
     if config.groups.is_empty() {
-        root.group_token = config
+        client.group_token = config
             .control
             .as_ref()
             .map(|control| control.group_token.clone());
@@ -1513,12 +1513,12 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
         if legacy_token.is_some() && !join.is_empty() {
             return Err("a legacy token group cannot be combined with password groups".to_owned());
         }
-        root.group_token = legacy_token;
-        root.join = join;
+        client.group_token = legacy_token;
+        client.join = join;
     }
 
     for row in &services.expose {
-        root.expose.push(core_config::ExposeConfig {
+        client.expose.push(core_config::ExposeConfig {
             name: row.name.clone(),
             local_addr: addr("expose", &row.name, &row.local_addr)?,
             shared_secret: secret(&row.shared_secret),
@@ -1527,7 +1527,7 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
         });
     }
     for row in &services.statics {
-        root.static_services.push(core_config::StaticConfig {
+        client.static_services.push(core_config::StaticConfig {
             name: row.name.clone(),
             root_dir: row.root_dir.clone(),
             allow_directory_listing: row.allow_directory_listing,
@@ -1540,12 +1540,12 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
     // map ambiguous (upstream refuses it too), and the two names are what a user can act on, so the
     // sentence names them rather than echoing the identifier.
     let mut published: Vec<(&str, &str, &str)> = Vec::new();
-    for (table, name, uuid) in root
+    for (table, name, uuid) in client
         .expose
         .iter()
         .map(|row| ("expose", row.name.as_str(), row.uuid.as_deref()))
         .chain(
-            root.static_services
+            client.static_services
                 .iter()
                 .map(|row| ("static", row.name.as_str(), row.uuid.as_deref())),
         )
@@ -1562,7 +1562,7 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
         published.push((table, name, uuid));
     }
     for row in &services.ssh {
-        root.ssh.push(core_config::SshExposeConfig {
+        client.ssh.push(core_config::SshExposeConfig {
             name: row.name.clone(),
             local_addr: addr("ssh", &row.name, &row.local_addr)?,
             shared_secret: secret(&row.shared_secret),
@@ -1572,7 +1572,7 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
         });
     }
     for row in &services.consume {
-        root.consume.push(core_config::ConsumeConfig {
+        client.consume.push(core_config::ConsumeConfig {
             name: row.name.clone(),
             local_bind: addr("consume", &row.name, &row.local_bind)?,
             shared_secret: secret(&row.shared_secret),
@@ -1580,7 +1580,7 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
         });
     }
     for row in &services.ssh_forward {
-        root.ssh_forward.push(core_config::SshForwardConfig {
+        client.ssh_forward.push(core_config::SshForwardConfig {
             name: row.name.clone(),
             local_bind: addr("ssh_forward", &row.name, &row.local_bind)?,
             shared_secret: secret(&row.shared_secret),
@@ -1589,7 +1589,7 @@ fn root_config(config: &EngineConfig) -> Result<meshly_core_common::config::Root
             group: row.group.clone(),
         });
     }
-    Ok(root)
+    Ok(client)
 }
 
 /// An empty or whitespace-only service secret means "use the group data key".
@@ -1623,29 +1623,29 @@ fn addr(table: &str, name: &str, raw: &str) -> Result<std::net::SocketAddr, Stri
 impl BuiltTables {
     /// Reads the tables back out of the config the engine is about to run, so a test asserts on
     /// what meshly-core received rather than on what `app` asked for.
-    fn from_root(root: &meshly_core_common::config::RootConfig) -> BuiltTables {
+    fn from_client_config(client: &meshly_core_common::config::ClientConfig) -> BuiltTables {
         BuiltTables {
-            server_node_id: root.server_node_id.clone(),
-            expose: root.expose.iter().map(|row| row.name.clone()).collect(),
-            static_services: root
+            server_node_id: client.server_node_id.clone(),
+            expose: client.expose.iter().map(|row| row.name.clone()).collect(),
+            static_services: client
                 .static_services
                 .iter()
                 .map(|row| row.name.clone())
                 .collect(),
-            ssh: root.ssh.iter().map(|row| row.name.clone()).collect(),
-            consume: root.consume.iter().map(|row| row.name.clone()).collect(),
-            ssh_forward: root
+            ssh: client.ssh.iter().map(|row| row.name.clone()).collect(),
+            consume: client.consume.iter().map(|row| row.name.clone()).collect(),
+            ssh_forward: client
                 .ssh_forward
                 .iter()
                 .map(|row| row.name.clone())
                 .collect(),
-            groups: if root.join.is_empty() {
-                root.group_token
+            groups: if client.join.is_empty() {
+                client.group_token
                     .iter()
                     .map(|_| "default".to_owned())
                     .collect()
             } else {
-                root.join.iter().map(|group| group.name.clone()).collect()
+                client.join.iter().map(|group| group.name.clone()).collect()
             },
             has_auth_token: false,
             validated: false,
@@ -2214,21 +2214,21 @@ mod tests {
                 ..Services::default()
             },
         };
-        let root = root_config(&config).expect("multi-group build");
-        assert_eq!(root.join.len(), 1);
-        assert_eq!(root.join[0].name, "homelab");
-        assert_eq!(root.join[0].password, "pw");
+        let client = client_config(&config).expect("multi-group build");
+        assert_eq!(client.join.len(), 1);
+        assert_eq!(client.join[0].name, "homelab");
+        assert_eq!(client.join[0].password, "pw");
         assert!(
-            root.group_token.is_none(),
+            client.group_token.is_none(),
             "groups replace the legacy token"
         );
         assert_eq!(
-            root.expose[0].shared_secret, None,
+            client.expose[0].shared_secret, None,
             "empty means the group data key"
         );
-        root.validate()
+        client.validate()
             .expect("a password group makes an empty secret valid");
-        let built = BuiltTables::from_root(&root);
+        let built = BuiltTables::from_client_config(&client);
         assert_eq!(built.groups, ["homelab"]);
         assert!(!built.has_auth_token);
     }
@@ -2246,9 +2246,9 @@ mod tests {
             }],
             ..EngineConfig::default()
         };
-        let root = root_config(&config).expect("legacy token build");
-        assert_eq!(root.group_token.as_deref(), Some("legacy-token"));
-        assert!(root.join.is_empty());
+        let client = client_config(&config).expect("legacy token build");
+        assert_eq!(client.group_token.as_deref(), Some("legacy-token"));
+        assert!(client.join.is_empty());
 
         let mixed = EngineConfig {
             groups: vec![
@@ -2264,7 +2264,7 @@ mod tests {
             ..config
         };
         assert!(
-            root_config(&mixed).is_err(),
+            client_config(&mixed).is_err(),
             "a legacy token cannot be mixed with password groups"
         );
     }
@@ -2375,26 +2375,26 @@ mod tests {
         assert!(!debug.contains("s3cret"), "nor a service secret: {debug}");
         assert!(debug.contains("files") && debug.contains("tcp"), "{debug}");
 
-        let error = root_config(&config_with(services))
+        let error = client_config(&config_with(services))
             .expect_err("both rows name the same endpoint");
         assert!(!error.contains(UUID), "nor in a refusal: {error}");
     }
 
     #[test]
     fn the_five_tables_land_in_the_five_engine_sections() {
-        let root = root_config(&config_with(tables())).expect("the tables build");
-        let built = BuiltTables::from_root(&root);
+        let client = client_config(&config_with(tables())).expect("the tables build");
+        let built = BuiltTables::from_client_config(&client);
         assert_eq!(built.expose, ["tcp"]);
         assert_eq!(built.static_services, ["files"]);
         assert_eq!(built.ssh, ["shell"]);
         assert_eq!(built.consume, ["web"]);
         assert_eq!(built.ssh_forward, ["peer-shell"]);
-        assert_eq!(root.ssh[0].user.as_deref(), Some("ubuntu"));
-        assert_eq!(root.ssh[0].keepalive_secs, Some(15));
-        assert_eq!(root.ssh_forward[0].user.as_deref(), Some("root"));
-        assert!(root.static_services[0].allow_directory_listing);
-        assert_eq!(root.consume[0].local_bind.port(), 0);
-        root.validate().expect("a complete client config validates");
+        assert_eq!(client.ssh[0].user.as_deref(), Some("ubuntu"));
+        assert_eq!(client.ssh[0].keepalive_secs, Some(15));
+        assert_eq!(client.ssh_forward[0].user.as_deref(), Some("root"));
+        assert!(client.static_services[0].allow_directory_listing);
+        assert_eq!(client.consume[0].local_bind.port(), 0);
+        client.validate().expect("a complete client config validates");
     }
 
     #[test]
@@ -2418,17 +2418,17 @@ mod tests {
             }],
             ..Services::default()
         };
-        let root = root_config(&config_with(services)).expect("the tables build");
+        let client = client_config(&config_with(services)).expect("the tables build");
         assert_eq!(
-            root.expose[0].uuid.as_deref(),
+            client.expose[0].uuid.as_deref(),
             Some(UUID),
             "the uuid is the config's public endpoint"
         );
         assert_eq!(
-            root.static_services[0].uuid, None,
+            client.static_services[0].uuid, None,
             "no uuid means group-only, exactly as before"
         );
-        root.validate()
+        client.validate()
             .expect("a public endpoint on a client config validates");
     }
 
@@ -2448,7 +2448,7 @@ mod tests {
             "3F2A1C9E-7B4D-4A10-9C2E-6F8B1D3A5C70",
             "3f2a1c9e7b4d4a109c2e6f8b1d3a5c70",
         ] {
-            let error = root_config(&config_with(Services {
+            let error = client_config(&config_with(Services {
                 statics: vec![row(bad)],
                 ..Services::default()
             }))
@@ -2464,7 +2464,7 @@ mod tests {
 
         // One uuid is one endpoint: two rows cannot share it.
         let shared = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
-        let error = root_config(&config_with(Services {
+        let error = client_config(&config_with(Services {
             expose: vec![ExposeRow {
                 name: "tcp".to_owned(),
                 local_addr: "127.0.0.1:8080".to_owned(),
@@ -2541,12 +2541,12 @@ mod tests {
             }],
             ..Services::default()
         };
-        let root = root_config(&config_with(services)).expect("build");
+        let client = client_config(&config_with(services)).expect("build");
         assert!(
-            root.consume.is_empty(),
+            client.consume.is_empty(),
             "a kind = ssh row must not land in [[consume]]"
         );
-        assert_eq!(root.ssh_forward.len(), 1);
+        assert_eq!(client.ssh_forward.len(), 1);
     }
 
     #[test]
@@ -2561,7 +2561,7 @@ mod tests {
             ..Services::default()
         };
         let error =
-            root_config(&config_with(services)).expect_err("an address without a port is refused");
+            client_config(&config_with(services)).expect_err("an address without a port is refused");
         assert!(error.contains("consume"), "{error}");
         assert!(error.contains("web"), "{error}");
     }
@@ -2569,8 +2569,8 @@ mod tests {
     #[test]
     fn validation_surfaces_the_engines_own_message() {
         // No control plane and no services at all: M1's config, which M2 now refuses to start.
-        let root = root_config(&EngineConfig::default()).expect("build");
-        let error = root
+        let client = client_config(&EngineConfig::default()).expect("build");
+        let error = client
             .validate()
             .expect_err("a config with no services is invalid");
         assert!(format!("{error}").contains("[[expose]]"), "{error}");
@@ -2585,8 +2585,8 @@ mod tests {
             }],
             ..Services::default()
         };
-        let root = root_config(&config_with(services)).expect("build");
-        assert!(root.validate().is_err());
+        let client = client_config(&config_with(services)).expect("build");
+        assert!(client.validate().is_err());
 
         // One name may be declared once across all five tables (one ALPN per service).
         let services = Services {
@@ -2606,8 +2606,8 @@ mod tests {
             }],
             ..Services::default()
         };
-        let root = root_config(&config_with(services)).expect("build");
-        let error = root
+        let client = client_config(&config_with(services)).expect("build");
+        let error = client
             .validate()
             .expect_err("a duplicate service name is refused");
         assert!(
