@@ -38,16 +38,16 @@ use rune::{ColorScheme, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
 use meshly_engine::{
-    Command, ConsumeRow, ConsumerPhase, ControlPhase, ControlPlane, Engine, EngineConfig,
-    GroupCredential, JoinedGroup, LogLevel, PairOutcome, PairedService, Phase, Services,
-    SshForwardRow, SshRow, StaticRow,
+    Command, ConsumeRow, ConsumerPhase, ConnectionStatus, ControlPhase, Engine, EngineConfig,
+    GroupCredential, ImportOutcome, ImportedInvite, JoinedGroup, LogLevel, Phase,
+    ServerTarget, ServiceInviteRow, Services, SshForwardRow, SshRow, StaticRow,
 };
 use meshly_net::{ApiError, Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
 use meshly_store::{
-    ControlPlaneSettings, DirectConnection, GroupSecretKind, MemorySecrets, SecretScope,
-    SecretStore, ServiceKind, SshServer, StaticFolder, Store, StoreEvent, StoreIo, StoredGroup,
-    Theme, generate_secret, is_valid_addr, is_valid_group_name, is_valid_node_id,
-    is_valid_service_name, secret_reference, service_key,
+    ConnectionMode, ConnectionSettings, DirectConnection, GroupSecretKind, MemorySecrets,
+    SecretScope, SecretStore, SelfHostedSettings, ServiceKind, SshServer, StaticFolder, Store,
+    StoreEvent, StoreIo, StoredGroup, Theme, generate_secret, is_valid_addr, is_valid_group_name,
+    is_valid_node_id, is_valid_service_name, secret_reference, service_key,
 };
 use meshly_telemetry::kinds::{ErrorCode, ErrorSrc, Timing, Via, usage};
 use meshly_telemetry::{Event as TelemetryEvent, Options as TelemetryOptions, Telemetry};
@@ -131,15 +131,22 @@ pub struct Forms {
     pub ssh_addr: TextEdit,
     pub ssh_user: TextEdit,
     pub ssh_keepalive: TextEdit,
-    pub control_node: TextEdit,
-    pub control_token: TextEdit,
+    /// Official mode: the advanced overrides (staging, a mirror) for the two origins.
+    pub connection_web: TextEdit,
+    pub connection_server_url: TextEdit,
+    /// Self-hosted mode: the discovery URL, the NodeID, and the dial hints.
+    pub connection_url: TextEdit,
+    pub connection_node: TextEdit,
+    pub connection_addrs: TextEdit,
+    pub connection_relay: TextEdit,
+    /// The legacy group token, when the server still hands one out instead of a `[[join]]`
+    /// password. Goes to the keychain, never the document.
+    pub legacy_token: TextEdit,
     /// The pairing card's payload field. Cleared when a payload imports, kept when it does not: a
     /// failed decode must not cost the user the paste.
     pub pair_payload: TextEdit,
     /// The name the Devices page registers this Host under.
     pub register_name: TextEdit,
-    /// The Worker URL field. Empty means the build's default; the placeholder shows it.
-    pub worker_url: TextEdit,
     /// A joined group's display name and its password/legacy token. The secret goes to the
     /// keychain, never the document.
     pub group_name: TextEdit,
@@ -148,7 +155,7 @@ pub struct Forms {
     pub group_kind: usize,
 }
 
-/// What the Worker URL field last did, so its own line can say so.
+/// What the last connection change did, so the Connection card's own line can say so.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WorkerUrlState {
     /// Untouched since the page opened.
@@ -185,30 +192,68 @@ pub enum PairState {
     Quiet,
     /// The engine thread is decoding.
     Reading,
-    /// The payload became a row. `edit` is what changed on the way.
-    Added(PairEdit),
+    /// The code was applied. `edit` is what changed on the way.
+    Added(ImportEdit),
     /// Import was pressed with neither a payload nor an image.
     Empty,
     /// It did not decode: the message is the engine's codec's own, shown as-is.
     Failed(String),
 }
 
-/// What one pairing import changed, so the card can say each part in its own sentence.
+/// Which of the three invite shapes an import applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportKind {
+    Server,
+    Group,
+    Service,
+}
+
+impl ImportKind {
+    /// The word the card's sentence uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportKind::Server => "server",
+            ImportKind::Group => "group",
+            ImportKind::Service => "service",
+        }
+    }
+}
+
+/// What one import changed, so the card can say each part in its own sentence.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairEdit {
-    pub service: String,
+pub struct ImportEdit {
+    pub kind: ImportKind,
+    /// The group or service name, or the server's label / address: what the sentence names.
+    pub name: String,
     /// A row for this `(server, service)` already existed: its secret was replaced and the address
     /// this user already chose was kept.
     pub refreshed: bool,
-    /// This app had no control plane at all, so the payload's server and group token were adopted:
-    /// the code alone was enough to make the row usable.
+    /// This install had no self-hosted server yet, so the code's was adopted: the code alone was
+    /// enough to make the row usable.
     pub adopted: bool,
-    /// A control plane is configured, but for a **different** server than the payload names: the row
-    /// will look for its provider on the payload's server, and this app dials the configured one.
-    pub mismatch: bool,
-    /// The payload publishes a dsh host. The row is a plain tunnel, and no session window is offered
-    /// for it — this client has none, by decision.
+    /// The code names a **different** self-hosted server than the configured one. Nothing was
+    /// applied: the card offers an explicit switch.
+    pub conflict: bool,
+    /// The service is a dsh host. The row is a plain tunnel, and no session window is offered for
+    /// it — this client has none, by decision.
     pub dsh: bool,
+}
+
+impl ImportEdit {
+    /// Whether the import wrote anything.
+    pub fn applied(&self) -> bool {
+        !self.conflict
+    }
+}
+
+/// The control plane a TOFU check refused: what is pinned, and what the server offers now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TofuWarning {
+    pub url: String,
+    /// The fingerprint on disk (canonical 64 lowercase hex).
+    pub cached: String,
+    /// The fingerprint the server serves now.
+    pub candidate: String,
 }
 
 /// Where a merged consume row came from. M2 has direct rows only; M4 adds the cloud source, and
@@ -335,6 +380,13 @@ pub struct State {
     pub notice: Option<String>,
     /// What the pairing card last said: the row it added, or why it could not.
     pub pair: PairState,
+    /// The TOFU warning the engine reported, until the user trusts the new fingerprint or
+    /// dismisses it. Drawn on Overview and Preferences, and the only way past a fail-closed
+    /// mismatch.
+    pub tofu: Option<TofuWarning>,
+    /// An import that names a different self-hosted server than the configured one: nothing was
+    /// applied, and the card offers the explicit switch that would.
+    pub pending_import: Option<ImportedInvite>,
     pub forms: Forms,
     /// Cloud rows from `/api/me/services`, rebuilt whenever the net thread's list changes. The
     /// merge in [`State::candidates`] treats them exactly like typed rows.
@@ -357,6 +409,13 @@ pub struct State {
     pub system: System,
     /// GitHub Releases self-updater: checks, downloads, verifies, and swaps the bundle/binary.
     pub updater: Updater,
+    /// Whether this *build and process* may send diagnostics at all.
+    ///
+    /// Fixed at construction: a `MESHLY_DIAGNOSTICS=0` opt-out, a headless run or a test never
+    /// sends, and no control in the UI can override that. The two gates the user and the
+    /// connection can move — the Preferences toggle and the connection mode — are applied on top
+    /// in [`State::effective_diagnostics`]. `pub(crate)` so a test can model a build that may send.
+    pub(crate) diagnostics_allowed: bool,
     /// Diagnostics telemetry: a closed set of counters, durations and scrubbed crash reports on
     /// its own thread. Silent by construction — its failures reach the log pane, never a dialog.
     pub telemetry: Telemetry,
@@ -434,16 +493,18 @@ impl State {
         // the store owns, generated here if the document predates the key.
         let install_id = store.ensure_install_id().to_owned();
         // Diagnostics are off in a headless run (`--snap`, `--tree`, `cargo test`) and when the
-        // user opted out with the environment variable or the Preferences row.
-        let diagnostics = store.diagnostics_enabled()
-            && !meshly_telemetry::opted_out()
-            && !rune::is_headless()
-            && !cfg!(test);
-        // The Worker URL is a document key, not a constant: a build that points at staging says so
-        // in its settings, and the account surfaces only need the endpoint's text. Diagnostics
-        // post to the same origin as the rest of the app — a self-hoster's telemetry must not go
-        // to meshly.link.
-        let endpoint = match store.worker_url.as_deref() {
+        // user opted out with the environment variable. The Preferences row and the connection
+        // mode are the two movable gates, applied per launch and on every change.
+        let diagnostics_allowed =
+            !meshly_telemetry::opted_out() && !rune::is_headless() && !cfg!(test);
+        let diagnostics = diagnostics_allowed
+            && store.connection.uses_cloud()
+            && store.diagnostics_enabled();
+        // The web origin is the user's override (official mode only), else the build's default:
+        // both live in `meshly-net`, so no view and no fixture spells a domain. Diagnostics post to
+        // the same origin as the rest of the app — a self-hoster's telemetry must not go to the
+        // official deployment.
+        let endpoint = match store.connection.web_url_override.as_deref() {
             Some(url) if !url.trim().is_empty() => Endpoint::new(url.trim()),
             _ => Endpoint::default(),
         };
@@ -457,17 +518,44 @@ impl State {
         i18n::set_locale(locale);
         i18n::install_labels();
         let mut forms = Forms::default();
-        if let Some(node) = store.control.server_node_id.as_deref() {
-            forms.control_node.text = node.to_owned();
+        forms.connection_web.text = store
+            .connection
+            .web_url_override
+            .clone()
+            .unwrap_or_default();
+        forms.connection_server_url.text = store
+            .connection
+            .server_url_override
+            .clone()
+            .unwrap_or_default();
+        forms.connection_url.text = store.connection.self_hosted.url.clone().unwrap_or_default();
+        forms.connection_node.text = store
+            .connection
+            .self_hosted
+            .node_id
+            .clone()
+            .unwrap_or_default();
+        forms.connection_addrs.text = store.connection.self_hosted.addrs.join(", ");
+        forms.connection_relay.text = store
+            .connection
+            .self_hosted
+            .relay_url
+            .clone()
+            .unwrap_or_default();
+        // Self-hosted mode talks to no official deployment at all, and the net client is the only
+        // thing that could: it is switched off here, before any command, so a launch restores no
+        // cookie and sends no probe.
+        let mut net = Client::new(endpoint);
+        if !store.connection.uses_cloud() {
+            net.set_enabled(false);
         }
-        forms.worker_url.text = store.worker_url.clone().unwrap_or_default();
         State {
             tab: Tab::Overview,
             locale,
             // Wide enough for "Preferences" plus its icon, and never narrower than the word.
             sidebar: PaneState::new(232.0).range(196.0, 360.0),
             engine: Engine::new(),
-            net: Client::new(endpoint),
+            net,
             io: StoreIo::new(path, secrets),
             store,
             secrets: BTreeMap::new(),
@@ -475,6 +563,8 @@ impl State {
             dirty: false,
             notice: None,
             pair: PairState::Quiet,
+            tofu: None,
+            pending_import: None,
             forms,
             cloud: Vec::new(),
             register_notice: None,
@@ -485,6 +575,7 @@ impl State {
             system: System::new(),
             updater: Updater::new(crate::VERSION),
             telemetry,
+            diagnostics_allowed,
             telemetry_timing: TelemetryTiming::default(),
         }
     }
@@ -548,22 +639,51 @@ impl State {
         self.persist();
     }
 
-    /// Whether diagnostics are on right now (the environment opt-out is applied at construction
-    /// and is not overridable from the UI).
+    /// Whether diagnostics are on right now.
+    ///
+    /// The effective answer, not the stored preference: a self-hosted install sends nothing to the
+    /// official deployment — telemetry is traffic like any other — so it reads as off there even
+    /// with the Preferences row turned on.
     pub fn diagnostics_enabled(&self) -> bool {
         self.telemetry.is_enabled()
     }
 
-    /// The Preferences row "Send crash and error reports". Stored as `Some(false)` only, so a
-    /// document that never touched the row and a document that turned it back on are the same.
-    pub fn set_diagnostics_enabled(&mut self, on: bool) {
-        self.store.diagnostics = if on { None } else { Some(false) };
+    /// Whether diagnostics *may* be sent: the process-wide opt-outs, the user's choice, and the
+    /// connection mode.
+    ///
+    /// One predicate for every place that can move a gate, so a launch, a Preferences toggle and a
+    /// connection switch cannot disagree about what "on" means.
+    pub fn effective_diagnostics(&self) -> bool {
+        self.diagnostics_allowed
+            && self.store.connection.uses_cloud()
+            && self.store.diagnostics_enabled()
+    }
+
+    /// Pushes [`State::effective_diagnostics`] into the telemetry worker.
+    ///
+    /// Switching to a new server turns it off *now* (the worker clears its queue, so nothing
+    /// collected earlier is sent later); switching back re-enables it if the user still wants it,
+    /// and replays the `session` event the server needs to count this device.
+    pub fn apply_diagnostics(&mut self) {
+        let on = self.effective_diagnostics();
+        if self.telemetry.is_enabled() == on {
+            return;
+        }
         self.telemetry.set_enabled(on);
         if on {
-            // A session that was off at startup has no `session` event yet; the server needs one
-            // to count this device in the version distribution.
             self.telemetry.session();
         }
+    }
+
+    /// The Preferences row "Send crash and error reports". Stored as `Some(false)` only, so a
+    /// document that never touched the row and a document that turned it back on are the same.
+    ///
+    /// The row records the preference; whether anything is actually sent is
+    /// [`State::effective_diagnostics`]'s answer, which is why turning it on while self-hosted
+    /// stores the choice without sending a byte.
+    pub fn set_diagnostics_enabled(&mut self, on: bool) {
+        self.store.diagnostics = if on { None } else { Some(false) };
+        self.apply_diagnostics();
         self.persist();
     }
 
@@ -941,82 +1061,276 @@ impl State {
         }
     }
 
-    /// Turns the engine's pairing answer into a row and the card's sentence. Called from [`poll`],
-    /// between frames: no I/O happens here beyond queueing the keychain write.
-    pub fn apply_pair_report(&mut self, outcome: PairOutcome) -> bool {
+    /// Turns the engine's import answer into state the app owns. Called from [`poll`], between
+    /// frames: no I/O happens here beyond queueing the keychain write.
+    pub fn apply_import_report(&mut self, outcome: ImportOutcome) -> bool {
         self.pair = match outcome {
-            PairOutcome::Failed(message) => PairState::Failed(message),
-            PairOutcome::Entry(service) => PairState::Added(self.add_paired(service)),
+            ImportOutcome::Failed(message) => PairState::Failed(message),
+            ImportOutcome::Invite(invite) => {
+                PairState::Added(self.import_invite(*invite, false))
+            }
         };
-        // A report is always news, even when it says the same thing as last time: a re-pairing that
+        // A report is always news, even when it says the same thing as last time: a re-import that
         // replaced a rotated secret is a change the card has to redraw.
         true
     }
 
-    /// Writes one decoded payload into the document and the keychain.
+    /// Applies one invite code: the control plane first, then whatever the code also carries.
     ///
-    /// The row is keyed by the payload's control-plane server and its service name, so a second scan
-    /// of the same code lands on the same row — and a re-pairing after a rotation replaces the secret
-    /// without repointing an address a running tunnel may already be bound to.
-    fn add_paired(&mut self, service: PairedService) -> PairEdit {
-        let PairedService {
-            server,
-            group,
-            service,
-            secret,
-            bind,
-            dsh,
-            ..
-        } = service;
-        let id = DirectConnection::make_id(&server, &service);
-        let existing = self.store.direct.iter().any(|row| row.id == id);
+    /// `switch` is the explicit "yes, replace the configured server" the conflict sentence offers.
+    /// Without it, a code naming a **different** self-hosted server is refused and held in
+    /// [`State::pending_import`]: silently repointing the control plane would abandon every service
+    /// this install already consumes, which is exactly what §5.3 forbids.
+    pub fn import_invite(&mut self, invite: ImportedInvite, switch: bool) -> ImportEdit {
+        let (kind, name, server) = match &invite {
+            ImportedInvite::Server(server) => (
+                ImportKind::Server,
+                server
+                    .label
+                    .clone()
+                    .or_else(|| server.url.clone())
+                    .unwrap_or_else(|| short_node(&server.node_id)),
+                server.clone(),
+            ),
+            ImportedInvite::Group(row) => (ImportKind::Group, row.group.clone(), row.server.clone()),
+            ImportedInvite::Service(row) => {
+                (ImportKind::Service, row.service.clone(), row.server.clone())
+            }
+        };
+
+        if !switch && self.import_conflicts(&server) {
+            self.pending_import = Some(invite);
+            return ImportEdit {
+                kind,
+                name,
+                refreshed: false,
+                adopted: false,
+                conflict: true,
+                dsh: false,
+            };
+        }
+        self.pending_import = None;
+
+        let adopted = self.adopt_server(&server);
+        let mut edit = ImportEdit {
+            kind,
+            name: name.clone(),
+            refreshed: false,
+            adopted,
+            conflict: false,
+            dsh: false,
+        };
+        match invite {
+            ImportedInvite::Server(_) => {}
+            ImportedInvite::Group(row) => {
+                self.store_group(&row.group, &row.password, GroupSecretKind::Password);
+            }
+            ImportedInvite::Service(row) => {
+                edit.refreshed = self.apply_service(&row);
+                edit.dsh = row.dsh;
+            }
+        }
+        // The engine is told once, after the document and the keychain are in their final state:
+        // a running engine picks the new control plane up on the next apply, which the caller
+        // triggers (or `poll`'s own apply path does when the user presses Apply & Start).
+        self.forms.pair_payload.text.clear();
+        self.touch();
+        edit
+    }
+
+    /// Applies the import the conflict sentence was holding, replacing the configured server.
+    pub fn switch_to_pending_server(&mut self) -> bool {
+        let Some(invite) = self.pending_import.take() else {
+            return false;
+        };
+        self.pair = PairState::Added(self.import_invite(invite, true));
+        self.apply();
+        true
+    }
+
+    /// Drops the held import without changing anything.
+    pub fn dismiss_pending_import(&mut self) {
+        self.pending_import = None;
+        self.pair = PairState::Quiet;
+    }
+
+    /// Whether `server` is a **different** self-hosted control plane than the configured one.
+    ///
+    /// Official (or an install with nothing self-hosted yet) never conflicts: adopting the code's
+    /// server is the whole point. Two configurations are the same server when the NodeIDs match,
+    /// or — for a URL-only self-hosted config, which has no identity to compare — when the URLs do.
+    fn import_conflicts(&self, server: &meshly_engine::InvitedServer) -> bool {
+        if !matches!(self.store.connection.mode, ConnectionMode::SelfHosted) {
+            return false;
+        }
+        let configured = &self.store.connection.self_hosted;
+        match (configured.node_id.as_deref(), configured.url.as_deref()) {
+            (Some(node), _) => !node.eq_ignore_ascii_case(&server.node_id),
+            (None, Some(url)) => match server.url.as_deref() {
+                Some(incoming) => !same_origin(url, incoming),
+                // A URL-only config and an identity-only code: no evidence they are the same
+                // server, so the safe answer is "different".
+                None => true,
+            },
+            // Self-hosted with nothing filled in: nothing to conflict with.
+            (None, None) => false,
+        }
+    }
+
+    /// Writes the invite's control plane into the document. Returns whether it was newly adopted
+    /// (which is what the card's "this code configured your server" line reports).
+    fn adopt_server(&mut self, server: &meshly_engine::InvitedServer) -> bool {
+        let adopted = !matches!(self.store.connection.mode, ConnectionMode::SelfHosted);
+        let previous = self.store.connection.self_hosted.clone();
+        self.store.connection.mode = ConnectionMode::SelfHosted;
+        self.store.connection.self_hosted = SelfHostedSettings {
+            url: server.url.clone().or(previous.url),
+            node_id: Some(server.node_id.clone()),
+            addrs: if server.addrs.is_empty() {
+                previous.addrs
+            } else {
+                server.addrs.clone()
+            },
+            relay_url: server.relay.clone().or(previous.relay_url),
+            label: server.label.clone().or(previous.label),
+        };
+        // The forms follow the document, so opening Preferences shows what just arrived.
+        self.forms.connection_url.text = self
+            .store
+            .connection
+            .self_hosted
+            .url
+            .clone()
+            .unwrap_or_default();
+        self.forms.connection_node.text = server.node_id.clone();
+        self.forms.connection_addrs.text = self.store.connection.self_hosted.addrs.join(", ");
+        self.forms.connection_relay.text = self
+            .store
+            .connection
+            .self_hosted
+            .relay_url
+            .clone()
+            .unwrap_or_default();
+        // Self-hosted means the account service is not used at all, from this instant — and
+        // diagnostics are traffic to the same deployment, so they stop with it.
+        self.net.set_enabled(false);
+        self.apply_diagnostics();
+        self.entitlement_requested_for = None;
+        self.session_restored = true;
+        adopted
+    }
+
+    /// Joins one group: the name in the document, the credential only in the keychain.
+    ///
+    /// A group that is already joined is updated in place, and its kind is set to the one this
+    /// credential really is — a legacy token replacing a password must not keep the old label.
+    fn store_group(&mut self, name: &str, secret: &str, kind: GroupSecretKind) {
+        let reference = secret_reference(SecretScope::Group, "", name);
+        self.io.write_secret(&reference, secret);
+        self.secrets.insert(reference, secret.to_owned());
+        match self.store.groups.iter_mut().find(|group| group.name == name) {
+            Some(existing) => existing.kind = kind,
+            None => self.store.groups.push(StoredGroup {
+                name: name.to_owned(),
+                kind,
+            }),
+        }
+    }
+
+    /// Writes one service invite: its group credential and one direct row. Returns whether the row
+    /// already existed (a re-import that replaced the secret).
+    fn apply_service(&mut self, row: &ServiceInviteRow) -> bool {
+        // The credential halves are mutually exclusive in the codec: a derived group password, or
+        // the legacy token every client of the group shares.
+        if let (Some(group), Some(password)) = (row.group.as_deref(), row.password.as_deref()) {
+            self.store_group(group, password, GroupSecretKind::Password);
+        } else if let Some(token) = row.group_token.as_deref() {
+            let reference = secret_reference(SecretScope::ControlPlane, "", "");
+            self.io.write_secret(&reference, token);
+            self.secrets.insert(reference, token.to_owned());
+        }
+
+        let id = DirectConnection::make_id(&row.server.node_id, &row.service);
+        let existing = self.store.direct.iter().any(|connection| connection.id == id);
         if !existing {
             self.store.direct.push(DirectConnection {
                 id: id.clone(),
-                service: service.clone(),
-                // A payload carries no kind: a pairing code is a tcp service, the same default the
+                service: row.service.clone(),
+                // A code carries no kind: a service invite is a tcp service, the same default the
                 // Tauri client used. An ssh forward has a user and a keepalive, so it is added by
                 // hand.
                 kind: ServiceKind::Tcp,
-                target_node_id: server.clone(),
-                local_bind: bind.unwrap_or_else(|| default_local_bind(&service, ServiceKind::Tcp)),
+                target_node_id: row.server.node_id.clone(),
+                local_bind: row
+                    .bind
+                    .clone()
+                    .unwrap_or_else(|| default_local_bind(&row.service, ServiceKind::Tcp)),
                 user: None,
                 keepalive_secs: None,
                 created_at: 0,
             });
+        } else if let Some(bind) = row.bind.as_deref() {
+            // A re-import keeps the address this user already chose: a running tunnel may be bound
+            // to it, and the code's suggestion is only a suggestion.
+            let _ = bind;
         }
-        // The consume pipeline reads a row's secret from the keychain, not from the document: an
-        // imported one lands there too, which is what actually changes when a provider rotates it.
-        let reference = secret_reference(SecretScope::Consume, &id, &service);
-        self.io.write_secret(&reference, &secret);
-        self.secrets.insert(reference, secret);
+        // The consumer pipeline reads a row's secret from the keychain, not from the document.
+        let reference = secret_reference(SecretScope::Consume, &id, &row.service);
+        match row.secret.as_deref() {
+            Some(secret) => {
+                self.io.write_secret(&reference, secret);
+                self.secrets.insert(reference, secret.to_owned());
+            }
+            None => {
+                // A derived-group code may omit the per-service secret: the group `data_key` is
+                // the key, so the row carries none.
+                self.secrets.remove(&reference);
+                self.io.delete_secret(&reference);
+            }
+        }
+        self.set_enabled(&service_key(&id, &row.service), true);
+        existing
+    }
 
-        // A payload carries the control plane as well (the server's NodeID and the group token).
-        // With nothing configured that is what makes the row usable without typing anything into
-        // Preferences; a configured one is never overwritten, only reported as a mismatch.
-        let control = secret_reference(SecretScope::ControlPlane, "", "");
-        let configured = self.store.control.server_node_id.clone();
-        let adopted = configured.is_none() && !self.secrets.contains_key(&control);
-        if adopted {
-            self.store.control = ControlPlaneSettings {
-                server_node_id: Some(server.clone()),
-            };
-            self.io.write_secret(&control, &group);
-            self.secrets.insert(control, group);
-        }
-        let mismatch = configured.is_some_and(|node| node != server);
+    /// The TOFU warning the engine reported, if one is outstanding.
+    pub fn tofu_warning(&self) -> Option<&TofuWarning> {
+        self.tofu.as_ref()
+    }
 
-        // Last, so the write it queues holds the row, the secret reference's state and the adopted
-        // control plane in one document.
-        self.set_enabled(&service_key(&id, &service), true);
-        self.forms.pair_payload.text.clear();
-        PairEdit {
-            service,
-            refreshed: existing,
-            adopted,
-            mismatch,
-            dsh,
+    /// Takes the engine's TOFU verdict into this state. Returns whether anything changed.
+    pub fn sync_tofu(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((url, cached, candidate)) = self.engine.take_tofu_mismatch() {
+            changed |= self.tofu.as_ref() != Some(&TofuWarning {
+                url: url.clone(),
+                cached: cached.clone(),
+                candidate: candidate.clone(),
+            });
+            self.tofu = Some(TofuWarning {
+                url,
+                cached,
+                candidate,
+            });
         }
+        changed
+    }
+
+    /// Accepts the fingerprint the warning named: the engine pins it and reconnects.
+    ///
+    /// The decision, not the work: the engine thread fetches the document, checks it still offers
+    /// the approved identity, writes `server-cache.json` and restarts.
+    pub fn trust_server(&mut self) {
+        let Some(warning) = self.tofu.clone() else {
+            return;
+        };
+        self.engine.trust_server(warning.url, warning.candidate);
+    }
+
+    /// Dismisses the warning without pinning anything. The engine stays stopped, and the next start
+    /// reports the mismatch again — the state is unchanged, only the card is out of the way.
+    pub fn dismiss_tofu_warning(&mut self) {
+        self.tofu = None;
+        self.engine.dismiss_tofu_mismatch();
     }
 
     // --- Account (meshly-web) -----------------------------------------------------------------
@@ -1183,7 +1497,7 @@ impl State {
             // preserve the control plane, joined groups and the services the running engine has,
             // so unsaved form edits are not swept into the restart.
             if self.engine.is_running()
-                && self.engine.config().control.is_some()
+                && self.store.connection.uses_cloud()
                 && self.engine.config().auth_token != token
             {
                 let services = self.engine.config().services.clone();
@@ -1371,71 +1685,45 @@ impl State {
 
         // The engine's phase being `Failed` is an error too; `phase_before` keeps it to the
         // transition, the same rule the notification uses.
-        if matches!(self.engine.phase(), Phase::Failed(_)) && !matches!(phase_before, Phase::Failed(_)) {
-            if let Phase::Failed(message) = self.engine.phase() {
-                // Code only, again: `Phase::Failed` is meshly-core's prose.
-                self.telemetry.error(ErrorSrc::EngineControl, control_code(message), String::new());
-            }
+        if matches!(self.engine.phase(), Phase::Failed(_))
+            && !matches!(phase_before, Phase::Failed(_))
+            && let Phase::Failed(message) = self.engine.phase()
+        {
+            // Code only, again: `Phase::Failed` is meshly-core's prose.
+            self.telemetry
+                .error(ErrorSrc::EngineControl, control_code(message), String::new());
         }
         // Nothing here changes a pixel: the log pane gets a line only when a batch is dropped.
         false
     }
 
-    // --- Worker URL (Preferences) -------------------------------------------------------------
+    // --- Web origin (Preferences) ----------------------------------------------------------
 
-    /// The origin this build talks to, as the Worker URL row shows it: the stored override or the
-    /// build's default. The same string the client was pointed at — [`save_worker_url`] and
-    /// [`reset_worker_url`] write the document and the client together, and [`State::with_store`]
-    /// reads the document into both at launch.
-    pub fn worker_origin(&self) -> String {
-        match self.store.worker_url.as_deref() {
+    /// The origin the account surfaces talk to, as the Connection card shows it: the user's
+    /// override, else the build's default. One string, and the same one [`State::with_store`]
+    /// pointed the net client at.
+    pub fn web_origin(&self) -> String {
+        match self.store.connection.web_url_override.as_deref() {
             Some(url) => Endpoint::new(url).normalized().to_owned(),
             None => Endpoint::default().normalized().to_owned(),
         }
     }
 
-    /// Stores the typed Worker URL and points the client at it.
-    ///
-    /// A different origin is a different session — the net client drops its jar and the app drops
-    /// the persisted cookie with it — so this is the one control that can quietly sign the user
-    /// out, and the row says so before it is pressed.
-    pub fn save_worker_url(&mut self) -> bool {
-        let typed = trimmed(&self.forms.worker_url);
-        let endpoint = match Endpoint::try_new(&typed) {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                self.worker = WorkerUrlState::Invalid(error);
-                return false;
-            }
-        };
-        // The default is the absence of an override, not an override that happens to spell it:
-        // a document without the key is what a fresh install has.
-        self.store.worker_url = if endpoint.is_default() {
-            None
-        } else {
-            Some(endpoint.normalized().to_owned())
-        };
-        self.forms.worker_url.text = self.store.worker_url.clone().unwrap_or_default();
-        self.entitlement_requested_for = None;
-        self.clear_entitlement();
-        // Diagnostics follow the same origin as the client, starting with this batch.
-        self.telemetry.set_base_url(endpoint.normalized().to_owned());
-        self.net.set_endpoint(endpoint);
-        self.worker = WorkerUrlState::Saved;
-        self.persist();
-        true
-    }
-
-    /// Drops the override: the next request goes to the build's default origin.
-    pub fn reset_worker_url(&mut self) {
-        self.store.worker_url = None;
-        self.forms.worker_url.text.clear();
-        self.entitlement_requested_for = None;
-        self.clear_entitlement();
-        self.telemetry.set_base_url(Endpoint::default().normalized().to_owned());
-        self.net.set_endpoint(Endpoint::default());
-        self.worker = WorkerUrlState::Reset;
-        self.persist();
+    /// The discovery URL the control plane resolves from: the official override, the self-hosted
+    /// one, or the build's default (which is what an empty official target means).
+    pub fn server_origin(&self) -> String {
+        let connection = &self.store.connection;
+        match connection.mode {
+            ConnectionMode::Official => connection
+                .server_url_override
+                .clone()
+                .unwrap_or_else(meshly_engine::default_server_url),
+            ConnectionMode::SelfHosted => connection
+                .self_hosted
+                .url
+                .clone()
+                .unwrap_or_else(|| t!("preferences.connection.node_only").to_owned()),
+        }
     }
 
     // --- Logs (Preferences) -------------------------------------------------------------------
@@ -1476,25 +1764,62 @@ impl State {
 
     // --- Control plane (Preferences) ---------------------------------------------------------
 
-    /// The control plane the engine should join, when both halves are present: the server NodeID
-    /// from the document, the group token from the keychain.
-    pub fn control_plane(&self) -> Option<ControlPlane> {
-        let server_node_id = self.store.control.server_node_id.clone()?;
-        if server_node_id.is_empty() {
-            return None;
+    /// The control plane the engine should join, in the engine's own types.
+    ///
+    /// Official needs nothing: meshly-core resolves it from the build's default discovery URL, so
+    /// a fresh install starts and registers with no NodeID anywhere. Self-hosted is whatever the
+    /// document holds — URL, NodeID, dial hints — and the engine validates it.
+    pub fn server_target(&self) -> ServerTarget {
+        match self.store.connection.mode {
+            ConnectionMode::Official => ServerTarget::Official {
+                url_override: self
+                    .store
+                    .connection
+                    .server_url_override
+                    .clone()
+                    .filter(|url| !url.trim().is_empty()),
+                // A region selects among the official document's servers; nothing in the UI sets
+                // one yet, and an empty string would be a validation error.
+                region: None,
+            },
+            ConnectionMode::SelfHosted => {
+                let self_hosted = &self.store.connection.self_hosted;
+                ServerTarget::SelfHosted {
+                    url: self_hosted
+                        .url
+                        .clone()
+                        .filter(|url| !url.trim().is_empty()),
+                    node_id: self_hosted
+                        .node_id
+                        .clone()
+                        .filter(|node| !node.trim().is_empty()),
+                    addrs: self_hosted.addrs.clone(),
+                    relay_url: self_hosted
+                        .relay_url
+                        .clone()
+                        .filter(|url| !url.trim().is_empty()),
+                }
+            }
         }
-        let group_token = self
-            .secret(&secret_reference(SecretScope::ControlPlane, "", ""))
-            .unwrap_or_default()
-            .to_owned();
-        // A multi-group config needs the server NodeID but not a legacy token.
-        if group_token.is_empty() && self.store.groups.is_empty() {
-            return None;
-        }
-        Some(ControlPlane {
-            server_node_id,
-            group_token,
-        })
+    }
+
+    /// The legacy single group token, when the server still hands one out. `[[join]]` groups
+    /// supersede it, and meshly-core refuses to mix the two.
+    pub fn legacy_group_token(&self) -> Option<String> {
+        self.secret(&secret_reference(SecretScope::ControlPlane, "", ""))
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// The connection as the engine reports it: the mode from the config, plus whatever
+    /// meshly-core resolved (source, trust, effective identity).
+    pub fn connection(&self) -> ConnectionStatus {
+        self.engine.status().connection.clone()
+    }
+
+    /// The mode the document says.
+    pub fn connection_mode(&self) -> ConnectionMode {
+        self.store.connection.mode
     }
 
     /// The joined groups, credentials resolved from the keychain.
@@ -1574,46 +1899,184 @@ impl State {
         self.io.delete_secret(&reference);
     }
 
-    /// Saves the self-hosted control plane: server NodeID into the document, group token into the
-    /// keychain. Returns whether it was accepted.
-    pub fn save_control_plane(&mut self) -> bool {
-        let node = trimmed(&self.forms.control_node);
-        let token = trimmed(&self.forms.control_token);
-        if !is_valid_node_id(&node) {
-            self.notice = Some(t!("services.error.node").to_owned());
+    // --- Connection (Preferences) -------------------------------------------------------------
+
+    /// Switches between the official control plane and a self-hosted one.
+    ///
+    /// The two modes are mutually exclusive by construction: official resolves the identity by
+    /// discovery and may use the account service; self-hosted names its own server and must not
+    /// touch the official deployment at all (see [`Client::set_enabled`]). Switching to
+    /// self-hosted therefore turns the net client off in the same frame, which is what cancels a
+    /// pending handoff, forgets the cookie jar and stops every later call before it is sent.
+    pub fn set_connection_mode(&mut self, mode: ConnectionMode) -> bool {
+        if self.store.connection.mode == mode {
             return false;
         }
-        // A joined group needs no legacy token; with no groups the token is still required.
-        if token.is_empty() && self.store.groups.is_empty() {
-            self.notice = Some(t!("preferences.control.error.token").to_owned());
-            return false;
-        }
-        self.store.control = ControlPlaneSettings {
-            server_node_id: Some(node),
-        };
-        let reference = secret_reference(SecretScope::ControlPlane, "", "");
-        if token.is_empty() {
-            self.secrets.remove(&reference);
-            self.io.delete_secret(&reference);
-        } else {
-            self.io.write_secret(&reference, &token);
-            self.secrets.insert(reference, token);
-        }
-        self.forms.control_token.text.clear();
+        self.store.connection.mode = mode;
         self.notice = None;
+        // A session belongs to the official deployment: leaving it drops the entitlement token,
+        // the cloud rows and the stored cookie. They stay in the keychain only while signed in.
+        match mode {
+            ConnectionMode::SelfHosted => {
+                self.net.set_enabled(false);
+                self.entitlement_requested_for = None;
+                self.session_restored = true;
+                self.cloud.clear();
+                self.clear_entitlement();
+            }
+            ConnectionMode::Official => {
+                self.net.set_enabled(true);
+                self.session_restored = false;
+                // The launch path, again: hand the stored cookie back if there is one, else probe.
+                match self.session_secret().map(str::to_owned) {
+                    Some(cookie) => {
+                        self.session_restored = true;
+                        self.net.restore_cookie(cookie);
+                    }
+                    None => self.net.refresh(),
+                }
+            }
+        }
+        // Diagnostics are the third thing a mode change moves: a self-hosted install must not
+        // post to the official deployment, whatever the Preferences row says.
+        self.apply_diagnostics();
+        self.worker = WorkerUrlState::Quiet;
         self.touch();
         true
     }
 
-    /// Forgets the self-hosted control plane, in the document and in the keychain.
-    pub fn clear_control_plane(&mut self) {
-        self.store.control = ControlPlaneSettings::default();
-        let reference = secret_reference(SecretScope::ControlPlane, "", "");
-        self.secrets.remove(&reference);
-        self.io.delete_secret(&reference);
-        self.forms.control_node.text.clear();
-        self.forms.control_token.text.clear();
+    /// Stores what the Connection card's fields say: the advanced overrides in official mode, the
+    /// self-hosted server in self-hosted mode. Returns whether it was accepted.
+    pub fn save_connection(&mut self) -> bool {
+        self.notice = None;
+        let mut connection = self.store.connection.clone();
+        match connection.mode {
+            ConnectionMode::Official => {
+                let web = trimmed(&self.forms.connection_web);
+                let server = trimmed(&self.forms.connection_server_url);
+                let web = match self.checked_origin(t!("preferences.connection.error.web"), &web) {
+                    Ok(origin) => origin,
+                    Err(message) => {
+                        self.notice = Some(message);
+                        self.worker = WorkerUrlState::Quiet;
+                        return false;
+                    }
+                };
+                let server = match self.checked_origin(t!("preferences.connection.error.server"), &server)
+                {
+                    Ok(origin) => origin,
+                    Err(message) => {
+                        self.notice = Some(message);
+                        self.worker = WorkerUrlState::Quiet;
+                        return false;
+                    }
+                };
+                connection.web_url_override = web;
+                connection.server_url_override = server;
+            }
+            ConnectionMode::SelfHosted => {
+                let url = trimmed(&self.forms.connection_url);
+                let node = trimmed(&self.forms.connection_node);
+                let url = match self.checked_origin(t!("preferences.connection.error.server"), &url) {
+                    Ok(origin) => origin,
+                    Err(message) => {
+                        self.notice = Some(message);
+                        self.worker = WorkerUrlState::Quiet;
+                        return false;
+                    }
+                };
+                if !node.is_empty() && !is_valid_node_id(&node) {
+                    self.notice = Some(t!("services.error.node").to_owned());
+                    self.worker = WorkerUrlState::Quiet;
+                    return false;
+                }
+                if url.is_none() && node.is_empty() {
+                    self.notice = Some(t!("preferences.connection.error.empty").to_owned());
+                    self.worker = WorkerUrlState::Quiet;
+                    return false;
+                }
+                let mut addrs = Vec::new();
+                for raw in trimmed(&self.forms.connection_addrs)
+                    .split([',', ' '])
+                    .filter(|raw| !raw.trim().is_empty())
+                {
+                    if !is_valid_addr(raw) {
+                        self.notice = Some(tf!(
+                            "preferences.connection.error.addr",
+                            "addr" => raw.trim().to_owned()
+                        ));
+                        self.worker = WorkerUrlState::Quiet;
+                        return false;
+                    }
+                    addrs.push(raw.trim().to_owned());
+                }
+                let relay = trimmed(&self.forms.connection_relay);
+                let relay = match self.checked_origin(t!("preferences.connection.error.relay"), &relay)
+                {
+                    Ok(origin) => origin,
+                    Err(message) => {
+                        self.notice = Some(message);
+                        self.worker = WorkerUrlState::Quiet;
+                        return false;
+                    }
+                };
+                connection.self_hosted = SelfHostedSettings {
+                    url,
+                    node_id: (!node.is_empty()).then_some(node),
+                    addrs,
+                    relay_url: relay,
+                    label: connection.self_hosted.label.clone(),
+                };
+            }
+        }
+        self.store.connection = connection;
+        // The web origin follows the document in the same frame it changes: a different origin is
+        // a different session, so the client drops its jar and the stored cookie goes with it.
+        let endpoint = match self.store.connection.web_url_override.as_deref() {
+            Some(url) => Endpoint::new(url),
+            None => Endpoint::default(),
+        };
+        self.telemetry.set_base_url(endpoint.normalized().to_owned());
+        self.net.set_endpoint(endpoint);
+        self.entitlement_requested_for = None;
+        self.clear_entitlement();
+        self.worker = WorkerUrlState::Saved;
         self.touch();
+        self.apply();
+        true
+    }
+
+    /// Returns to the official default: no overrides, no self-hosted server.
+    pub fn clear_connection(&mut self) {
+        self.store.connection = ConnectionSettings::default();
+        self.forms.connection_web.text.clear();
+        self.forms.connection_server_url.text.clear();
+        self.forms.connection_url.text.clear();
+        self.forms.connection_node.text.clear();
+        self.forms.connection_addrs.text.clear();
+        self.forms.connection_relay.text.clear();
+        self.net.set_enabled(true);
+        self.telemetry
+            .set_base_url(Endpoint::default().normalized().to_owned());
+        self.net.set_endpoint(Endpoint::default());
+        self.entitlement_requested_for = None;
+        self.worker = WorkerUrlState::Reset;
+        self.session_restored = false;
+        // Back to official: diagnostics follow the Preferences row again.
+        self.apply_diagnostics();
+        self.touch();
+    }
+
+    /// A URL field, with the reason it was refused shown through the card's own sentence.
+    fn checked_origin(&self, reason: &str, raw: &str) -> Result<Option<String>, String> {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        match Endpoint::try_new(raw) {
+            Ok(endpoint) => Ok(Some(endpoint.normalized().to_owned())),
+            // The card's own sentence, then the parser's reason: one line a user can act on.
+            Err(error) => Err(format!("{reason} {error}")),
+        }
     }
 
     // --- Apply & Start ------------------------------------------------------------------------
@@ -1691,12 +2154,24 @@ impl State {
     /// as a message instead of a half-started engine.
     pub fn apply(&mut self) {
         self.notice = None;
+        let groups = self.joined_groups();
         self.engine.configure(EngineConfig {
             identity_path: self.engine.config().identity_path.clone(),
-            control: self.control_plane(),
-            groups: self.joined_groups(),
+            server: self.server_target(),
+            // `[[join]]` supersedes the legacy single token, and meshly-core refuses to mix them:
+            // only an install with no joined group passes the token on.
+            group_token: if groups.is_empty() {
+                self.legacy_group_token()
+            } else {
+                None
+            },
+            groups,
             auth_token: self.entitlement_token(),
             services: self.services(),
+            // A tooling run draws and asserts; it never opens a control-plane connection. A unit
+            // test reaches this from a plain `State` rather than the headless runtime, so the
+            // build's own test flag is the second half of the same signal.
+            offline: rune::is_headless() || cfg!(test),
         });
         self.engine.apply_services(self.services());
         self.dirty = false;
@@ -1823,6 +2298,20 @@ pub fn format_day(unix_ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The first eight characters of a NodeID, for a line that has no room for sixty-four.
+fn short_node(node: &str) -> String {
+    node.chars().take(8).collect()
+}
+
+/// Whether two discovery URLs name the same deployment: same scheme and host, trailing slashes
+/// aside.
+fn same_origin(a: &str, b: &str) -> bool {
+    fn norm(url: &str) -> String {
+        url.trim().trim_end_matches('/').to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
 fn trimmed(edit: &TextEdit) -> String {
     edit.text.trim().to_owned()
 }
@@ -1920,9 +2409,10 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         // that stops at the last thing the user did.
         changed = true;
     }
-    if let Some(outcome) = state.engine.take_paired() {
-        changed |= state.apply_pair_report(outcome);
+    if let Some(outcome) = state.engine.take_imported() {
+        changed |= state.apply_import_report(outcome);
     }
+    changed |= state.sync_tofu();
     changed |= state.sync_net();
     changed |= state.sync_telemetry(&phase_before, control_before, &signin_before);
     for event in state.telemetry.poll() {
@@ -1939,7 +2429,10 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         match event {
             StoreEvent::Secret { reference, secret } => {
                 if let Some(secret) = secret {
-                    if !state.session_restored && reference == session_reference() {
+                    if !state.session_restored
+                        && state.store.connection.uses_cloud()
+                        && reference == session_reference()
+                    {
                         // The cookie this app persisted last launch goes into a fresh jar, and the
                         // probe it asks for is what turns "we have a cookie" into "signed in".
                         state.session_restored = true;
@@ -2157,8 +2650,7 @@ fn services_preview(s: &mut State) {
             ..meshly_engine::ConsumerStatus::default()
         },
     );
-    s.engine.apply(meshly_engine::EngineEvent::Status(
-        meshly_engine::EngineStatus {
+    s.engine.apply(meshly_engine::EngineEvent::status(meshly_engine::EngineStatus {
             consumers,
             publishers: std::collections::BTreeMap::from([(
                 "files".to_owned(),
@@ -2168,10 +2660,9 @@ fn services_preview(s: &mut State) {
                     last_error: None,
                 },
             )]),
-            ..meshly_engine::EngineStatus::default()
-        },
-    ));
-    // One row the account sees at meshly.link: it arrives as a net event and `sync_net` maps it, so
+        ..meshly_engine::EngineStatus::default()
+    }));
+    // One row the account sees in the cloud: it arrives as a net event and `sync_net` maps it, so
     // the scene exercises the same path a real fetch takes. The merge puts it first, and its "via
     // cloud" badge and secret control only exist for cloud rows.
     s.net.inject(meshly_net::Event::Services(vec![ServiceRow {
@@ -2190,13 +2681,14 @@ fn services_preview(s: &mut State) {
         secret_reference(SecretScope::Consume, "dev-home", "photos"),
         "89abcdef01234567".to_owned(),
     );
-    // A pairing import that had just landed: the card's success line, plus the sentence a code that
+    // An import that had just landed: the card's success line, plus the sentence a code that
     // carried the control plane adds to it.
-    s.pair = PairState::Added(PairEdit {
-        service: "web".to_owned(),
+    s.pair = PairState::Added(ImportEdit {
+        kind: ImportKind::Service,
+        name: "web".to_owned(),
         refreshed: false,
         adopted: true,
-        mismatch: false,
+        conflict: false,
         dsh: false,
     });
     s.dirty = true;
@@ -2267,13 +2759,13 @@ fn preferences(s: &mut State) {
     s.system.login.status = Some(rune::login_item::LoginItemStatus::Enabled);
 }
 
-/// Preferences with a running engine's tail in the log pane and a Worker URL already stored: the
-/// two surfaces M5 adds, in the state a user who has been running tunnels would see them.
+/// Preferences with a running engine's tail in the log pane and a web override already stored: the
+/// state a user running staging against a real tunnel would see.
 fn preferences_log(s: &mut State) {
     s.tab = Tab::Preferences;
     s.system.login.status = Some(rune::login_item::LoginItemStatus::Enabled);
-    s.store.worker_url = Some("https://staging.meshly.link".to_owned());
-    s.forms.worker_url.text = "https://staging.meshly.link".to_owned();
+    s.store.connection.web_url_override = Some("https://staging.meshly.example".to_owned());
+    s.forms.connection_web.text = "https://staging.meshly.example".to_owned();
     s.logs.push_back(LogLine {
         level: LogLevel::Info,
         line: "meshly_engine: identity loaded: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

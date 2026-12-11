@@ -42,6 +42,8 @@
 
 mod api;
 mod browser;
+/// The meshly-web origin, in one place.
+pub mod defaults;
 mod worker;
 
 use std::fmt;
@@ -54,14 +56,14 @@ pub use browser::open as open_browser;
 /// The meshly-web origin this client talks to, overridable at run time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
-    /// e.g. `https://meshly.link`.
+    /// e.g. `https://meshly.mysoul.fun`.
     pub base: String,
 }
 
 impl Default for Endpoint {
     fn default() -> Self {
         Endpoint {
-            base: "https://meshly.link".into(),
+            base: defaults::default_web_url(),
         }
     }
 }
@@ -71,7 +73,7 @@ impl Default for Endpoint {
 pub enum EndpointError {
     /// Nothing but whitespace.
     Empty,
-    /// Not a URL, or a URL without a host (`meshly.link` is not one: it has no scheme).
+    /// Not a URL, or a URL without a host (`meshly.mysoul.fun` is not one: it has no scheme).
     MissingHost,
     /// A scheme other than `http` or `https`.
     Scheme,
@@ -295,7 +297,9 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApiError::Unauthorized => f.write_str("signed out"),
-            ApiError::Status(code) => write!(f, "meshly.link answered {code}"),
+            // No domain in the sentence: the account service may be a staging origin, and the
+            // answer is about the code either way.
+            ApiError::Status(code) => write!(f, "the account service answered {code}"),
             ApiError::Refused { reason, .. } => f.write_str(reason),
             ApiError::Transport(reason) => write!(f, "network unavailable: {reason}"),
             ApiError::Decode(reason) => write!(f, "unexpected answer: {reason}"),
@@ -309,6 +313,10 @@ pub enum Command {
     /// Point the client at another origin. Drops the session: a cookie for one origin is not a
     /// cookie for another.
     SetEndpoint(Endpoint),
+    /// Allow or refuse all official traffic. `false` is self-hosted mode: an in-flight handoff is
+    /// cancelled, the cookie jar is dropped, the lists are emptied, and every later command is
+    /// ignored until it is turned back on — nothing is sent, so nothing can leak.
+    SetEnabled(bool),
     /// The `Cookie` header this app persisted last launch. Applied to a fresh jar, then probed.
     RestoreCookie(String),
     /// Bind loopback, open the browser, and exchange what comes back.
@@ -398,6 +406,9 @@ pub struct Client {
     /// The entitlement token that changed since the last call. `Some(None)` means "clear it".
     entitlement_update: Option<Option<String>>,
     link: Option<Link>,
+    /// Whether this client may talk to the official deployment at all. `false` is self-hosted
+    /// mode, where the whole point is that no request is ever sent.
+    enabled: bool,
     /// How the browser is opened. A test seam: nothing in `app` sets it.
     opener: browser::Opener,
 }
@@ -435,6 +446,7 @@ impl Client {
             cookie: None,
             entitlement_update: None,
             link: None,
+            enabled: true,
             opener: browser::Opener::default(),
         }
     }
@@ -501,9 +513,50 @@ impl Client {
         }
     }
 
+    /// Whether official traffic is allowed (self-hosted mode turns it off).
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Turns every official call off, or back on.
+    ///
+    /// Off is for a self-hosted install: the app calls this the moment the mode changes, and again
+    /// at launch before anything else, so no probe, cookie restore, device registration or token
+    /// request can happen (see `Command::SetEnabled`). The local mirror is cleared here too — a
+    /// disabled client must not draw a session or a cloud row even before the thread answers.
+    ///
+    /// On does not restore anything by itself: the app follows with `restore_cookie` (or `refresh`)
+    /// once the official mode is in effect, which is the same path a launch takes.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if !enabled {
+            self.session = Session::SignedOut;
+            self.sign_in = SignInPhase::Idle;
+            self.services.clear();
+            self.devices.clear();
+            self.groups.clear();
+            self.error = None;
+        }
+        // A client that never linked has no thread, and therefore no request in flight: there is
+        // nothing to tell. Nothing is created here either, so a disabled client stays socket-free.
+        if self.link.is_some() {
+            let _ = self.send_job(Command::SetEnabled(enabled));
+        }
+    }
+
     /// Sends a command. A thread that could not start is an answer too: the caller sees a failure
     /// instead of a phase that never advances.
     pub fn send(&mut self, command: Command) {
+        // A disabled client is not pointed at the official deployment at all: dropping the command
+        // here — before a thread is created for it — is what makes "zero official traffic" true
+        // even for a stray call from a view. The two exceptions are the switch itself and the
+        // origin, both of which are local bookkeeping.
+        if !self.enabled && !matches!(command, Command::SetEnabled(_) | Command::SetEndpoint(_)) {
+            return;
+        }
         if !self.send_job(command) {
             self.error = Some(if self.link.is_none() {
                 ApiError::Transport(worker::FAILED_THREAD.to_owned())
@@ -720,10 +773,9 @@ mod tests {
 
     #[test]
     fn a_typed_worker_url_is_a_checked_origin() {
-        assert_eq!(
-            Endpoint::try_new("https://meshly.link"),
-            Ok(Endpoint::default())
-        );
+        let default = Endpoint::default().normalized().to_owned();
+        assert_eq!(Endpoint::try_new(&default), Ok(Endpoint::default()));
+        assert!(Endpoint::default().normalized().starts_with("http"));
         assert_eq!(
             Endpoint::try_new("  https://staging.meshly.link/ ").map(|e| e.normalized().to_owned()),
             Ok("https://staging.meshly.link".to_owned())
@@ -774,6 +826,28 @@ mod tests {
             !client.session().signed_in(),
             "a cookie for one origin is not a cookie for another"
         );
+    }
+
+    #[test]
+    fn a_disabled_client_never_creates_a_link() {
+        let mut client = Client::new(Endpoint::new("https://staging.meshly.example"));
+        client.set_enabled(false);
+        assert!(!client.enabled());
+        // Every entry point the app has: none of them may reach the network.
+        client.sign_in();
+        client.refresh();
+        client.register("macbook", "0".repeat(64));
+        client.mint_token("0".repeat(64));
+        client.restore_cookie("better-auth.session_token=stale");
+        client.sign_out();
+        assert!(
+            client.link.is_none(),
+            "a disabled client has no thread, so it has nowhere to send from"
+        );
+        assert!(client.error().is_none(), "and no failure to show either");
+
+        client.set_enabled(true);
+        assert!(client.enabled());
     }
 
     #[test]

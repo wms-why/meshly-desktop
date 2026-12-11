@@ -63,7 +63,7 @@ impl Shared {
         let http = reqwest::Client::builder()
             .timeout(options.request_timeout)
             .user_agent(USER_AGENT)
-            // No `cookie_store`, no `cookies` feature: this client cannot carry the meshly.link
+            // No `cookie_store`, no `cookies` feature: this client cannot carry the account
             // session even if one exists in the process.
             .build()
             .expect("a cookieless reqwest client builds");

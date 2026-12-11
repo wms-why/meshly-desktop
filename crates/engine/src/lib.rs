@@ -247,6 +247,10 @@ pub enum Command {
     /// Decode a pairing image from a file the user picked or dropped. The engine opens the file,
     /// so a frame never does that I/O.
     PairFile { path: PathBuf },
+    /// Accept the identity a [`EngineEvent::TofuMismatch`] warned about: fetch the discovery
+    /// document once more, check that it really offers `node_id`, pin it in `server-cache.json` and
+    /// reconnect. Runs on the engine thread — the frame thread never touches the cache.
+    TrustServer { url: String, node_id: String },
 }
 
 /// Events the engine pushes to the UI. Batched per frame.
@@ -255,7 +259,10 @@ pub enum EngineEvent {
     Phase(Phase),
     /// The whole runtime status, replacing the previous one. Emitted once per actual change,
     /// plus once on start and once on stop; `meshly-core` never sends one on a timer.
-    Status(EngineStatus),
+    ///
+    /// Boxed: a status is the whole runtime's snapshot, and an event enum pays for its largest
+    /// arm on every other variant.
+    Status(Box<EngineStatus>),
     Consumer {
         key: ServiceKey,
         phase: ConsumerPhase,
@@ -266,8 +273,22 @@ pub enum EngineEvent {
     /// meshly-core's own message.
     ConfigError(String),
     /// The answer to a [`Command::PairText`], [`Command::PairImage`] or [`Command::PairFile`]:
-    /// either the row to add or the codec's own message.
-    Paired(PairOutcome),
+    /// the decoded invite, or the codec's own message.
+    Imported(ImportOutcome),
+    /// The control plane answered with a NodeID that is not the one this install pinned.
+    ///
+    /// meshly-core is fail-closed here and refuses to start, so the engine is stopped in a safe
+    /// state until the user decides: `cached` is the fingerprint on disk, `candidate` the one the
+    /// server offers now. Nothing is written until [`Command::TrustServer`].
+    TofuMismatch {
+        url: String,
+        cached: String,
+        candidate: String,
+    },
+    /// The answer to [`Command::TrustServer`]: the pin moved and the engine is reconnecting.
+    Trusted { url: String, node_id: String },
+    /// The answer to [`Command::TrustServer`] when the pin was **not** moved; the string is why.
+    TrustRefused(String),
     /// A line for the log pane, already formatted by the engine.
     Log {
         level: LogLevel,
@@ -280,6 +301,13 @@ pub enum EngineEvent {
     },
 }
 
+impl EngineEvent {
+    /// [`EngineEvent::Status`] without the boxing at the call site.
+    pub fn status(status: EngineStatus) -> EngineEvent {
+        EngineEvent::Status(Box::new(status))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
     Debug,
@@ -288,89 +316,202 @@ pub enum LogLevel {
     Error,
 }
 
-// --- Pairing ----------------------------------------------------------------------------------
+// --- Invites ----------------------------------------------------------------------------------
 
 /// The service name a dsh host publishes under. Such a payload is a perfectly good tunnel — a
 /// browser on this machine talks to dsh through it — but the **session window** the Tauri client
 /// offered alongside it is out of scope here (a fixed product decision: no dsh), so the row comes
-/// through with [`PairedService::dsh`] set and the app offers no launch entry for it.
+/// through with [`ServiceInviteRow::dsh`] set and the app offers no launch entry for it.
 pub const DSH_SERVICE: &str = "dsh";
 
-/// One decoded pairing payload, in the shape a direct-connection row needs.
+/// The control plane every invite code carries, in this crate's own types.
 ///
-/// The codec is `meshly_core_client::pair`'s — the same one `meshly-core-client pair decode`
-/// runs — so there is one implementation of the payload version and its validation rules, not a
-/// second one in this tree. It is decoded on the engine thread: a QR photograph costs a few
-/// milliseconds of CPU and must never cost a frame.
+/// The NodeID is canonical 64-lowercase-hex: the codec accepts hex in either case and unpadded
+/// base32, and normalises once so nothing downstream has to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairedService {
-    /// The **control plane's** server NodeID, not the provider's: the engine resolves the provider
-    /// by service name, so this is the row's identity anchor and the pair of `group_token`.
-    pub server: String,
-    /// The group token every client in the group shares. A payload carries it so that a consumer
-    /// with nothing configured yet can be set up from the code alone.
-    pub group: String,
-    /// The service to consume, already validated as a legal service name.
-    pub service: String,
-    /// The per-service shared secret. This is what a re-pairing after a rotation actually changes.
-    pub secret: String,
-    /// The payload's suggested `local_bind`, when it carried one. The codec refused any suggestion
-    /// that would leave loopback, so this is safe to use as-is.
-    pub bind: Option<String>,
-    /// Free-text hint for the human, e.g. `"macbook dsh"`.
+pub struct InvitedServer {
+    pub node_id: String,
+    /// Discovery URL, when the server has a domain.
+    pub url: Option<String>,
+    /// Direct `ip:port` dial hints, for a server without a domain.
+    pub addrs: Vec<String>,
+    /// Custom iroh relay URL.
+    pub relay: Option<String>,
+    /// A human-readable name from the code.
     pub label: Option<String>,
-    /// The payload publishes [`DSH_SERVICE`]: the row is a plain tunnel, and no launch entry is
-    /// offered for it.
+}
+
+/// One decoded invite code.
+///
+/// The codec is `meshly_core_common::invite`'s — the same one `meshly import` runs — so there is
+/// one implementation of the `meshly2.` schema and its validation rules, and a `meshly1.` code
+/// from an older build decodes to [`ServiceInviteRow`] exactly as the CLI does. Decoding happens on
+/// the engine thread: a QR photograph costs a few milliseconds of CPU and must never cost a frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportedInvite {
+    /// A control plane, and nothing else: `meshly2.` with `kind = "server"`.
+    Server(InvitedServer),
+    /// A control plane plus one group to join.
+    Group(GroupInviteRow),
+    /// A control plane plus one service to consume.
+    Service(ServiceInviteRow),
+}
+
+/// A `kind = "group"` code: the server, and the name + password of one group.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GroupInviteRow {
+    pub server: InvitedServer,
+    pub group: String,
+    /// The group password. A bearer credential: [`fmt::Debug`] prints `…` for it.
+    pub password: String,
+}
+
+/// A `kind = "service"` code (and what a legacy `meshly1.` payload decodes to).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServiceInviteRow {
+    pub server: InvitedServer,
+    /// The group to join with a derived password, when the code uses the `[[join]]` form.
+    pub group: Option<String>,
+    pub password: Option<String>,
+    /// The legacy `group_token` form; mutually exclusive with `group` + `password`.
+    pub group_token: Option<String>,
+    pub service: String,
+    /// The per-service secret. Optional with a derived group (the group `data_key` is the key),
+    /// mandatory with a legacy `group_token`.
+    pub secret: Option<String>,
+    /// The code's suggested `local_bind`. The codec refused any suggestion that would leave
+    /// loopback, so this is safe to use as-is.
+    pub bind: Option<String>,
+    /// The service is [`DSH_SERVICE`]: the row is a plain tunnel, and no launch entry is offered.
     pub dsh: bool,
 }
 
-impl From<core_client::PairingPayload> for PairedService {
-    fn from(payload: core_client::PairingPayload) -> PairedService {
-        PairedService {
-            dsh: payload.svc == DSH_SERVICE,
-            server: payload.srv,
-            group: payload.grp,
-            service: payload.svc,
-            secret: payload.sec,
-            bind: payload.bind,
-            label: payload.label,
-        }
+impl fmt::Debug for GroupInviteRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupInviteRow")
+            .field("server", &self.server)
+            .field("group", &self.group)
+            .field("password", &"\u{2026}")
+            .finish()
     }
 }
 
-/// What a pairing command decoded to.
+impl fmt::Debug for ServiceInviteRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServiceInviteRow")
+            .field("server", &self.server)
+            .field("group", &self.group)
+            .field("password", &self.password.as_ref().map(|_| "\u{2026}"))
+            .field("group_token", &self.group_token.as_ref().map(|_| "\u{2026}"))
+            .field("service", &self.service)
+            .field("secret", &self.secret.as_ref().map(|_| "\u{2026}"))
+            .field("bind", &self.bind)
+            .field("dsh", &self.dsh)
+            .finish()
+    }
+}
+
+/// What an import command decoded to.
+///
+/// The invite is boxed because an event is a one-shot message, not a table: an enum whose largest
+/// arm is a whole service code would make every `EngineEvent` that size.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PairOutcome {
-    /// A payload that decodes to exactly one service: the row the app adds.
-    Entry(PairedService),
+pub enum ImportOutcome {
+    /// A code the app can act on.
+    Invite(Box<ImportedInvite>),
     /// It did not decode. The message is the codec's own, or the file's own for a picked file,
     /// and is shown to the user as-is.
     Failed(String),
 }
 
-/// Everything a pairing command can hand the engine thread.
+/// Everything an import command can hand the engine thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PairInput {
+enum ImportInput {
     Text(String),
     Image(Vec<u8>),
     File(PathBuf),
 }
 
-/// Decodes one pairing input. Runs on the engine thread; never on a frame.
-fn decode_pairing(input: PairInput) -> PairOutcome {
-    // Both decoders return `PairError`, whose message is already the sentence a user can act on
-    // ("not a meshly pairing payload", "no QR code could be decoded from the image"); a picked
-    // file can fail before that, and then the read's own error is the message.
-    let decoded = match input {
-        PairInput::Text(text) => core_client::decode(&text).map_err(|error| error.to_string()),
-        PairInput::Image(png) => core_client::decode_image(&png).map_err(|error| error.to_string()),
-        PairInput::File(path) => std::fs::read(&path)
-            .map_err(|error| format!("{}: {error}", path.display()))
-            .and_then(|bytes| core_client::decode_image(&bytes).map_err(|error| error.to_string())),
+/// The text of an import input: pasted code, the QR code inside an image, or a file holding either.
+fn read_invite(input: ImportInput) -> Result<String, String> {
+    match input {
+        ImportInput::Text(text) => Ok(text),
+        ImportInput::Image(png) => crate::qr_text(&png),
+        ImportInput::File(path) => {
+            let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            // Text first (a code saved from a terminal), then the QR image inside it — the same
+            // order `meshly import` uses for a path.
+            match std::str::from_utf8(&bytes) {
+                Ok(text) if meshly_core_common::invite::looks_like_invite(text) => {
+                    Ok(text.to_owned())
+                }
+                _ => crate::qr_text(&bytes),
+            }
+        }
+    }
+}
+
+/// The QR text inside an image, or the sentence a user can act on.
+fn qr_text(bytes: &[u8]) -> Result<String, String> {
+    core_client::pair::decode_image_text(bytes).map_err(|error| error.to_string())
+}
+
+/// Decodes one import input into this crate's own invite type. Runs on the engine thread.
+fn decode_invite(input: ImportInput) -> ImportOutcome {
+    let text = match read_invite(input) {
+        Ok(text) => text,
+        Err(message) => return ImportOutcome::Failed(message),
     };
-    match decoded {
-        Ok(payload) => PairOutcome::Entry(payload.into()),
-        Err(message) => PairOutcome::Failed(message),
+    match meshly_core_common::invite::decode_invite(&text) {
+        Ok(payload) => ImportOutcome::Invite(Box::new(translate_invite(payload))),
+        Err(error) => ImportOutcome::Failed(error.to_string()),
+    }
+}
+
+/// One `meshly_core_common::invite::InvitePayload` into this crate's own shape.
+fn translate_invite(payload: meshly_core_common::invite::InvitePayload) -> ImportedInvite {
+    use meshly_core_common::invite::InvitePayload;
+    // `decode_invite` has already validated the NodeID; the fallback keeps this function total
+    // rather than panicking on a value the codec would have refused.
+    let server = |node_id: &str, url: Option<String>, addrs: Vec<String>, relay: Option<String>, label: Option<String>| InvitedServer {
+        node_id: meshly_core_common::discovery::normalize_node_id(node_id)
+            .unwrap_or_else(|| node_id.to_owned()),
+        url,
+        addrs,
+        relay,
+        label,
+    };
+    match payload {
+        InvitePayload::Server(row) => ImportedInvite::Server(server(
+            &row.srv,
+            row.url,
+            row.addrs.iter().map(ToString::to_string).collect(),
+            row.relay,
+            row.label,
+        )),
+        InvitePayload::Group(row) => ImportedInvite::Group(GroupInviteRow {
+            server: server(
+                &row.srv,
+                row.url,
+                row.addrs.iter().map(ToString::to_string).collect(),
+                row.relay,
+                row.label.clone(),
+            ),
+            group: row.group,
+            password: row.password,
+        }),
+        InvitePayload::Service(row) => ImportedInvite::Service(ServiceInviteRow {
+            // A service code names the control plane but carries no dial hints: the service is
+            // what the user is after, and the hints are the server-level code's business.
+            server: server(&row.srv, row.url, Vec::new(), None, row.label),
+            dsh: row.svc == DSH_SERVICE,
+            group: row.group,
+            password: row.password,
+            group_token: row.grp,
+            service: row.svc,
+            secret: row.sec,
+            bind: row.bind,
+        }),
     }
 }
 
@@ -514,6 +655,8 @@ pub struct PublisherRow {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EngineStatus {
     pub control: ControlStatus,
+    /// The control plane this run resolved, and how (see [`ConnectionStatus`]).
+    pub connection: ConnectionStatus,
     pub consumers: BTreeMap<String, ConsumerStatus>,
     /// Per-group state and discovery, keyed by local group name.
     pub groups: BTreeMap<String, GroupStatus>,
@@ -534,25 +677,39 @@ pub struct EngineConfig {
     /// The identity key file. `None` means `<config_dir>/meshly-core/identity.key`, the path
     /// `meshly-core-client` uses — the GUI must not pick its own.
     pub identity_path: Option<PathBuf>,
-    /// The control plane to join. `None` until the Preferences section (M2) or sign-in (M4)
-    /// supplies one.
-    pub control: Option<ControlPlane>,
+    /// The control plane to join. Defaults to the official one, which needs no configuration.
+    pub server: ServerTarget,
+    /// The legacy single group token (the pre-`[[join]]` credential form). Stored in the keychain,
+    /// never in the document; `groups` supersedes it.
+    pub group_token: Option<String>,
     /// Node groups to join (P6/P7). Empty keeps the legacy single `group_token` path.
     pub groups: Vec<JoinedGroup>,
     /// P6 entitlement token for managed relay/publish. Never logged; `Debug` redacts it.
     pub auth_token: Option<String>,
     /// The service tables this run publishes and consumes (M2).
     pub services: Services,
+    /// Whether this run must stay off the network entirely.
+    ///
+    /// A headless run (`--snap`, `--tree`, `--script`, `cargo test`) renders, measures and asserts;
+    /// it must not put a discovery request on the wire. With this set the config is still built and
+    /// validated — a test sees exactly the tables a real run would send — but nothing is dialled.
+    /// `State` fills it from `rune::is_headless()`; the engine's own default is a real run.
+    pub offline: bool,
 }
 
 impl fmt::Debug for EngineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EngineConfig")
             .field("identity_path", &self.identity_path)
-            .field("control", &self.control)
+            .field("server", &self.server)
+            .field(
+                "group_token",
+                &self.group_token.as_ref().map(|_| "\u{2026}"),
+            )
             .field("groups", &self.groups)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "\u{2026}"))
             .field("services", &self.services)
+            .field("offline", &self.offline)
             .finish()
     }
 }
@@ -705,21 +862,115 @@ pub struct BuiltTables {
     pub error: Option<String>,
 }
 
-/// A control plane: the server's NodeID and the group token every client in the group shares.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ControlPlane {
-    /// The server's NodeID as meshly-web hands it out (base32 or 64-character hex).
-    pub server_node_id: String,
-    /// Shared group token. Never drawn, never logged: [`fmt::Debug`] prints `…` for it.
-    pub group_token: String,
+/// The control plane a build with no override resolves from.
+///
+/// meshly-core's own default, surfaced here so the app can *name* it (a placeholder, a status line)
+/// without naming meshly-core: this crate is the only one that may.
+pub fn default_server_url() -> String {
+    meshly_core_common::defaults::default_server_url()
 }
 
-impl fmt::Debug for ControlPlane {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ControlPlane")
-            .field("server_node_id", &self.server_node_id)
-            .field("group_token", &"…")
-            .finish()
+/// Where the engine's control plane comes from, in this crate's own types.
+///
+/// The two modes are one setting, not two features. Official needs nothing typed: meshly-core
+/// resolves the identity from the build's default discovery URL, so a fresh install connects
+/// without a NodeID anywhere in the UI. Self-hosted is the same protocol against a server this
+/// user runs — the code does not fork, only the target does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerTarget {
+    /// meshly's own control plane, discovered by meshly-core.
+    Official {
+        /// Resolve from this discovery URL instead of the build's default (staging, a mirror).
+        url_override: Option<String>,
+        /// Region tag, for a document that offers several servers.
+        region: Option<String>,
+    },
+    /// A server this user runs. `url`, `node_id`, or both: URL discovery, identity-only, or
+    /// discovery with a hard pin (the strictest combination meshly-core supports).
+    SelfHosted {
+        url: Option<String>,
+        node_id: Option<String>,
+        addrs: Vec<String>,
+        relay_url: Option<String>,
+    },
+}
+
+impl Default for ServerTarget {
+    fn default() -> Self {
+        // The zero-configuration default: official, no overrides.
+        ServerTarget::Official {
+            url_override: None,
+            region: None,
+        }
+    }
+}
+
+impl ServerTarget {
+    /// `"official"` or `"self_hosted"`, the words the status document and the UI use.
+    pub fn mode(&self) -> &'static str {
+        match self {
+            ServerTarget::Official { .. } => "official",
+            ServerTarget::SelfHosted { .. } => "self_hosted",
+        }
+    }
+
+    /// The discovery URL this target resolves from, when it has one.
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            ServerTarget::Official { url_override, .. } => url_override.as_deref(),
+            ServerTarget::SelfHosted { url, .. } => url.as_deref(),
+        }
+    }
+
+    /// The NodeID this target pins, when it pins one.
+    pub fn node_id(&self) -> Option<&str> {
+        match self {
+            ServerTarget::Official { .. } => None,
+            ServerTarget::SelfHosted { node_id, .. } => node_id.as_deref(),
+        }
+    }
+
+    /// Whether the official account service may be used. Self-hosted means zero official traffic.
+    pub fn uses_cloud(&self) -> bool {
+        matches!(self, ServerTarget::Official { .. })
+    }
+}
+
+/// The control plane meshly-core resolved, and how — the passthrough of its own resolution.
+///
+/// Empty `source`/`trust` mean "not resolved yet": the engine has not started a run, or the run
+/// has not got that far. They are the same words the CLI's `server status` prints, so one
+/// vocabulary covers both.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionStatus {
+    /// `official` or `self_hosted`, from the config: always known.
+    pub mode: String,
+    /// `live`, `cached` or `static`.
+    pub source: String,
+    /// `pinned_by_config`, `verified_signature`, `tofu_first_use` or `tofu_matched`. A mismatch
+    /// never reaches this field: it stops the engine and becomes [`EngineEvent::TofuMismatch`].
+    pub trust: String,
+    /// The discovery URL in effect, if any.
+    pub url: Option<String>,
+    /// The NodeID in effect (canonical 64 lowercase hex), once one is known.
+    pub node_id: Option<String>,
+}
+
+impl ConnectionStatus {
+    /// What the config says, before any resolution: the mode, and whatever it already pins.
+    fn from_target(target: &ServerTarget) -> ConnectionStatus {
+        ConnectionStatus {
+            mode: target.mode().to_owned(),
+            source: String::new(),
+            trust: String::new(),
+            url: target.url().map(str::to_owned),
+            node_id: target.node_id().map(str::to_owned),
+        }
+    }
+
+    /// Whether meshly-core has told us anything yet.
+    pub fn is_resolved(&self) -> bool {
+        !self.source.is_empty()
     }
 }
 
@@ -738,9 +989,14 @@ pub struct Engine {
     status: EngineStatus,
     /// The last config rejection, shown on the Services page until the next apply.
     config_error: Option<String>,
-    /// The last pairing answer, until [`Engine::take_paired`] hands it to the app. A pairing
+    /// The last import answer, until [`Engine::take_imported`] hands it to the app. An import
     /// command always produces exactly one, so the field is a slot rather than a queue.
-    paired: Option<PairOutcome>,
+    imported: Option<ImportOutcome>,
+    /// The most recent TOFU mismatch, until the app shows it or the pin moves. Cleared by
+    /// [`EngineEvent::Trusted`].
+    tofu: Option<EngineEvent>,
+    /// Why the last [`Command::TrustServer`] was refused, until the next attempt.
+    trust_error: Option<String>,
     /// Log lines since the app last drained them: `meshly-core`'s own, plus the lifecycle lines
     /// this crate emits (identity loaded, apply refused …).
     logs: Vec<(LogLevel, String)>,
@@ -784,11 +1040,21 @@ enum Job {
     Stop {
         job: u64,
     },
-    /// Decode a pairing payload, pasted or in an image, and answer with [`EngineEvent::Paired`].
-    /// Independent of [`Job::Start`]: pairing needs no engine and no control plane to decode.
+    /// Decode an invite code or image, and answer with [`EngineEvent::Imported`]. Independent of
+    /// [`Job::Start`]: decoding needs no engine and no control plane.
     Pair {
         job: u64,
-        input: PairInput,
+        input: ImportInput,
+    },
+    /// Pin the identity a TOFU warning named, then reconnect with `config`.
+    ///
+    /// The config travels with the job so the worker can act on its own: the frame thread never
+    /// touches `server-cache.json`, and never builds a tokio runtime to fetch a document.
+    TrustServer {
+        job: u64,
+        url: String,
+        node_id: String,
+        config: EngineConfig,
     },
 }
 
@@ -800,7 +1066,8 @@ impl Job {
             Job::Start { job, .. }
             | Job::Apply { job, .. }
             | Job::Stop { job }
-            | Job::Pair { job, .. } => job,
+            | Job::Pair { job, .. }
+            | Job::TrustServer { job, .. } => job,
         }
     }
 }
@@ -830,7 +1097,9 @@ impl Engine {
             node_id: None,
             status: EngineStatus::default(),
             config_error: None,
-            paired: None,
+            imported: None,
+            tofu: None,
+            trust_error: None,
             logs: Vec::new(),
             next_job: 0,
             done_job: 0,
@@ -859,8 +1128,80 @@ impl Engine {
     ///
     /// The app's `poll` calls this right after [`Engine::poll`]: a decoded payload is state the app
     /// owns (a row, a keychain write), not something the engine can cache for it.
-    pub fn take_paired(&mut self) -> Option<PairOutcome> {
-        self.paired.take()
+    pub fn take_imported(&mut self) -> Option<ImportOutcome> {
+        self.imported.take()
+    }
+
+    /// Takes the TOFU warning that arrived since the previous call, if any.
+    ///
+    /// Always an [`EngineEvent::TofuMismatch`]. The engine stays stopped while the app shows it:
+    /// the only way past is [`Engine::trust_server`], which is the user's decision to make.
+    pub fn take_tofu_mismatch(&mut self) -> Option<(String, String, String)> {
+        match self.tofu.take() {
+            Some(EngineEvent::TofuMismatch {
+                url,
+                cached,
+                candidate,
+            }) => Some((url, cached, candidate)),
+            _ => None,
+        }
+    }
+
+    /// The warning currently outstanding, without taking it: the banner reads it every frame.
+    pub fn tofu_mismatch(&self) -> Option<(&str, &str, &str)> {
+        match self.tofu.as_ref() {
+            Some(EngineEvent::TofuMismatch {
+                url,
+                cached,
+                candidate,
+            }) => Some((url, cached, candidate)),
+            _ => None,
+        }
+    }
+
+    /// Why the last trust attempt was refused, if it was.
+    pub fn trust_error(&self) -> Option<&str> {
+        self.trust_error.as_deref()
+    }
+
+    /// Accepts the identity a TOFU warning named: pin it, then reconnect.
+    ///
+    /// Nothing happens on this thread. The worker fetches the document, checks that it really
+    /// offers the approved NodeID, writes `server-cache.json` and restarts the engine; the frame
+    /// thread only hands over the decision.
+    pub fn trust_server(&mut self, url: impl Into<String>, node_id: impl Into<String>) {
+        self.trust_error = None;
+        let config = self.config.clone();
+        let job = self.next_job();
+        if !self.send_job(Job::TrustServer {
+            job,
+            url: url.into(),
+            node_id: node_id.into(),
+            config,
+        }) {
+            self.phase = Phase::Failed(FAILED_THREAD.to_owned());
+        }
+    }
+
+    /// Drops the outstanding warning without pinning anything (the user dismissed it).
+    pub fn dismiss_tofu_mismatch(&mut self) {
+        self.tofu = None;
+    }
+
+    /// The connection as the config describes it, with whatever has been resolved so far.
+    fn idle_connection(&self) -> ConnectionStatus {
+        ConnectionStatus::from_target(&self.config.server)
+    }
+
+    /// Whether the config has anything to register: a group, a legacy token or a service.
+    fn dialling(&self) -> bool {
+        !self.config.services.is_empty()
+            || !self.config.groups.is_empty()
+            || self
+                .config
+                .group_token
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty())
     }
 
     /// Takes the log lines that arrived since the previous call. The app owns the ring buffer and
@@ -966,9 +1307,10 @@ impl Engine {
             Command::Stop => self.stop(),
             Command::Apply(services) => self.apply_services(services),
             Command::SetConsumer { .. } => {}
-            Command::PairText { payload } => self.pair(PairInput::Text(payload)),
-            Command::PairImage { png } => self.pair(PairInput::Image(png)),
-            Command::PairFile { path } => self.pair(PairInput::File(path)),
+            Command::PairText { payload } => self.import(ImportInput::Text(payload)),
+            Command::PairImage { png } => self.import(ImportInput::Image(png)),
+            Command::PairFile { path } => self.import(ImportInput::File(path)),
+            Command::TrustServer { url, node_id } => self.trust_server(url, node_id),
         }
     }
 
@@ -1030,7 +1372,7 @@ impl Engine {
                 // Doing this here rather than only on the worker thread makes the handle
                 // self-consistent even when the engine's own final events and ours interleave.
                 if matches!(phase, Phase::Stopped) {
-                    let idle = idle_status(self.config.control.is_some());
+                    let idle = idle_status(self.idle_connection(), self.dialling());
                     changed |= self.status != idle;
                     self.status = idle;
                 }
@@ -1044,8 +1386,8 @@ impl Engine {
                 changed
             }
             EngineEvent::Status(status) => {
-                let changed = self.status != status;
-                self.status = status;
+                let changed = self.status != *status;
+                self.status = *status;
                 changed
             }
             EngineEvent::Consumer {
@@ -1063,11 +1405,26 @@ impl Engine {
                 }
                 changed
             }
-            EngineEvent::Paired(outcome) => {
-                // Always a change, even for the same payload twice: a re-paired row is a state the
-                // app has to write (a rotated secret), not a value the engine can dedupe.
-                self.paired = Some(outcome);
+            EngineEvent::Imported(outcome) => {
+                // Always a change, even for the same payload twice: a re-imported row is a state
+                // the app has to write (a rotated secret), not a value the engine can dedupe.
+                self.imported = Some(outcome);
                 true
+            }
+            // Both are changes the app has to act on (a warning card, a reconnect), and both are
+            // one-shot: the app takes them, so repeated reports of the same mismatch keep counting.
+            EngineEvent::TofuMismatch { .. } => {
+                self.tofu = Some(event.clone());
+                true
+            }
+            EngineEvent::Trusted { .. } => {
+                self.tofu = None;
+                true
+            }
+            EngineEvent::TrustRefused(message) => {
+                let changed = self.trust_error.as_deref() != Some(message.as_str());
+                self.trust_error = Some(message);
+                changed
             }
             EngineEvent::ConfigError(message) => {
                 let changed = self.config_error.as_deref() != Some(message.as_str());
@@ -1102,10 +1459,10 @@ impl Engine {
 
     /// Queues a pairing decode. A dead engine thread is an answer too: the card says so instead of
     /// waiting forever for a payload nobody will read.
-    fn pair(&mut self, input: PairInput) {
+    fn import(&mut self, input: ImportInput) {
         let job = self.next_job();
         if !self.send_job(Job::Pair { job, input }) {
-            self.paired = Some(PairOutcome::Failed(FAILED_THREAD.to_owned()));
+            self.imported = Some(ImportOutcome::Failed(FAILED_THREAD.to_owned()));
         }
     }
 
@@ -1123,7 +1480,9 @@ impl Engine {
             spy: Arc::clone(&spy),
             runtime: None,
             running: None,
-            control: false,
+            connection: ConnectionStatus::default(),
+            dialling: false,
+            config: None,
         };
         let served = rune::task::serve(ENGINE_THREAD, jobs_rx, move |job: Job| {
             worker.handle(job);
@@ -1155,8 +1514,15 @@ struct Worker {
     runtime: Option<tokio::runtime::Runtime>,
     running: Option<Running>,
     /// Whether the config this run started with named a control plane. Decides what
-    /// [`ControlPhase`] a stopped engine reports.
-    control: bool,
+    /// The connection a stopped engine reports, and whether the run has anything to dial.
+    connection: ConnectionStatus,
+    /// Whether the last started config had a group or a service to register: an engine with
+    /// nothing to join is `NotConfigured` rather than "unregistered", which would claim a session
+    /// it never tried to open.
+    dialling: bool,
+    /// The config the running (or last) engine was started with, so `TrustServer` can reconnect
+    /// without the app resending it.
+    config: Option<EngineConfig>,
 }
 
 enum Running {
@@ -1184,7 +1550,13 @@ impl Worker {
                 self.start(config, true);
             }
             Job::Stop { .. } => self.stop(),
-            Job::Pair { input, .. } => self.emit(EngineEvent::Paired(decode_pairing(input))),
+            Job::Pair { input, .. } => self.emit(EngineEvent::Imported(decode_invite(input))),
+            Job::TrustServer {
+                url,
+                node_id,
+                config,
+                ..
+            } => self.trust_server(url, node_id, config),
         }
         // Last, after every event the job produced: the handle's `wait_settled` is what reads it.
         self.emit(EngineEvent::Done { job: id });
@@ -1202,7 +1574,15 @@ impl Worker {
             );
         }
         self.emit(EngineEvent::Phase(Phase::Starting));
-        self.control = config.control.is_some();
+        self.connection = ConnectionStatus::from_target(&config.server);
+        // "Has anything to register": a group or a service. Identity alone opens no session.
+        self.dialling = !config.services.is_empty()
+            || !config.groups.is_empty()
+            || config
+                .group_token
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty());
+        self.config = Some(config.clone());
         let identity = match node_id(config.identity_path.as_deref()) {
             Ok(node_id) => NodeId::new(node_id),
             Err(error) => {
@@ -1213,15 +1593,18 @@ impl Worker {
         };
         self.log(LogLevel::Info, format!("identity loaded: {identity}"));
         self.emit(EngineEvent::Phase(Phase::Running { node_id: identity }));
-        self.emit(EngineEvent::Status(idle_status(self.control)));
+        self.emit(EngineEvent::Status(Box::new(idle_status(
+            self.connection.clone(),
+            self.dialling,
+        ))));
 
-        // `Start` with no control plane is M1's identity-only path: nothing to dial, nothing to
-        // validate. `Apply` is a request to bring tunnels up, so it builds the tables and says
-        // why it could not.
-        if config.control.is_none() && !apply {
+        // A launch with nothing to join is the identity-only path: nothing to dial, nothing to
+        // validate. `Apply` is a request to bring tunnels up, so it builds the tables and says why
+        // it could not.
+        if !self.dialling && !apply {
             self.log(
                 LogLevel::Info,
-                "no control plane configured: nothing to dial".to_owned(),
+                "nothing to dial yet: no group and no service".to_owned(),
             );
             self.running = Some(Running::IdentityOnly);
             return;
@@ -1247,12 +1630,6 @@ impl Worker {
             // An apply is a request to bring tunnels up, so the config has to be complete:
             // `validate()` is what says it is not (no control plane, no services, an empty
             // secret, a missing static root, a reserved service name …).
-            if config.control.is_none() {
-                built.error = Some(NO_CONTROL_PLANE.to_owned());
-                self.record(built);
-                self.reject(NO_CONTROL_PLANE.to_owned());
-                return;
-            }
             if let Err(error) = client.validate() {
                 let message = format!("{error}");
                 built.error = Some(message.clone());
@@ -1264,12 +1641,32 @@ impl Worker {
         }
         self.record(built);
 
-        let Some(control) = config.control.clone() else {
+        if config.offline {
+            // Headless: the tables above are what matters, and a screenshot must not open a
+            // socket (or write a TOFU pin into the reviewer's own config directory).
+            self.log(
+                LogLevel::Info,
+                "headless run: control plane not dialled".to_owned(),
+            );
+            self.emit(EngineEvent::Status(Box::new(idle_status(
+                self.connection.clone(),
+                self.dialling,
+            ))));
+            self.running = Some(Running::IdentityOnly);
             return;
-        };
+        }
+
         self.log(
             LogLevel::Info,
-            format!("control plane: {}", control.server_node_id),
+            format!(
+                "control plane: {} ({})",
+                self.connection.mode,
+                self.connection
+                    .url
+                    .as_deref()
+                    .or(self.connection.node_id.as_deref())
+                    .unwrap_or("meshly-core's default discovery URL")
+            ),
         );
 
         if let Err(error) = self.ensure_runtime() {
@@ -1297,25 +1694,72 @@ impl Worker {
 
         let cancel = core_client::CancellationToken::new();
         let token = cancel.clone();
-        let _ = control;
         let auth = match config.auth_token.as_deref().map(str::trim) {
             Some(token) if !token.is_empty() => {
                 core_client::auth::AuthCredential::Bearer(token.to_owned())
             }
             _ => core_client::auth::AuthCredential::None,
         };
+        let mismatch_inbox = Arc::clone(&self.inbox);
+        let mismatch_waker = Arc::clone(&self.waker);
         let driven = handle.spawn(async move {
-            // `anyhow::Result` down to a `String` here: the UI shows the engine's message, and
-            // this crate takes no dependency on `anyhow` for one type.
-            core_client::run_with_auth(client, auth, token, events)
-                .await
-                .map_err(|error| format!("{error:#}"))
+            let outcome = core_client::run_with_auth(client, auth, token, events).await;
+            // `anyhow::Error` down to a `String` here: the UI shows the engine's message, and no
+            // other part of this crate names an error type. The one exception is the TOFU verdict,
+            // which is a *decision* the user has to make rather than a sentence to read: it is
+            // taken apart here, on the engine thread, before the message is flattened.
+            match outcome {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    if let Some((url, cached, candidate)) = tofu_mismatch(&error) {
+                        deliver(
+                            &mismatch_inbox,
+                            &mismatch_waker,
+                            EngineEvent::TofuMismatch {
+                                url,
+                                cached,
+                                candidate,
+                            },
+                        );
+                    }
+                    Err(format!("{error:#}"))
+                }
+            }
         });
         self.running = Some(Running::Tunnels {
             cancel,
             driven,
             pump,
         });
+    }
+
+    /// Pins the identity the user approved, then reconnects with the config that failed.
+    ///
+    /// Everything slow happens here: a blocking HTTP fetch on a private runtime, a read-modify-write
+    /// of `server-cache.json`, then the restart. The document is fetched again rather than carried
+    /// from the mismatch, and the approved NodeID must be the one it still offers — the user
+    /// approved a fingerprint, not "whatever the server says next".
+    fn trust_server(&mut self, url: String, node_id: String, config: EngineConfig) {
+        match pin_server(&url, &node_id) {
+            Ok(()) => {
+                self.log(
+                    LogLevel::Info,
+                    format!("pinned {url} to {node_id}; reconnecting"),
+                );
+                self.emit(EngineEvent::Trusted {
+                    url: url.clone(),
+                    node_id: node_id.clone(),
+                });
+                // The failed run is still `Running::Tunnels` with a finished future: tear it down
+                // (which is also what reports the failure) and start again on the new pin.
+                self.stop();
+                self.start(config, true);
+            }
+            Err(message) => {
+                self.log(LogLevel::Error, format!("trust refused: {message}"));
+                self.emit(EngineEvent::TrustRefused(message));
+            }
+        }
     }
 
     /// A config the engine would not accept: nothing was started, and the UI keeps the rows so
@@ -1375,7 +1819,10 @@ impl Worker {
         logs::end();
         // A stopped engine has no session and no rows, whatever it reported a moment ago; a
         // failed one has no session either, so the control line never outlives the phase.
-        self.emit(EngineEvent::Status(idle_status(self.control)));
+        self.emit(EngineEvent::Status(Box::new(idle_status(
+            self.connection.clone(),
+            self.dialling,
+        ))));
         self.emit(ending);
     }
 
@@ -1444,16 +1891,19 @@ fn deliver(inbox: &Mutex<Vec<EngineEvent>>, waker: &Mutex<Option<Waker>>, event:
     }
 }
 
-fn idle_status(control: bool) -> EngineStatus {
+/// The status of an engine that is not on the network: no session, no rows, and the control plane
+/// as the config describes it (`dialling` says whether this run has anything to register).
+fn idle_status(connection: ConnectionStatus, dialling: bool) -> EngineStatus {
     EngineStatus {
         control: ControlStatus {
-            phase: if control {
+            phase: if dialling {
                 ControlPhase::Unregistered
             } else {
                 ControlPhase::NotConfigured
             },
             ..ControlStatus::default()
         },
+        connection,
         consumers: BTreeMap::new(),
         groups: BTreeMap::new(),
         publishers: BTreeMap::new(),
@@ -1476,18 +1926,15 @@ fn client_config(config: &EngineConfig) -> Result<meshly_core_common::config::Cl
             identity_path: config.identity_path.clone(),
             ..core_config::CommonConfig::default()
         },
-        server_node_id: config
-            .control
-            .as_ref()
-            .map(|control| control.server_node_id.clone()),
+        // The control plane, as a target meshly-core can resolve. Official with no overrides is
+        // `None`: no `[server]` block at all, which is the zero-configuration default and what
+        // makes meshly-core fetch its own discovery URL.
+        server: server_target(&config.server)?,
         ..core_config::ClientConfig::default()
     };
 
     if config.groups.is_empty() {
-        client.group_token = config
-            .control
-            .as_ref()
-            .map(|control| control.group_token.clone());
+        client.group_token = config.group_token.clone();
     } else {
         // `meshly-core`'s `[[join]]` carries passwords only. A legacy token is
         // a single global scope: one token group may use it, mixed/multiple
@@ -1592,6 +2039,65 @@ fn client_config(config: &EngineConfig) -> Result<meshly_core_common::config::Cl
     Ok(client)
 }
 
+/// This crate's [`ServerTarget`] as meshly-core's `[server]` table.
+///
+/// Official with no overrides is `None` — the absence of the table is the zero-configuration
+/// default, and "official, but from this URL / this region" is a table with no identity in it,
+/// which `validate_server_target` explicitly allows (a region selects among the official
+/// document's servers).
+fn server_target(
+    target: &ServerTarget,
+) -> Result<Option<meshly_core_common::config::ServerTargetConfig>, String> {
+    match target {
+        ServerTarget::Official {
+            url_override,
+            region,
+        } => {
+            if url_override.is_none() && region.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(meshly_core_common::config::ServerTargetConfig {
+                url: url_override.clone(),
+                node_id: None,
+                region: region.clone(),
+                addrs: Vec::new(),
+                relay_url: None,
+            }))
+        }
+        ServerTarget::SelfHosted {
+            url,
+            node_id,
+            addrs,
+            relay_url,
+        } => {
+            let mut parsed = Vec::with_capacity(addrs.len());
+            for raw in addrs {
+                let raw = raw.trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                parsed.push(raw.parse::<std::net::SocketAddr>().map_err(|_| {
+                    format!("the self-hosted server's dial hint {raw:?} is not an ip:port address")
+                })?);
+            }
+            if url.is_none() && node_id.is_none() {
+                return Err(
+                    "self-hosted mode has no server: paste an invite code, or fill in the \
+                     server URL or its NodeID under Preferences → Connection"
+                        .to_owned(),
+                );
+            }
+            Ok(Some(meshly_core_common::config::ServerTargetConfig {
+                url: url.clone(),
+                node_id: node_id.clone(),
+                region: None,
+                addrs: parsed,
+                relay_url: relay_url.clone(),
+            }))
+        }
+    }
+}
+
 /// An empty or whitespace-only service secret means "use the group data key".
 fn secret(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -1625,7 +2131,13 @@ impl BuiltTables {
     /// what meshly-core received rather than on what `app` asked for.
     fn from_client_config(client: &meshly_core_common::config::ClientConfig) -> BuiltTables {
         BuiltTables {
-            server_node_id: client.server_node_id.clone(),
+            // The control-plane NodeID meshly-core will dial: the config's own pin, or the one its
+            // `[server]` table names. Official mode resolves it at startup, so it is `None` here
+            // until that happens — which is exactly what the spy should say.
+            server_node_id: client
+                .resolved_server_target()
+                .node_id
+                .or(client.server_node_id.clone()),
             expose: client.expose.iter().map(|row| row.name.clone()).collect(),
             static_services: client
                 .static_services
@@ -1654,7 +2166,69 @@ impl BuiltTables {
     }
 }
 
-const NO_CONTROL_PLANE: &str = "no control plane: add a server NodeID and group token under Preferences → Self-hosted control plane";
+/// The TOFU verdict inside a failed run, if that is what stopped it.
+///
+/// `run` reports a startup failure as one `anyhow` error with context layers; the verdict is a
+/// typed `DiscoveryError` somewhere in that chain. Downcasting the chain is what lets the UI show a
+/// decision instead of a sentence — and only this verdict: every other failure stays prose.
+fn tofu_mismatch(error: &anyhow::Error) -> Option<(String, String, String)> {
+    error.chain().find_map(|cause| {
+        match cause.downcast_ref::<meshly_core_common::discovery::DiscoveryError>() {
+            Some(meshly_core_common::discovery::DiscoveryError::TofuMismatch {
+                url,
+                cached,
+                candidate,
+            }) => Some((url.clone(), cached.clone(), candidate.clone())),
+            _ => None,
+        }
+    })
+}
+
+/// Fetch `url`'s discovery document, check it offers `node_id`, and pin it as trust-on-first-use.
+///
+/// The pin lands in the same `server-cache.json` the engine reads at startup, next to the document
+/// that produced it, so the next launch (which may be offline) dials exactly what was approved.
+/// Blocking: engine thread only.
+fn pin_server(url: &str, node_id: &str) -> Result<(), String> {
+    use meshly_core_common::discovery::{
+        CacheTrustKind, ServerCache, ServerCacheEntry, now_unix_secs,
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("tokio runtime: {error}"))?;
+    let (document, etag) = runtime
+        .block_on(core_client::discovery::fetch_document(url))
+        .map_err(|error| format!("{error:#}"))?;
+    let selection = document
+        .resolve_server(None)
+        .map_err(|error| format!("{error}"))?;
+    if selection.node_id != node_id {
+        return Err(format!(
+            "{url} now offers {}, not the {node_id} that was approved; nothing was pinned",
+            selection.node_id
+        ));
+    }
+
+    let path = ServerCache::default_path().map_err(|error| format!("{error}"))?;
+    let mut cache = ServerCache::load(&path).map_err(|error| format!("{error}"))?;
+    cache.record(
+        url,
+        ServerCacheEntry {
+            pinned_node_id: selection.node_id.clone(),
+            // A human comparing two fingerprints is trust-on-first-use, never a signature.
+            trust_kind: CacheTrustKind::Tofu,
+            etag,
+            fetched_at: now_unix_secs(),
+            server_id: Some(selection.id),
+            document,
+        },
+    );
+    cache
+        .save(&path)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
 
 // --- Translation from meshly-core --------------------------------------------------------------
 
@@ -1664,7 +2238,7 @@ fn translate(event: core_client::ClientEvent) -> Option<EngineEvent> {
     match event {
         core_client::ClientEvent::Phase(phase) => translate_phase(phase).map(EngineEvent::Phase),
         core_client::ClientEvent::Status(status) => {
-            Some(EngineEvent::Status(translate_status(status)))
+            Some(EngineEvent::Status(Box::new(translate_status(status))))
         }
     }
 }
@@ -1688,6 +2262,15 @@ fn translate_status(status: core_client::RuntimeSnapshot) -> EngineStatus {
             last_registered_at_ms: status.control.last_registered_at_ms,
             last_heartbeat_at_ms: status.control.last_heartbeat_at_ms,
             last_error: status.control.last_error,
+        },
+        // meshly-core's own resolution, passed through as-is: the same words `meshly server
+        // status` prints, so one vocabulary covers the CLI and the UI.
+        connection: ConnectionStatus {
+            mode: status.control_plane.mode,
+            source: status.control_plane.source,
+            trust: status.control_plane.trust,
+            url: status.control_plane.url,
+            node_id: status.control_plane.node_id,
         },
         consumers: status
             .consumers
@@ -1973,12 +2556,15 @@ mod tests {
     #[test]
     fn a_status_event_replaces_the_previous_one() {
         let mut engine = Engine::new();
-        engine.apply(EngineEvent::Status(translate_status(snapshot(
+        engine.apply(EngineEvent::Status(Box::new(translate_status(snapshot(
             core_client::ControlState::Registering,
             Some("direct"),
-        ))));
+        )))));
         assert_eq!(engine.status().consumers.len(), 1);
-        engine.apply(EngineEvent::Status(idle_status(false)));
+        engine.apply(EngineEvent::Status(Box::new(idle_status(
+            ConnectionStatus::default(),
+            false,
+        ))));
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
         assert!(
             engine.status().consumers.is_empty(),
@@ -2090,10 +2676,13 @@ mod tests {
         let mut engine = Engine::new();
         engine.configure(EngineConfig {
             identity_path: Some(identity),
-            control: Some(ControlPlane {
-                server_node_id: server,
-                group_token: "test-group-token".to_owned(),
-            }),
+            server: ServerTarget::SelfHosted {
+                url: None,
+                node_id: Some(server),
+                addrs: Vec::new(),
+                relay_url: None,
+},
+            group_token: Some("test-group-token".to_owned()),
             ..EngineConfig::default()
         });
         engine.start();
@@ -2177,16 +2766,256 @@ mod tests {
         }
     }
 
+    // --- connection model ----------------------------------------------------------------------
+
+    /// The zero-configuration default: official, and *no* `[server]` table at all, which is what
+    /// makes meshly-core fetch its own discovery URL without a NodeID typed anywhere.
+    #[test]
+    fn the_official_default_adds_no_server_table() {
+        let client = client_config(&EngineConfig::default()).expect("build");
+        assert!(client.server.is_none(), "{:?}", client.server);
+        assert!(client.server_node_id.is_none(), "the legacy key stays unused");
+        assert!(client.resolved_server_target().uses_discovery());
+        assert_eq!(
+            client.resolved_server_target().mode,
+            meshly_core_common::config::ServerTargetMode::Official
+        );
+    }
+
+    /// Official, but from somewhere else: an override is a table with no identity in it.
+    #[test]
+    fn an_official_override_names_a_url_and_pins_nothing() {
+        let config = EngineConfig {
+            server: ServerTarget::Official {
+                url_override: Some("https://control.staging.meshly.example".to_owned()),
+                region: Some("eu".to_owned()),
+            },
+            ..EngineConfig::default()
+        };
+        let client = client_config(&config).expect("build");
+        let table = client.server.as_ref().expect("a table");
+        assert_eq!(
+            table.url.as_deref(),
+            Some("https://control.staging.meshly.example")
+        );
+        assert_eq!(table.region.as_deref(), Some("eu"));
+        assert_eq!(table.node_id, None);
+        let target = client.resolved_server_target();
+        assert_eq!(
+            target.mode,
+            meshly_core_common::config::ServerTargetMode::SelfHosted,
+            "a URL means discovery, whatever the mode that named it"
+        );
+    }
+
+    /// Self-hosted: identity-only, discovery, and both with dial hints.
+    #[test]
+    fn a_self_hosted_target_keeps_its_pin_and_hints() {
+        let mut config = EngineConfig {
+            server: ServerTarget::SelfHosted {
+                url: None,
+                node_id: Some("8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c".to_owned()),
+                addrs: vec!["203.0.113.7:11204".to_owned()],
+                relay_url: Some("https://relay.mycorp.com".to_owned()),
+            },
+            ..EngineConfig::default()
+        };
+        let client = client_config(&config).expect("build");
+        let target = client.resolved_server_target();
+        assert_eq!(
+            target.mode,
+            meshly_core_common::config::ServerTargetMode::SelfHosted
+        );
+        assert_eq!(
+            target.node_id.as_deref(),
+            Some("8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c")
+        );
+        assert_eq!(target.addrs, vec!["203.0.113.7:11204".parse().unwrap()]);
+        assert!(!target.uses_discovery(), "identity-only dials no HTTP");
+
+        // A bad hint is refused with the address in the sentence, not a parse panic.
+        config.server = ServerTarget::SelfHosted {
+            url: None,
+            node_id: Some("8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c".to_owned()),
+            addrs: vec!["not-an-address".to_owned()],
+            relay_url: None,
+        };
+        let error = client_config(&config).expect_err("a bad hint");
+        assert!(error.contains("not-an-address"), "{error}");
+    }
+
+    /// Self-hosted with nothing filled in is the one config that cannot start, and the sentence
+    /// names what to do rather than a field.
+    #[test]
+    fn self_hosted_with_no_server_says_what_to_do() {
+        let config = EngineConfig {
+            server: ServerTarget::SelfHosted {
+                url: None,
+                node_id: None,
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            ..EngineConfig::default()
+        };
+        let error = client_config(&config).expect_err("nothing to dial");
+        assert!(error.contains("paste an invite code"), "{error}");
+    }
+
+    /// The control plane meshly-core resolved is passed through verbatim: the UI shows the same
+    /// words `meshly server status` prints.
+    #[test]
+    fn the_resolved_control_plane_reaches_the_status() {
+        let mut snapshot = core_client::RuntimeSnapshot::default();
+        snapshot.control_plane.mode = "self_hosted".to_owned();
+        snapshot.control_plane.source = "cached".to_owned();
+        snapshot.control_plane.trust = "tofu_matched".to_owned();
+        snapshot.control_plane.url = Some("https://mesh.mycorp.com".to_owned());
+        snapshot.control_plane.node_id = Some("b".repeat(64));
+
+        let status = translate_status(snapshot);
+        assert_eq!(status.connection.mode, "self_hosted");
+        assert_eq!(status.connection.source, "cached");
+        assert_eq!(status.connection.trust, "tofu_matched");
+        assert!(status.connection.is_resolved());
+        assert_eq!(
+            status.connection.url.as_deref(),
+            Some("https://mesh.mycorp.com")
+        );
+
+        // Before a run, the config's own answer: the mode, and no resolution yet.
+        let idle = ConnectionStatus::from_target(&ServerTarget::default());
+        assert_eq!(idle.mode, "official");
+        assert!(!idle.is_resolved(), "nothing has been asked yet");
+    }
+
+    /// A TOFU verdict is pulled out of the error chain, and nothing else is.
+    #[test]
+    fn a_tofu_mismatch_is_recognised_inside_the_error_chain() {
+        let error = anyhow::Error::new(meshly_core_common::discovery::DiscoveryError::TofuMismatch {
+            url: "https://mesh.mycorp.com".to_owned(),
+            cached: "a".repeat(64),
+            candidate: "b".repeat(64),
+        })
+        .context("resolve the control plane");
+        let (url, cached, candidate) = tofu_mismatch(&error).expect("the verdict");
+        assert_eq!(url, "https://mesh.mycorp.com");
+        assert_eq!(cached, "a".repeat(64));
+        assert_eq!(candidate, "b".repeat(64));
+
+        // Every other failure stays a sentence: a transient outage is not a decision.
+        let plain = anyhow::anyhow!("the endpoint is down");
+        assert!(tofu_mismatch(&plain).is_none());
+    }
+
+    /// The decoded invite, for the assertions below.
+    fn invite(outcome: ImportOutcome) -> ImportedInvite {
+        match outcome {
+            ImportOutcome::Invite(invite) => *invite,
+            other => panic!("expected an invite: {other:?}"),
+        }
+    }
+
+    /// The three invite kinds decode into this crate's own types, `meshly1.` included.
+    #[test]
+    fn every_invite_kind_decodes() {
+        use meshly_core_common::invite::{GroupInvite, InvitePayload, ServerInvite, encode};
+
+        let server = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+        let code = encode(&InvitePayload::Server(ServerInvite {
+            url: Some("https://mesh.mycorp.com".to_owned()),
+            label: Some("Company Homelab".to_owned()),
+            ..ServerInvite::new(server)
+        }))
+        .expect("encode");
+        match invite(decode_invite(ImportInput::Text(code))) {
+            ImportedInvite::Server(row) => {
+                assert_eq!(row.node_id, server);
+                assert_eq!(row.url.as_deref(), Some("https://mesh.mycorp.com"));
+                assert_eq!(row.label.as_deref(), Some("Company Homelab"));
+            }
+            other => panic!("expected a server invite: {other:?}"),
+        }
+
+        let group = GroupInvite {
+            v: 2,
+            srv: server.to_owned(),
+            url: None,
+            addrs: Vec::new(),
+            relay: None,
+            group: "homelab".to_owned(),
+            password: "group-password".to_owned(),
+            label: None,
+        };
+        let code = encode(&InvitePayload::Group(group)).expect("encode");
+        match invite(decode_invite(ImportInput::Text(code))) {
+            ImportedInvite::Group(row) => {
+                assert_eq!(row.group, "homelab");
+                assert_eq!(row.password, "group-password");
+                assert_eq!(row.server.node_id, server);
+                // The secret never reaches a `Debug` line, which is what a log or a panic prints.
+                let debug = format!("{row:?}");
+                assert!(!debug.contains("group-password"), "{debug}");
+            }
+            other => panic!("expected a group invite: {other:?}"),
+        }
+
+        // A legacy `meshly1.` payload is a service invite, as `meshly import` treats it.
+        let legacy = core_client::PairingPayload::new(
+            server,
+            "legacy-group-token",
+            "dsh",
+            "legacy-secret",
+            Some("127.0.0.1:19093".into()),
+            None,
+        )
+        .expect("payload")
+        .encode()
+        .expect("encode");
+        match invite(decode_invite(ImportInput::Text(legacy))) {
+            ImportedInvite::Service(row) => {
+                assert_eq!(row.service, "dsh");
+                assert!(row.dsh, "the app must not offer a session window");
+                assert_eq!(row.group_token.as_deref(), Some("legacy-group-token"));
+                assert_eq!(row.secret.as_deref(), Some("legacy-secret"));
+            }
+            other => panic!("expected a service invite: {other:?}"),
+        }
+    }
+
+    /// A server that cannot be reached refuses the trust, and says why, instead of pinning a guess.
+    #[test]
+    fn trusting_an_unreachable_server_is_refused() {
+        let mut engine = Engine::new();
+        engine.trust_server("http://127.0.0.1:1", "b".repeat(64));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            engine.poll();
+            if let Some(message) = engine.trust_error() {
+                assert!(!message.is_empty());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no answer to the trust attempt: {engine:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn config_with(services: Services) -> EngineConfig {
         EngineConfig {
             identity_path: None,
-            control: Some(ControlPlane {
-                server_node_id: "b".repeat(64),
-                group_token: "group".to_owned(),
-            }),
+            server: ServerTarget::SelfHosted {
+                url: None,
+                node_id: Some("b".repeat(64)),
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            group_token: Some("group".to_owned()),
             groups: Vec::new(),
             auth_token: None,
             services,
+            offline: true,
         }
     }
 
@@ -2194,15 +3023,19 @@ mod tests {
     fn a_multi_group_config_builds_with_an_empty_shared_secret() {
         let config = EngineConfig {
             identity_path: None,
-            control: Some(ControlPlane {
-                server_node_id: "b".repeat(64),
-                group_token: String::new(),
-            }),
+            server: ServerTarget::SelfHosted {
+                url: None,
+                node_id: Some("b".repeat(64)),
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            group_token: None,
             groups: vec![JoinedGroup {
                 name: "homelab".to_owned(),
                 credential: GroupCredential::Password("pw".to_owned()),
             }],
             auth_token: None,
+            offline: true,
             services: Services {
                 expose: vec![ExposeRow {
                     name: "web".to_owned(),
@@ -2236,10 +3069,13 @@ mod tests {
     #[test]
     fn a_legacy_token_group_uses_the_single_token_slot() {
         let config = EngineConfig {
-            control: Some(ControlPlane {
-                server_node_id: "b".repeat(64),
-                group_token: String::new(),
-            }),
+            server: ServerTarget::SelfHosted {
+                url: None,
+                node_id: Some("b".repeat(64)),
+                addrs: Vec::new(),
+                relay_url: None,
+},
+            group_token: None,
             groups: vec![JoinedGroup {
                 name: "old".to_owned(),
                 credential: GroupCredential::Token("legacy-token".to_owned()),
@@ -2322,10 +3158,13 @@ mod tests {
     #[test]
     fn engine_config_and_group_credentials_redact_their_secrets() {
         let config = EngineConfig {
-            control: Some(ControlPlane {
-                server_node_id: "b".repeat(64),
-                group_token: "legacy-token-secret".to_owned(),
-            }),
+            server: ServerTarget::SelfHosted {
+                url: None,
+                node_id: Some("b".repeat(64)),
+                addrs: Vec::new(),
+                relay_url: None,
+},
+            group_token: Some("legacy-token-secret".to_owned()),
             groups: vec![JoinedGroup {
                 name: "homelab".to_owned(),
                 credential: GroupCredential::Password("password-secret".to_owned()),
@@ -2628,17 +3467,20 @@ mod tests {
             identity_path: Some(identity),
             groups: Vec::new(),
             auth_token: None,
+            offline: true,
             ..EngineConfig::default()
         });
 
-        // No control plane: nothing can go live, and the engine says so.
+        // No group: nothing can register, and the engine says so.
         engine.apply_services(tables());
         assert!(engine.wait_settled(Duration::from_secs(10)));
         assert_eq!(engine.phase(), &Phase::Stopped);
         assert!(
             engine
                 .config_error()
-                .is_some_and(|message| message.contains("control plane"))
+                .is_some_and(|message| message.contains("group")),
+            "{:?}",
+            engine.config_error()
         );
         {
             let recorded = sink.lock().expect("spy");
@@ -2651,11 +3493,14 @@ mod tests {
         // With one, the same tables validate and the engine starts.
         engine.configure(EngineConfig {
             identity_path: engine.config().identity_path.clone(),
-            control: Some(ControlPlane {
-                server_node_id: node_id(Some(&temp_identity("apply-server")))
-                    .expect("server node id"),
-                group_token: "group".to_owned(),
-            }),
+            server: ServerTarget::SelfHosted {
+                url: None,
+                node_id: Some(node_id(Some(&temp_identity("apply-server")))
+                    .expect("server node id")),
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            group_token: Some("group".to_owned()),
             groups: Vec::new(),
             auth_token: None,
             services: Services {
@@ -2663,6 +3508,8 @@ mod tests {
                 statics: Vec::new(),
                 ..tables()
             },
+            // No discovery request from a test: the tables are what this asserts.
+            offline: true,
         });
         engine.apply_services(engine.config().services.clone());
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -2702,15 +3549,36 @@ mod tests {
     }
 
     /// What the payload becomes once decoded: every field carried over, `dsh` false for `web`.
-    fn sample_row() -> PairedService {
-        PairedService {
-            server: sample().srv,
-            group: sample().grp,
+    ///
+    /// `PairingPayload` is the legacy `group_token` form, so the decoded row carries `group_token`
+    /// and no derived group — exactly what `meshly import` writes for the same code.
+    fn sample_row() -> ServiceInviteRow {
+        ServiceInviteRow {
+            server: InvitedServer {
+                node_id: sample().srv,
+                url: None,
+                addrs: Vec::new(),
+                relay: None,
+                label: Some("macbook web".to_owned()),
+            },
+            group: None,
+            password: None,
+            group_token: Some(sample().grp),
             service: "web".to_owned(),
-            secret: sample().sec,
+            secret: Some(sample().sec),
             bind: Some("127.0.0.1:19090".to_owned()),
-            label: Some("macbook web".to_owned()),
             dsh: false,
+        }
+    }
+
+    /// The decoded service row, for the assertions below.
+    fn service_row(outcome: ImportOutcome) -> ServiceInviteRow {
+        match outcome {
+            ImportOutcome::Invite(invite) => match *invite {
+                ImportedInvite::Service(row) => row,
+                other => panic!("expected a service invite: {other:?}"),
+            },
+            other => panic!("expected a service invite: {other:?}"),
         }
     }
 
@@ -2726,11 +3594,11 @@ mod tests {
     }
 
     /// Drains the engine until it answers a pairing command.
-    fn wait_paired(engine: &mut Engine) -> PairOutcome {
+    fn wait_paired(engine: &mut Engine) -> ImportOutcome {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             engine.poll();
-            if let Some(outcome) = engine.take_paired() {
+            if let Some(outcome) = engine.take_imported() {
                 return outcome;
             }
             assert!(Instant::now() < deadline, "no pairing answer: {engine:?}");
@@ -2746,7 +3614,11 @@ mod tests {
         engine.send(Command::PairText {
             payload: sample().encode().expect("encode"),
         });
-        assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
+        assert_eq!(
+            service_row(wait_paired(&mut engine)),
+            sample_row(),
+            "text and payload agree field for field"
+        );
     }
 
     /// The image path and the text path agree: a photographed QR is the same payload, decoded by
@@ -2757,7 +3629,11 @@ mod tests {
         engine.send(Command::PairImage {
             png: png(&sample()),
         });
-        assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
+        assert_eq!(
+            service_row(wait_paired(&mut engine)),
+            sample_row(),
+            "text and payload agree field for field"
+        );
     }
 
     /// A file the user picked or dropped is read on the engine thread, never on a frame — and a
@@ -2770,14 +3646,18 @@ mod tests {
 
         let mut engine = Engine::new();
         engine.send(Command::PairFile { path: path.clone() });
-        assert_eq!(wait_paired(&mut engine), PairOutcome::Entry(sample_row()));
+        assert_eq!(
+            service_row(wait_paired(&mut engine)),
+            sample_row(),
+            "text and payload agree field for field"
+        );
 
         let missing = path.with_extension("missing.png");
         engine.send(Command::PairFile {
             path: missing.clone(),
         });
         match wait_paired(&mut engine) {
-            PairOutcome::Failed(message) => {
+            ImportOutcome::Failed(message) => {
                 assert!(
                     message.contains(&missing.display().to_string()),
                     "{message}"
@@ -2806,17 +3686,13 @@ mod tests {
         engine.send(Command::PairText {
             payload: payload.encode().expect("encode"),
         });
-        match wait_paired(&mut engine) {
-            PairOutcome::Entry(row) => {
-                assert!(
-                    row.dsh,
-                    "the app needs to know not to offer a session window"
-                );
-                assert_eq!(row.service, DSH_SERVICE);
-                assert_eq!(row.bind, None, "the payload suggested no address");
-            }
-            other => panic!("a dsh payload is still a row: {other:?}"),
-        }
+        let row = service_row(wait_paired(&mut engine));
+        assert!(
+            row.dsh,
+            "the app needs to know not to offer a session window"
+        );
+        assert_eq!(row.service, DSH_SERVICE);
+        assert_eq!(row.bind, None, "the payload suggested no address");
     }
 
     /// Anything that is not a payload is the codec's own message, not a guess: the prefix check and
@@ -2828,16 +3704,16 @@ mod tests {
             payload: "hello".to_owned(),
         });
         match wait_paired(&mut engine) {
-            PairOutcome::Failed(message) => assert!(message.contains("meshly1."), "{message}"),
-            other => panic!("a stray string is not a payload: {other:?}"),
+            ImportOutcome::Failed(message) => assert!(message.contains("meshly2."), "{message}"),
+            other => panic!("a stray string is not an invite code: {other:?}"),
         }
 
         engine.send(Command::PairImage {
             png: b"not a png".to_vec(),
         });
         match wait_paired(&mut engine) {
-            PairOutcome::Failed(message) => assert!(!message.is_empty(), "the codec's message"),
-            other => panic!("bytes that are not an image are not a payload: {other:?}"),
+            ImportOutcome::Failed(message) => assert!(!message.is_empty(), "the codec's message"),
+            other => panic!("bytes that are not an image are not a code: {other:?}"),
         }
     }
 }

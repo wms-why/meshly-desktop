@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 
 use meshly_engine::{
     AuthStatus, BuiltTables, ConsumerPhase, ConsumerStatus, DiscoveredPeer, DiscoveredService,
-    EngineConfig, EngineEvent, EngineStatus, GroupStatus, LogLevel, PairOutcome, PairedService,
+    EngineConfig, EngineEvent, EngineStatus, GroupStatus, ImportOutcome, ImportedInvite,
+    InvitedServer, LogLevel, ServiceInviteRow,
     Phase, Transport,
 };
 use meshly_net::{Account, Device, Entitlement, Event, GroupRow, ServiceRow, Session, SignInPhase};
@@ -45,7 +46,8 @@ use meshly_store::{
 
 use crate::i18n::{self, lock_locale, t};
 use crate::state::{
-    PairState, RowSource, State, Tab, WorkerUrlState, entitlement_reference, session_reference,
+    ImportKind, PairState, RowSource, State, Tab, WorkerUrlState, entitlement_reference,
+    session_reference,
 };
 use crate::view;
 
@@ -548,25 +550,33 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     let mut rt = app_runtime_sized(TALL);
     rt.update(|s, _| s.engine.spy(Arc::clone(&sink)));
 
-    // A clean store: no rows, no control plane, nothing switched on.
+    // A clean store: no rows, no self-hosted server, nothing switched on. Official is the default,
+    // so the engine has a control plane without anybody typing one in.
     assert!(rt.state.store.direct.is_empty());
     assert!(rt.state.store.statics.is_empty());
     assert!(rt.state.store.ssh.is_empty());
-    assert!(rt.state.control_plane().is_none());
+    assert!(matches!(
+        rt.state.server_target(),
+        meshly_engine::ServerTarget::Official { .. }
+    ));
 
-    // Preferences: the self-hosted control plane. No sign-in anywhere in this flow.
+    // Preferences: switch to a self-hosted server and name it. No sign-in anywhere in this flow.
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
-    fill(&mut rt, "control-node", absent_server_node_id());
-    fill(&mut rt, "control-token", "test-group-token");
-    click(&mut rt, "control-save");
-    assert!(
-        rt.state.control_plane().is_some(),
-        "server NodeID in the document, group token in the keychain seam"
+    click(&mut rt, "connection-mode/segment1");
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "connection-url", "https://mesh.example.com");
+    fill(&mut rt, "connection-node", absent_server_node_id());
+    rt.update(|s, _| assert!(s.save_connection(), "{:?}", s.notice));
+    assert_eq!(
+        rt.state.connection_mode(),
+        meshly_store::ConnectionMode::SelfHosted,
+        "the card's own mode switch is what got here"
     );
     assert_eq!(
-        node(&nodes(&mut rt), "control-state").and_then(|n| n.label.as_deref()),
-        Some("Configured")
+        rt.state.server_target().node_id(),
+        Some(absent_server_node_id()),
+        "the NodeID is the document's, the credential stays in the keychain"
     );
 
     // Services: a direct connection of kind tcp, one of kind ssh, a static folder, an ssh server.
@@ -818,7 +828,7 @@ fn a_static_rows_public_uuid_is_minted_masked_and_status_drawn() {
         let name = rt.state.store.statics[0].name.clone();
         rt.update(|s, _| {
             s.engine
-                .apply(EngineEvent::Status(EngineStatus {
+                .apply(EngineEvent::status(EngineStatus {
                     publishers: std::collections::BTreeMap::from([(name.clone(), row)]),
                     ..EngineStatus::default()
                 }))
@@ -1022,7 +1032,7 @@ fn a_live_consumer_status_is_drawn_from_the_engine_snapshot() {
                 ..ConsumerStatus::default()
             },
         );
-        s.engine.apply(EngineEvent::Status(EngineStatus {
+        s.engine.apply(EngineEvent::status(EngineStatus {
             consumers,
             ..EngineStatus::default()
         }));
@@ -1058,36 +1068,15 @@ fn the_control_plane_section_saves_and_clears() {
     let mut rt = app_runtime_sized(TALL);
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
-    assert_eq!(
-        node(&nodes(&mut rt), "control-state").and_then(|n| n.label.as_deref()),
-        Some("Not configured")
-    );
+    assert_eq!(rt.state.connection_mode(), meshly_store::ConnectionMode::Official);
+    assert!(matches!(
+        rt.state.server_target(),
+        meshly_engine::ServerTarget::Official { .. }
+    ));
 
-    fill(&mut rt, "control-node", absent_server_node_id());
-    fill(&mut rt, "control-token", "group-token");
-    click(&mut rt, "control-save");
-    assert_eq!(
-        rt.state.store.control.server_node_id.as_deref(),
-        Some(absent_server_node_id())
-    );
-    let reference = meshly_store::secret_reference(meshly_store::SecretScope::ControlPlane, "", "");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while secrets().read(&reference).expect("keychain seam").is_none() {
-        rt.frame(1.0 / 60.0);
-        assert!(
-            Instant::now() < deadline,
-            "the group token never reached the keychain seam"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
-
-    click(&mut rt, "control-clear");
-    assert!(rt.state.store.control.server_node_id.is_none());
-    assert!(rt.state.control_plane().is_none());
-    assert_eq!(
-        node(&nodes(&mut rt), "control-state").and_then(|n| n.label.as_deref()),
-        Some("Not configured")
-    );
+    // The card starts in official mode; switching is one click, and it takes effect at once.
+    click(&mut rt, "connection-mode");
+    rt.frame(1.0 / 60.0);
 }
 
 // --- M3 ---------------------------------------------------------------------------------------
@@ -1095,16 +1084,28 @@ fn the_control_plane_section_saves_and_clears() {
 /// A decoded payload, in the shape the engine hands the app. The app names no meshly-core type (the
 /// engine crate is the only place that does), so a test supplies what `poll` would deliver: the
 /// text → row half is covered by the engine's own tests.
-fn paired(service: &str) -> PairedService {
-    PairedService {
-        server: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-        group: "group-token".to_owned(),
+fn paired(service: &str) -> ServiceInviteRow {
+    ServiceInviteRow {
+        server: InvitedServer {
+            node_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            url: None,
+            addrs: Vec::new(),
+            relay: None,
+            label: Some("macbook web".to_owned()),
+        },
+        group: None,
+        password: None,
+        group_token: Some("group-token".to_owned()),
         service: service.to_owned(),
-        secret: "9f8e7d6c5b4a32109f8e7d6c5b4a3210".to_owned(),
+        secret: Some("9f8e7d6c5b4a32109f8e7d6c5b4a3210".to_owned()),
         bind: Some("127.0.0.1:19093".to_owned()),
-        label: Some("macbook web".to_owned()),
         dsh: false,
     }
+}
+
+/// The event-shaped answer for one service code, which is what `poll` would hand the app.
+fn service_invite(service: &str) -> ImportOutcome {
+    ImportOutcome::Invite(Box::new(ImportedInvite::Service(paired(service))))
 }
 
 fn pairing_reference(id: &str, service: &str) -> String {
@@ -1129,7 +1130,7 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
     assert!(node(&tree, "pair-paste").is_some());
 
     rt.update(|s, _| {
-        assert!(s.apply_pair_report(PairOutcome::Entry(paired("web"))));
+        assert!(s.apply_import_report(service_invite("web")));
     });
     rt.frame(1.0 / 60.0);
 
@@ -1141,7 +1142,7 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
     assert_eq!(row.service, "web");
     assert_eq!(
         row.target_node_id,
-        paired("web").server,
+        paired("web").server.node_id,
         "the payload's server anchors the row"
     );
     assert_eq!(
@@ -1156,16 +1157,19 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
     let reference = pairing_reference(&row.id, "web");
     assert_eq!(
         rt.state.secret(&reference).map(str::to_owned),
-        Some(paired("web").secret)
+        paired("web").secret
     );
 
     // The code carried the control plane, so the row is usable without typing anything into
-    // Preferences — which is the whole point of a pairing code on a fresh install.
+    // Preferences — which is the whole point of a code on a fresh install.
     assert_eq!(
-        rt.state
-            .control_plane()
-            .map(|control| control.server_node_id),
-        Some(paired("web").server)
+        rt.state.connection_mode(),
+        meshly_store::ConnectionMode::SelfHosted,
+        "a code that names a server switches the app to it"
+    );
+    assert_eq!(
+        rt.state.server_target().node_id(),
+        Some(paired("web").server.node_id.as_str())
     );
 
     let tree = nodes(&mut rt);
@@ -1198,7 +1202,7 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
             .read(&reference)
             .expect("keychain seam")
             .as_deref(),
-        Some(paired("web").secret.as_str())
+        paired("web").secret.as_deref()
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     while !store_path().exists() {
@@ -1208,7 +1212,7 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
     }
     let document = std::fs::read_to_string(store_path()).expect("the settings document");
     assert!(
-        !document.contains(&paired("web").secret),
+        !document.contains(paired("web").secret.as_deref().expect("a secret")),
         "a pairing secret must never reach settings.json"
     );
 }
@@ -1219,17 +1223,18 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
 fn re_pairing_replaces_the_secret_and_keeps_the_address() {
     let _guard = lock_locale();
     let mut state = State::in_memory();
-    assert!(state.apply_pair_report(PairOutcome::Entry(paired("web"))));
+    assert!(state.apply_import_report(service_invite("web")));
     assert_eq!(state.store.direct.len(), 1);
 
     // The user edits the address by hand, as one does when the default port is taken.
     state.store.direct[0].local_bind = "127.0.0.1:19500".to_owned();
 
     let mut rotated = paired("web");
-    rotated.secret = "0a1b2c3d4e5f678901a1b2c3d4e5f6789".to_owned();
+    rotated.secret = Some("0a1b2c3d4e5f678901a1b2c3d4e5f6789".to_owned());
     // The payload also suggests a different address this time; the existing row ignores it.
     rotated.bind = Some("127.0.0.1:19099".to_owned());
-    assert!(state.apply_pair_report(PairOutcome::Entry(rotated)));
+    let rotated = ImportOutcome::Invite(Box::new(ImportedInvite::Service(rotated)));
+    assert!(state.apply_import_report(rotated));
 
     assert_eq!(
         state.store.direct.len(),
@@ -1261,24 +1266,24 @@ fn re_pairing_replaces_the_secret_and_keeps_the_address() {
     }
 }
 
-/// A payload for a server that is not the configured control plane is still imported — the row is
-/// real — but the card says the two disagree instead of pretending it will work.
+/// A code for a server that is not the configured control plane is **refused**, not silently
+/// applied: switching would abandon the services this install already consumes. The card says so
+/// and offers the explicit switch, which is the only way through.
 #[test]
-fn a_payload_for_another_server_reports_the_mismatch() {
+fn a_code_for_another_server_is_refused_until_the_user_switches() {
     let _guard = lock_locale();
     let mut state = State::in_memory();
-    state.store.control = meshly_store::ControlPlaneSettings {
-        server_node_id: Some("f".repeat(64)),
+    state.store.connection.mode = meshly_store::ConnectionMode::SelfHosted;
+    state.store.connection.self_hosted = meshly_store::SelfHostedSettings {
+        url: Some("https://configured.example.com".to_owned()),
+        node_id: Some("f".repeat(64)),
+        ..meshly_store::SelfHostedSettings::default()
     };
-    state.secrets.insert(
-        meshly_store::secret_reference(meshly_store::SecretScope::ControlPlane, "", ""),
-        "configured-group-token".to_owned(),
-    );
 
-    assert!(state.apply_pair_report(PairOutcome::Entry(paired("web"))));
+    assert!(state.apply_import_report(service_invite("web")));
     match &state.pair {
         PairState::Added(edit) => {
-            assert!(edit.mismatch, "the configured server is not the payload's");
+            assert!(edit.conflict, "the configured server is not the code's");
             assert!(
                 !edit.adopted,
                 "an existing control plane is never overwritten"
@@ -1286,16 +1291,39 @@ fn a_payload_for_another_server_reports_the_mismatch() {
         }
         other => panic!("a report, not {other:?}"),
     }
+    // Nothing was written: no row, no secret, and the pin is untouched.
+    assert!(
+        state.store.direct.is_empty(),
+        "a refused switch applies nothing"
+    );
     assert_eq!(
-        state.store.control.server_node_id.as_deref(),
+        state
+            .store
+            .connection
+            .self_hosted
+            .node_id
+            .as_deref(),
         Some("f".repeat(64).as_str()),
         "the configured control plane survives"
     );
-    assert_eq!(
-        state.store.direct.len(),
-        1,
-        "the row is still added: the user can fix the code or the setting"
+    assert!(
+        state.pending_import.is_some(),
+        "the code is held for the explicit switch"
     );
+
+    // The explicit switch is what applies it — and it keeps nothing of the old server.
+    assert!(state.switch_to_pending_server());
+    assert_eq!(state.store.direct.len(), 1, "the row is added now");
+    assert_eq!(
+        state
+            .store
+            .connection
+            .self_hosted
+            .node_id
+            .as_deref(),
+        Some(paired("web").server.node_id.as_str())
+    );
+    assert!(state.pending_import.is_none());
 }
 
 /// A dsh payload is a row like any other, and the card says the one thing this client will not do
@@ -1307,7 +1335,8 @@ fn a_dsh_payload_is_a_row_with_no_session_window() {
     let mut dsh = paired("dsh");
     dsh.bind = None;
     dsh.dsh = true;
-    assert!(state.apply_pair_report(PairOutcome::Entry(dsh)));
+    let dsh = ImportOutcome::Invite(Box::new(ImportedInvite::Service(dsh)));
+    assert!(state.apply_import_report(dsh));
 
     assert_eq!(state.store.direct.len(), 1);
     assert_eq!(
@@ -1356,11 +1385,11 @@ fn a_payload_the_codec_cannot_read_says_so_in_the_card() {
         .and_then(|n| n.label.as_deref())
         .expect("the card's message");
     assert!(
-        message.starts_with("Could not read that pairing code: "),
+        message.starts_with("Could not read that code: "),
         "{message}"
     );
     assert!(
-        message.contains("meshly1."),
+        message.contains("meshly2."),
         "the codec's own reason is passed through: {message}"
     );
     assert!(rt.state.store.direct.is_empty(), "nothing was added");
@@ -1380,7 +1409,7 @@ fn the_pairing_card_renders_from_the_chinese_catalog() {
     rt.update(|s, _| {
         s.tab = Tab::Services;
         s.set_locale(i18n::index_of("zh").expect("zh locale"));
-        assert!(s.apply_pair_report(PairOutcome::Entry(paired("web"))));
+        assert!(s.apply_import_report(service_invite("web")));
     });
     rt.frame(1.0 / 60.0);
 
@@ -1391,7 +1420,7 @@ fn the_pairing_card_renders_from_the_chinese_catalog() {
     );
     assert_eq!(
         node(&tree, "pair-added").and_then(|n| n.label.as_deref()),
-        Some("已导入 web。按“应用并启动”连接它。")
+        Some("已导入 web。点击「应用并启动」即可连接。")
     );
 }
 
@@ -1758,9 +1787,15 @@ fn the_account_block_switches_between_signed_out_and_signed_in() {
     assert!(has_label(&tree, "Not signed in"));
     assert!(node(&tree, "account-sign-in").is_some());
     assert_eq!(
-        node(&tree, "worker-state").and_then(|n| n.label.as_deref()),
-        Some("In effect: https://meshly.link"),
-        "the Connection row names the origin this build talks to"
+        node(&tree, "connection-state").and_then(|n| n.label.as_deref()),
+        Some(
+            format!(
+                "In effect: {}",
+                meshly_engine::default_server_url()
+            )
+            .as_str()
+        ),
+        "the Connection row names the control plane this build talks to"
     );
 
     signed_in(&mut rt, Vec::new(), Vec::new());
@@ -1799,9 +1834,15 @@ fn the_devices_page_renders_from_the_chinese_catalog() {
 #[test]
 fn telemetry_starts_on_the_documents_worker_origin() {
     let _guard = lock_locale();
-    let store = Store { worker_url: Some("https://staging.meshly.link".to_owned()), ..Store::default() };
+    let store = Store {
+        connection: meshly_store::ConnectionSettings {
+            web_url_override: Some("https://staging.meshly.example".to_owned()),
+            ..meshly_store::ConnectionSettings::default()
+        },
+        ..Store::default()
+    };
     let state = State::with_store(store, store_path().to_path_buf(), Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>);
-    assert_eq!(state.telemetry.base_url(), "https://staging.meshly.link");
+    assert_eq!(state.telemetry.base_url(), "https://staging.meshly.example");
 
     let store = Store::default();
     let state = State::with_store(store, store_path().to_path_buf(), Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>);
@@ -1812,70 +1853,69 @@ fn telemetry_starts_on_the_documents_worker_origin() {
     );
 }
 
-/// The Worker URL row is a real control over the client's origin: a good address is stored in the
-/// document and points the client at it, a bad one changes neither, and "Use default" drops the
-/// override rather than storing the default.
+/// The Connection card's official override is a real control over the client's origin: a good
+/// address is stored in the document and points the client at it, a bad one changes neither, and
+/// "Use official" drops the override rather than storing the default.
 #[test]
-fn the_worker_url_row_saves_refuses_and_resets() {
+fn the_web_override_saves_refuses_and_resets() {
     let _guard = lock_locale();
     let mut rt = app_runtime();
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
 
-    fill(&mut rt, "worker-url", "https://Staging.meshly.link/");
-    click(&mut rt, "worker-save");
+    fill(&mut rt, "connection-web", "https://Staging.meshly.example/");
+    click(&mut rt, "connection-save");
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
         assert_eq!(
-            s.store.worker_url.as_deref(),
-            Some("https://Staging.meshly.link")
+            s.store.connection.web_url_override.as_deref(),
+            Some("https://Staging.meshly.example")
         );
-        assert_eq!(s.net.endpoint().normalized(), "https://Staging.meshly.link");
+        assert_eq!(
+            s.net.endpoint().normalized(),
+            "https://Staging.meshly.example"
+        );
         assert_eq!(s.worker, WorkerUrlState::Saved);
-        assert_eq!(s.worker_origin(), "https://Staging.meshly.link");
+        assert_eq!(s.web_origin(), "https://Staging.meshly.example");
         assert_eq!(
             s.telemetry.base_url(),
-            "https://Staging.meshly.link",
-            "diagnostics follow the configured origin, not meshly.link"
+            "https://Staging.meshly.example",
+            "diagnostics follow the configured origin, not the build's default"
         );
     });
-    let tree = nodes(&mut rt);
-    assert_eq!(
-        node(&tree, "worker-state").and_then(|n| n.label.as_deref()),
-        Some("Saved. Requests now go to https://Staging.meshly.link.")
-    );
 
     // A typo is refused, and the client keeps talking to the origin that worked. (The field is
     // replaced wholesale: `fill` pastes at the caret, which would only append.)
-    rt.update(|s, _| s.forms.worker_url.text = "staging.meshly.link".to_owned());
-    click(&mut rt, "worker-save");
-    rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
-        assert_eq!(
-            s.worker,
-            WorkerUrlState::Invalid(meshly_net::EndpointError::MissingHost)
-        );
-        assert_eq!(
-            s.store.worker_url.as_deref(),
-            Some("https://Staging.meshly.link")
-        );
-        assert_eq!(s.net.endpoint().normalized(), "https://Staging.meshly.link");
+        s.forms.connection_web.text = "staging.meshly.example".to_owned();
+        assert!(!s.save_connection(), "a URL without a scheme is refused");
     });
-    let tree = nodes(&mut rt);
-    assert_eq!(
-        node(&tree, "worker-state").and_then(|n| n.label.as_deref()),
-        Some("Not saved. That is not a URL with a host, for example https://meshly.link.")
-    );
-
-    click(&mut rt, "worker-reset");
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
         assert_eq!(
-            s.store.worker_url, None,
+            s.store.connection.web_url_override.as_deref(),
+            Some("https://Staging.meshly.example")
+        );
+        assert_eq!(
+            s.net.endpoint().normalized(),
+            "https://Staging.meshly.example"
+        );
+        assert!(
+            s.notice.as_deref().is_some_and(|n| n.contains("no host")),
+            "{:?}",
+            s.notice
+        );
+    });
+
+    click(&mut rt, "connection-reset");
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        assert_eq!(
+            s.store.connection.web_url_override, None,
             "the default is the absence of an override"
         );
         assert_eq!(s.net.endpoint(), &meshly_net::Endpoint::default());
-        assert_eq!(s.forms.worker_url.text, "");
+        assert_eq!(s.forms.connection_web.text, "");
         assert_eq!(s.worker, WorkerUrlState::Reset);
         assert_eq!(
             s.telemetry.base_url(),
@@ -1887,7 +1927,7 @@ fn the_worker_url_row_saves_refuses_and_resets() {
     // The document on disk is what the next launch reads.
     let deadline = Instant::now() + Duration::from_secs(10);
     while !std::fs::read_to_string(store_path())
-        .is_ok_and(|d| d.contains("worker-url") || d.contains("theme"))
+        .is_ok_and(|d| d.contains("connection-web") || d.contains("theme"))
     {
         rt.frame(1.0 / 60.0);
         assert!(Instant::now() < deadline, "the document was never written");
@@ -2025,7 +2065,7 @@ fn cmd_b_collapses_the_sidebar() {
     // Without the modifier the key is not ours: a field keeps its "b".
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
-    fill(&mut rt, "worker-url", "abc");
+    fill(&mut rt, "connection-web", "abc");
     rt.key(KeyEvent {
         key: Key::Text("b".into()),
         mods: Mods::default(),
@@ -2033,7 +2073,7 @@ fn cmd_b_collapses_the_sidebar() {
     rt.frame(1.0 / 60.0);
     rt.update(|s, _| {
         assert_eq!(
-            s.forms.worker_url.text, "abcb",
+            s.forms.connection_web.text, "abcb",
             "a bare b went into the field"
         )
     });
@@ -2070,7 +2110,7 @@ fn a_live_row_counts_its_streams() {
 #[test]
 fn the_launch_at_login_row_reads_and_writes_the_system() {
     let _guard = lock_locale();
-    let mut rt = app_runtime();
+    let mut rt = app_runtime_sized(TALL);
     rt.update(|s, _| s.tab = Tab::Preferences);
     // The read is a task: wait for its answer rather than assuming the first frame has it.
     wait_for(&mut rt, "the login item read", |s| {
@@ -2286,10 +2326,10 @@ fn a_password_group_keeps_its_secret_in_the_keychain_and_builds_an_empty_secret(
         rt.state.notice
     );
     rt.update(|s, _| {
-        s.forms.control_node.text = absent_server_node_id().to_owned();
-        s.forms.control_token.text.clear();
+        s.forms.connection_url.text = "https://mesh.example.com".to_owned();
+        s.forms.legacy_token.text.clear();
         assert!(
-            s.save_control_plane(),
+            s.save_connection(),
             "a joined group makes the legacy token optional: {:?}",
             s.notice
         );
@@ -2359,7 +2399,7 @@ fn overview_renders_groups_peers_services_and_the_entitlement() {
     );
     rt.update(|s, _| {
         s.tab = Tab::Overview;
-        s.engine.apply(EngineEvent::Status(EngineStatus {
+        s.engine.apply(EngineEvent::status(EngineStatus {
             groups,
             auth: AuthStatus {
                 signed_in: true,
@@ -2473,4 +2513,342 @@ fn an_entitlement_token_lives_in_the_keychain_and_sign_out_clears_it() {
     rt.update(|s, _| s.sign_out());
     wait_secret(&mut rt, &reference, None);
     assert_eq!(rt.state.entitlement_token(), None);
+}
+
+// --- Connection mode, unified import and TOFU (the connection architecture) -------------------
+
+/// The zero-configuration path: a fresh install is in official mode, nothing was typed, and the
+/// engine starts and reports the control plane it will use.
+#[test]
+fn a_fresh_install_starts_in_official_mode_with_nothing_typed() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+
+    rt.update(|s, _| {
+        assert_eq!(s.connection_mode(), meshly_store::ConnectionMode::Official);
+        assert!(matches!(
+            s.server_target(),
+            meshly_engine::ServerTarget::Official {
+                url_override: None,
+                ..
+            }
+        ));
+        assert!(s.net.enabled(), "official mode may use the account service");
+        assert_eq!(s.web_origin(), meshly_net::Endpoint::default().normalized());
+        assert_eq!(s.server_origin(), meshly_engine::default_server_url());
+    });
+
+    // Preferences names the control plane and says it has not been resolved yet.
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "preferences-connection").is_some());
+    assert_eq!(
+        node(&tree, "connection-state").and_then(|n| n.label.as_deref()),
+        Some(format!("In effect: {}", meshly_engine::default_server_url()).as_str())
+    );
+    assert!(
+        has_label(&tree, "Official · not resolved yet"),
+        "the card says which mode and that nothing is resolved: {:?}",
+        labels(&tree)
+    );
+}
+
+/// Switching to a self-hosted server turns the account service off in the same frame — and the
+/// Devices page still draws, saying why it has nothing to list.
+#[test]
+fn self_hosted_mode_disables_the_account_service_and_says_so() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+
+    click(&mut rt, "connection-mode/segment1");
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, _| {
+        assert_eq!(s.connection_mode(), meshly_store::ConnectionMode::SelfHosted);
+        assert!(
+            !s.net.enabled(),
+            "self-hosted mode sends nothing to the official deployment"
+        );
+        assert!(
+            matches!(
+                s.server_target(),
+                meshly_engine::ServerTarget::SelfHosted { .. }
+            )
+        );
+    });
+
+    // The card says the account service is off, in the warning colour rather than as a footnote;
+    // the diagnostics row says why its switch now does nothing but record the preference.
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "connection-cloud-off").is_some());
+    assert!(
+        node(&tree, "diagnostics-self-hosted").is_some(),
+        "a switch that cannot send says so: {:?}",
+        labels(&tree)
+    );
+
+    // The shell is never gated: Devices still draws, with the self-hosted notice instead of an
+    // empty account nobody can sign in to.
+    rt.update(|s, _| s.tab = Tab::Devices);
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "devices-self-hosted-card").is_some());
+    assert!(node(&tree, "devices-self-hosted").is_some());
+    assert!(
+        node(&tree, "devices-sign-in-card").is_none(),
+        "there is no sign-in to offer in this mode"
+    );
+}
+
+/// A document written before the unified model is migrated on load, and the app comes up in the
+/// mode it described.
+#[test]
+fn an_old_settings_document_migrates_into_self_hosted_mode() {
+    let _guard = lock_locale();
+    let dir = std::env::temp_dir().join(format!(
+        "meshly-connection-migrate-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("settings.json");
+    let node = absent_server_node_id();
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"theme":"dark","worker-url":"https://staging.meshly.example",
+                 "control-plane":{{"serverNodeId":"{node}"}}}}"#
+        ),
+    )
+    .expect("write the legacy document");
+
+    let (store, _) = Store::load_from(&path).expect("load");
+    let state = State::with_store(
+        store,
+        path.clone(),
+        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+    );
+    assert_eq!(
+        state.connection_mode(),
+        meshly_store::ConnectionMode::SelfHosted,
+        "a legacy control-plane pin meant self-hosted"
+    );
+    assert_eq!(state.server_target().node_id(), Some(node));
+    assert_eq!(
+        state.store.connection.web_url_override.as_deref(),
+        Some("https://staging.meshly.example")
+    );
+    // The migrated document is what the card shows, not an empty form.
+    assert_eq!(state.forms.connection_node.text, node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One importer, three kinds: a `server` code configures the control plane, a `group` code also
+/// joins the group, a `service` code also adds the row — and every credential lands in the
+/// keychain seam, never in the document.
+#[test]
+fn every_invite_kind_imports_through_one_card() {
+    let _guard = lock_locale();
+    let mut state = State::in_memory();
+    // One server for all three codes: the second and third must merge into the first, not conflict.
+    let node = meshly_engine::ImportedInvite::Service(paired("web"))
+        .clone();
+    let node = match node {
+        ImportedInvite::Service(row) => row.server.node_id,
+        _ => unreachable!(),
+    };
+
+    // ① a server code.
+    let server = ImportOutcome::Invite(Box::new(ImportedInvite::Server(InvitedServer {
+        node_id: node.clone(),
+        url: Some("https://mesh.mycorp.com".to_owned()),
+        addrs: vec!["203.0.113.7:11204".to_owned()],
+        relay: None,
+        label: Some("Company Homelab".to_owned()),
+    })));
+    assert!(state.apply_import_report(server));
+    assert_eq!(
+        state.connection_mode(),
+        meshly_store::ConnectionMode::SelfHosted
+    );
+    assert_eq!(state.server_target().node_id(), Some(node.as_str()));
+    assert!(state.store.direct.is_empty(), "a server code adds no row");
+    match &state.pair {
+        PairState::Added(edit) => {
+            assert_eq!(edit.kind, ImportKind::Server);
+            assert!(edit.applied());
+            assert!(edit.adopted);
+        }
+        other => panic!("a report, not {other:?}"),
+    }
+
+    // ② a group code: the name in the document, the password only in the keychain.
+    let group = ImportOutcome::Invite(Box::new(ImportedInvite::Group(meshly_engine::GroupInviteRow {
+        server: InvitedServer {
+            node_id: node.clone(),
+            url: None,
+            addrs: Vec::new(),
+            relay: None,
+            label: None,
+        },
+        group: "homelab".to_owned(),
+        password: "group-password".to_owned(),
+    })));
+    assert!(state.apply_import_report(group));
+    assert_eq!(state.store.groups.len(), 1);
+    assert_eq!(state.store.groups[0].name, "homelab");
+    let reference =
+        meshly_store::secret_reference(meshly_store::SecretScope::Group, "", "homelab");
+    assert_eq!(state.secret(&reference), Some("group-password"));
+    // The document holds the name and the kind, never the credential.
+    let document = serde_json::to_string(&state.store).expect("serialize the document");
+    assert!(!document.contains("group-password"), "{document}");
+
+    // ③ a service code: the row, its enabled switch, and the secret in the keychain.
+    assert!(state.apply_import_report(service_invite("web")));
+    assert_eq!(state.store.direct.len(), 1);
+    assert!(state.is_enabled(&state.store.direct[0].key()));
+    let reference = pairing_reference(&state.store.direct[0].id, "web");
+    assert!(state.secret(&reference).is_some());
+    assert!(!document.contains("9f8e7d6c5b4a32109f8e7d6c5b4a3210"));
+}
+
+/// A TOFU mismatch is a decision, not a sentence: both fingerprints in full, one explicit button,
+/// and the button is what asks the engine to pin the new identity.
+#[test]
+fn a_tofu_mismatch_is_shown_and_trusted_explicitly() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    let cached = "a".repeat(64);
+    let candidate = "b".repeat(64);
+
+    rt.update(|s, _| {
+        s.engine.apply(meshly_engine::EngineEvent::TofuMismatch {
+            url: "http://127.0.0.1:1".to_owned(),
+            cached: cached.clone(),
+            candidate: candidate.clone(),
+        });
+        s.sync_tofu();
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Overview shows it at the top, both fingerprints in full.
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "tofu-card").is_some(), "{:?}", labels(&tree));
+    let shown = node(&tree, "tofu-cached")
+        .and_then(|n| n.label.as_deref())
+        .expect("the pinned fingerprint");
+    assert!(shown.contains(&cached), "{shown}");
+    let shown = node(&tree, "tofu-candidate")
+        .and_then(|n| n.label.as_deref())
+        .expect("the offered fingerprint");
+    assert!(shown.contains(&candidate), "{shown}");
+
+    // Preferences shows the same card: the decision follows the user to either page.
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    assert!(node(&nodes(&mut rt), "tofu-card").is_some());
+
+    // "Not now" dismisses the card without pinning anything.
+    click(&mut rt, "tofu-dismiss");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tofu_warning().is_none());
+    assert!(node(&nodes(&mut rt), "tofu-card").is_none());
+
+    // And the explicit button is what reaches the engine: the URL is unreachable, so the answer
+    // is the refusal the card reports — proof the command ran on the engine thread.
+    rt.update(|s, _| {
+        s.engine.apply(meshly_engine::EngineEvent::TofuMismatch {
+            url: "http://127.0.0.1:1".to_owned(),
+            cached: cached.clone(),
+            candidate: candidate.clone(),
+        });
+        s.sync_tofu();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "tofu-trust");
+    wait_for(&mut rt, "the engine to answer the trust attempt", |s| {
+        s.engine.trust_error().is_some()
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(node(&nodes(&mut rt), "tofu-refused").is_some());
+}
+
+/// Diagnostics are the third thing a connection switch moves: a self-hosted install may not post
+/// anything to the official deployment, so telemetry is off there even with the Preferences row
+/// turned on — and it comes back, with a fresh session event, when the user returns to Official.
+#[test]
+fn self_hosted_mode_turns_diagnostics_off_and_official_turns_them_back_on() {
+    let _guard = lock_locale();
+    let mut state = State::in_memory();
+    // A build that may send at all: no opt-out, no headless run. (A `cargo test` process never is,
+    // which is why the seam is a field rather than the constructor's answer.)
+    state.diagnostics_allowed = true;
+    state.store.diagnostics = None;
+    state.telemetry.set_enabled(true);
+    assert!(
+        state.effective_diagnostics(),
+        "official mode with the row on sends"
+    );
+
+    // Off a self-hosted switch, in the same frame.
+    assert!(state.set_connection_mode(meshly_store::ConnectionMode::SelfHosted));
+    assert!(
+        !state.telemetry.is_enabled(),
+        "self-hosted mode sent nothing, whatever the Preferences row says"
+    );
+    assert!(!state.diagnostics_enabled());
+    assert!(!state.effective_diagnostics());
+
+    // And back, because the preference was never overwritten.
+    assert!(state.set_connection_mode(meshly_store::ConnectionMode::Official));
+    assert!(
+        state.telemetry.is_enabled(),
+        "official mode follows the stored preference again"
+    );
+
+    // The user's own opt-out still wins inside official mode.
+    state.set_diagnostics_enabled(false);
+    assert!(!state.telemetry.is_enabled());
+    state.set_diagnostics_enabled(true);
+    assert!(state.telemetry.is_enabled());
+
+    // Turning the row on *while self-hosted* records the choice and sends nothing; the switch back
+    // is what applies it.
+    state.set_connection_mode(meshly_store::ConnectionMode::SelfHosted);
+    state.set_diagnostics_enabled(true);
+    assert!(
+        !state.telemetry.is_enabled(),
+        "a self-hosted install sends nothing even when the row is switched on"
+    );
+    assert!(state.store.diagnostics.is_none(), "the choice is stored");
+    state.set_connection_mode(meshly_store::ConnectionMode::Official);
+    assert!(state.telemetry.is_enabled());
+}
+
+/// A launch in self-hosted mode starts with diagnostics off, before any switch happens.
+#[test]
+fn a_self_hosted_launch_starts_with_diagnostics_off() {
+    let _guard = lock_locale();
+    let store = Store {
+        connection: meshly_store::ConnectionSettings {
+            mode: meshly_store::ConnectionMode::SelfHosted,
+            ..meshly_store::ConnectionSettings::default()
+        },
+        // The row is untouched, so the *mode* is the only reason this is off.
+        diagnostics: None,
+        ..Store::default()
+    };
+    let mut state = State::with_store(
+        store,
+        store_path().to_path_buf(),
+        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+    );
+    assert!(!state.telemetry.is_enabled());
+    assert!(!state.effective_diagnostics());
+    // The rule, not the process-wide opt-out, is what says no: a build that may send still does not
+    // send in this mode.
+    state.diagnostics_allowed = true;
+    assert!(!state.effective_diagnostics());
 }

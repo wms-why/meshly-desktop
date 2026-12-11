@@ -67,6 +67,14 @@ accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
 
+# `meshly-core` is a git dependency, and this branch needs its unreleased connection-architecture
+# work. The patch points the two crates the engine names at the sibling checkout so the workspace
+# builds and tests against that commit. It is removed (and `rev` bumped) once meshly-core is
+# pushed; `cargo build` warns `Patch ... was not used` the day the rev catches up.
+[patch."https://github.com/wms-why/meshly-core.git"]
+meshly-core-client = { path = "../meshly-core/crates/client" }
+meshly-core-common = { path = "../meshly-core/crates/common" }
+
 # Line tables only: full debug info makes a wgpu/parley build balloon to tens of GB of
 # RAM (Rune's own note). Our crates keep file:line in backtraces; dependencies carry none.
 [profile.dev]

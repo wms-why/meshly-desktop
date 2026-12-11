@@ -44,5 +44,5 @@ fn a_panic_while_disabled_returns_promptly_and_sends_nothing() {
         server.requests().is_empty(),
         "an opted-out install sends nothing"
     );
-    assert!(telemetry.is_enabled() == false);
+    assert!(!telemetry.is_enabled());
 }

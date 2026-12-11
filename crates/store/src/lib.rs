@@ -65,9 +65,17 @@ pub mod keys {
     pub const LOCALE: &str = "locale";
     pub const THEME: &str = "theme";
     /// Added by this client: a runtime-overridable meshly-web origin.
+    ///
+    /// Superseded by [`CONNECTION`]'s `web_url_override`; a document that still has it is migrated
+    /// on load and the key is not written again.
     pub const WORKER_URL: &str = "worker-url";
+    /// The unified connection model: official (the default) or self-hosted, plus the overrides.
+    pub const CONNECTION: &str = "connection";
     /// Added by this client (M2): the self-hosted control plane's server NodeID. The group token
     /// that goes with it lives in the keychain, never here.
+    ///
+    /// Superseded by [`CONNECTION`]'s `self_hosted`; a document that still has a NodeID here is
+    /// migrated to `mode = "self_hosted"` on load.
     pub const CONTROL_PLANE: &str = "control-plane";
     /// Added by P7: joined group names and credential kinds. Secrets live in the keychain.
     pub const GROUPS: &str = "groups";
@@ -88,6 +96,7 @@ pub const ALL_KEYS: &[&str] = &[
     keys::STATIC_FOLDERS,
     keys::LOCALE,
     keys::THEME,
+    keys::CONNECTION,
     keys::WORKER_URL,
     keys::CONTROL_PLANE,
     keys::GROUPS,
@@ -331,11 +340,107 @@ fn yes() -> bool {
     true
 }
 
-/// The self-hosted control plane: a server NodeID in the document, a group token in the keychain.
+/// Which control plane this install talks to.
+///
+/// The two modes are one setting, not two features: the official plane needs no configuration at
+/// all (the engine discovers it), so "nothing configured" is [`ConnectionMode::Official`] rather
+/// than a missing value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode {
+    /// meshly's own control plane, resolved from the build's default discovery URL.
+    #[default]
+    Official,
+    /// A server this user runs. Nothing about the official deployment is contacted.
+    SelfHosted,
+}
+
+impl ConnectionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConnectionMode::Official => "official",
+            ConnectionMode::SelfHosted => "self_hosted",
+        }
+    }
+}
+
+/// A self-hosted control plane: where its discovery document lives, and/or its NodeID.
+///
+/// `url` alone means "discover the identity over HTTPS"; `node_id` alone means "dial this identity,
+/// no HTTP at all" (a server with no domain); both means discovery *and* a hard pin, which is the
+/// strictest combination meshly-core supports.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfHostedSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// A human-readable name from the invite code, for the Preferences card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl SelfHostedSettings {
+    /// Whether anything was configured at all.
+    pub fn is_empty(&self) -> bool {
+        self.url.is_none()
+            && self.node_id.is_none()
+            && self.addrs.is_empty()
+            && self.relay_url.is_none()
+    }
+}
+
+/// The unified connection model (`settings.json`'s `connection`).
+///
+/// It replaces the old `worker-url` key and `control-plane` table, which were two halves of the
+/// same decision and could contradict each other. The overrides are for a build that has to point
+/// somewhere else (staging, a mirror) while staying in official mode; they are not a third mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionSettings {
+    #[serde(default)]
+    pub mode: ConnectionMode,
+    /// Official mode: talk to this meshly-web origin instead of the build's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url_override: Option<String>,
+    /// Official mode: resolve the control plane from this URL instead of the default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url_override: Option<String>,
+    #[serde(default)]
+    pub self_hosted: SelfHostedSettings,
+}
+
+impl ConnectionSettings {
+    /// Whether the official deployment may be contacted at all. Self-hosted means zero official
+    /// traffic: no sign-in, no cookie, no device or group call.
+    pub fn uses_cloud(&self) -> bool {
+        self.mode == ConnectionMode::Official
+    }
+}
+
+/// The pre-`connection` self-hosted control plane: a server NodeID in the document, a group token
+/// in the keychain. Kept so an existing document still parses; [`Store::migrate_connection`] folds
+/// it into [`ConnectionSettings`] and stops writing it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlPlaneSettings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Written `server_node_id` by this client and `serverNodeId` by the Tauri one; both are read.
+    #[serde(
+        default,
+        alias = "serverNodeId",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub server_node_id: Option<String>,
+}
+
+impl ControlPlaneSettings {
+    pub fn is_empty(&self) -> bool {
+        self.server_node_id.is_none()
+    }
 }
 
 /// The document, in memory. Written as one atomic temp-file + rename.
@@ -346,7 +451,8 @@ pub struct Store {
     /// i18n locale id (`en`, `zh`); `None` follows the OS on first launch.
     #[serde(default, rename = "locale")]
     pub locale: Option<String>,
-    #[serde(default, rename = "worker-url")]
+    /// The legacy meshly-web override; `connection.web_url_override` supersedes it.
+    #[serde(default, rename = "worker-url", skip_serializing_if = "Option::is_none")]
     pub worker_url: Option<String>,
     /// Which consumer rows are on, keyed by [`service_key`].
     #[serde(default, rename = "enabled-services")]
@@ -357,8 +463,16 @@ pub struct Store {
     pub ssh: Vec<SshServer>,
     #[serde(default, rename = "static-folders")]
     pub statics: Vec<StaticFolder>,
-    #[serde(default, rename = "control-plane")]
+    /// The legacy self-hosted NodeID; `connection.self_hosted` supersedes it.
+    #[serde(
+        default,
+        rename = "control-plane",
+        skip_serializing_if = "ControlPlaneSettings::is_empty"
+    )]
     pub control: ControlPlaneSettings,
+    /// Which control plane this install talks to, and where its two origins point.
+    #[serde(default, rename = "connection")]
+    pub connection: ConnectionSettings,
     /// Joined node groups (P7); secrets live under `SecretScope::Group`.
     #[serde(default, rename = "groups")]
     pub groups: Vec<StoredGroup>,
@@ -393,6 +507,41 @@ impl Store {
     /// Whether diagnostics telemetry may be sent (defaults to `true`).
     pub fn diagnostics_enabled(&self) -> bool {
         self.diagnostics.unwrap_or(true)
+    }
+
+    /// Folds the pre-`connection` keys into [`Store::connection`].
+    ///
+    /// `control-plane.server_node_id` and `worker-url` were two spellings of one decision. A
+    /// non-empty NodeID means the document was self-hosted, and it becomes the pin; a non-empty
+    /// worker URL was the way to point at a non-default web origin, and it becomes the official
+    /// mode's `web_url_override`. Both legacy keys are cleared, so the next save writes the new
+    /// schema only and a later load cannot resurrect them.
+    ///
+    /// Returns whether anything was migrated. Idempotent: a document with no legacy keys is left
+    /// alone.
+    pub fn migrate_connection(&mut self) -> bool {
+        let node = self
+            .control
+            .server_node_id
+            .take()
+            .map(|node| node.trim().to_owned())
+            .filter(|node| !node.is_empty());
+        let worker = self
+            .worker_url
+            .take()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty());
+        if node.is_none() && worker.is_none() {
+            return false;
+        }
+        if let Some(node) = node {
+            self.connection.mode = ConnectionMode::SelfHosted;
+            self.connection.self_hosted.node_id = Some(node);
+        }
+        if let Some(url) = worker {
+            self.connection.web_url_override = Some(url);
+        }
+        true
     }
 
     /// The install id, generated on first use. A document written before this key existed gets
@@ -486,9 +635,22 @@ impl Store {
                 )));
             }
         };
+        // Whether the document already speaks the unified model decides whether the two
+        // pre-`connection` keys are still authoritative. Checked on the raw value: a `Store`
+        // parsed from a fresh default has an empty `connection` too, and migrating it then would
+        // be a no-op that hides the difference.
+        let has_connection = raw.get(keys::CONNECTION).is_some();
         let legacy = legacy_secrets(&raw);
         let mut store: Store = serde_json::from_value(raw)
             .map_err(|error| StoreError(format!("{}: {error}", path.display())))?;
+        if has_connection {
+            // The unified model is authoritative. A leftover legacy key would otherwise be
+            // re-written on every save and come back to life in a later migration.
+            store.control = ControlPlaneSettings::default();
+            store.worker_url = None;
+        } else {
+            store.migrate_connection();
+        }
         // Backwards compatible: a document from before the key existed gets its install id here,
         // and carries it from the next save on.
         store.ensure_install_id();
@@ -950,10 +1112,163 @@ pub fn is_valid_addr(raw: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A real 64-hex NodeID: `[1; 32]` as an iroh public key, so anything that parses it accepts it.
+    const SERVER_NODE: &str = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
+
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("meshly-store-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    // --- connection model -------------------------------------------------------------------
+
+    #[test]
+    fn a_fresh_document_is_official_with_every_override_unset() {
+        let dir = temp_dir("connection-default");
+        let store = Store::default();
+        assert_eq!(store.connection.mode, ConnectionMode::Official);
+        assert!(store.connection.uses_cloud());
+        assert_eq!(store.connection.web_url_override, None);
+        assert_eq!(store.connection.server_url_override, None);
+        assert!(store.connection.self_hosted.is_empty());
+
+        // Round trip through the file the way the app does it.
+        store.save_to(&dir.join("settings.json")).expect("save");
+        let (loaded, _) = Store::load_from(&dir.join("settings.json")).expect("load");
+        assert_eq!(loaded.connection, ConnectionSettings::default());
+        assert_eq!(loaded.connection.mode, ConnectionMode::Official);
+    }
+
+    #[test]
+    fn the_connection_block_round_trips_through_json() {
+        let dir = temp_dir("connection-round-trip");
+        let path = dir.join("settings.json");
+        let store = Store {
+            connection: ConnectionSettings {
+            mode: ConnectionMode::SelfHosted,
+            web_url_override: Some("https://staging.meshly.example".into()),
+            server_url_override: Some("https://control.staging.meshly.example".into()),
+            self_hosted: SelfHostedSettings {
+                url: Some("https://mesh.mycorp.com".into()),
+                node_id: Some(SERVER_NODE.into()),
+                addrs: vec!["203.0.113.7:11204".into()],
+                relay_url: Some("https://relay.mycorp.com".into()),
+                label: Some("Company Homelab".into()),
+            },
+            },
+            ..Store::default()
+        };
+        store.save_to(&path).expect("save");
+
+        let text = std::fs::read_to_string(&path).expect("read");
+        // The document spells the mode the way the contract's JSON does.
+        assert!(text.contains("\"mode\": \"self_hosted\""), "{text}");
+        assert!(text.contains("\"webUrlOverride\""), "{text}");
+
+        let (loaded, _) = Store::load_from(&path).expect("load");
+        assert_eq!(loaded.connection, store.connection);
+        assert!(!loaded.connection.uses_cloud());
+        assert_eq!(
+            loaded.connection.self_hosted.node_id.as_deref(),
+            Some(SERVER_NODE)
+        );
+    }
+
+    #[test]
+    fn a_pre_connection_document_migrates_its_control_plane() {
+        let dir = temp_dir("connection-migrate-control");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            format!(r#"{{"theme":"dark","control-plane":{{"serverNodeId":"{SERVER_NODE}"}}}}"#),
+        )
+        .expect("write");
+
+        let (store, _) = Store::load_from(&path).expect("load");
+        assert_eq!(store.theme, Theme::Dark);
+        assert_eq!(store.connection.mode, ConnectionMode::SelfHosted);
+        assert_eq!(
+            store.connection.self_hosted.node_id.as_deref(),
+            Some(SERVER_NODE)
+        );
+        assert!(store.connection.web_url_override.is_none());
+        // The legacy key is gone from the next write.
+        assert!(store.control.is_empty());
+        store.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("control-plane"), "{text}");
+        assert!(!text.contains("serverNodeId"), "{text}");
+    }
+
+    #[test]
+    fn a_pre_connection_document_migrates_its_worker_url() {
+        let dir = temp_dir("connection-migrate-worker");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"worker-url":"https://staging.meshly.example/"}"#,
+        )
+        .expect("write");
+
+        let (store, _) = Store::load_from(&path).expect("load");
+        assert_eq!(store.connection.mode, ConnectionMode::Official);
+        assert_eq!(
+            store.connection.web_url_override.as_deref(),
+            Some("https://staging.meshly.example/")
+        );
+        assert!(store.worker_url.is_none());
+
+        store.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("worker-url"), "{text}");
+        // The migrated value survives a second load, and is not migrated twice.
+        let (again, _) = Store::load_from(&path).expect("reload");
+        assert_eq!(again.connection, store.connection);
+    }
+
+    #[test]
+    fn an_old_document_with_both_keys_migrates_both_and_keeps_its_other_settings() {
+        let dir = temp_dir("connection-migrate-both");
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"theme":"light","locale":"zh","worker-url":"https://staging.meshly.example",
+                     "control-plane":{{"serverNodeId":"{SERVER_NODE}"}},
+                     "groups":[{{"name":"homelab","kind":"password"}}]}}"#
+            ),
+        )
+        .expect("write");
+
+        let (store, _) = Store::load_from(&path).expect("load");
+        assert_eq!(store.theme, Theme::Light);
+        assert_eq!(store.locale.as_deref(), Some("zh"));
+        assert_eq!(store.groups.len(), 1, "a joined group survives the migration");
+        assert_eq!(store.connection.mode, ConnectionMode::SelfHosted);
+        assert_eq!(
+            store.connection.web_url_override.as_deref(),
+            Some("https://staging.meshly.example")
+        );
+    }
+
+    #[test]
+    fn a_document_that_already_has_connection_is_not_migrated_again() {
+        let dir = temp_dir("connection-no-double-migration");
+        let path = dir.join("settings.json");
+        // A hand-edited document: the new key says official, a stale legacy key disagrees. The new
+        // key is authoritative; the legacy one is dropped without overriding it.
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"connection":{{"mode":"official"}},
+                     "control-plane":{{"serverNodeId":"{SERVER_NODE}"}}}}"#
+            ),
+        )
+        .expect("write");
+        let (store, _) = Store::load_from(&path).expect("load");
+        assert_eq!(store.connection.mode, ConnectionMode::Official);
+        assert!(store.control.is_empty());
     }
 
     #[test]
@@ -964,6 +1279,7 @@ mod tests {
         assert!(ALL_KEYS.contains(&"static-folders"));
         assert!(ALL_KEYS.contains(&"locale"));
         assert!(ALL_KEYS.contains(&"theme"));
+        assert!(ALL_KEYS.contains(&"connection"));
     }
 
     #[test]
@@ -1040,7 +1356,8 @@ mod tests {
             keepalive_secs: Some(15),
             enabled: true,
         });
-        store.control.server_node_id = Some("b".repeat(64));
+        store.connection.mode = ConnectionMode::SelfHosted;
+        store.connection.self_hosted.node_id = Some("b".repeat(64));
         // The app always has an install id by the time it writes (load or `with_store` makes one).
         store.ensure_install_id();
         store.save_to(&path).expect("save");
@@ -1051,7 +1368,7 @@ mod tests {
             "direct-connections",
             "ssh-servers",
             "static-folders",
-            "control-plane",
+            "connection",
         ] {
             assert!(
                 text.contains(key),

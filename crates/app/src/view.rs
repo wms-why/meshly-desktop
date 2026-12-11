@@ -27,7 +27,8 @@
 use std::time::Duration;
 
 use rune::{
-    Align, Color, Cx, El, FileDialogOptions, Icon, ScrollSpec, Tx, col, el, icon, row, text,
+    Align, Color, Cx, El, FileDialogOptions, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row,
+    text,
 };
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
@@ -35,17 +36,19 @@ use rune_kit::{
     TextInput,
 };
 
-use meshly_engine::{ConsumerPhase, ControlPhase, LogLevel, Phase, Transport};
+use meshly_engine::{
+    ConsumerPhase, ControlPhase, ImportedInvite, LogLevel, Phase, Transport,
+};
 use meshly_store::{GroupSecretKind, SecretScope, ServiceKind, Theme, secret_reference};
 use meshly_theme::{icons, tokens};
 use meshly_updater::{InstallBlockReason, UpdateInfo, UpdatePhase};
 
-use meshly_net::{Endpoint, EndpointError, Session, SignInPhase};
+use meshly_net::{EndpointError, Session, SignInPhase};
 
 use crate::i18n::{self, t, tf, tn};
 use crate::state::{
-    Candidate, LOG_CAPACITY, PairImage, PairState, RowSource, State, Tab, WorkerUrlState,
-    format_day, level_label,
+    Candidate, ImportKind, LOG_CAPACITY, PairImage, PairState, RowSource, State, Tab,
+    WorkerUrlState, format_day, level_label,
 };
 
 /// How long a copied secret stays on the clipboard before Rune clears it.
@@ -346,6 +349,9 @@ fn overview(s: &State, k: &Kit) -> El {
             )
             .key("overview-update"),
         );
+    }
+    if let Some(card) = tofu_card(s, k) {
+        sections.push(card);
     }
     sections.push(identity);
     sections.push(groups_card(s, k));
@@ -1529,7 +1535,7 @@ fn pair_body(s: &State, k: &Kit) -> El {
         .on_drop_text(|s: &mut State, text, _| s.import_pair_payload(text.trim().to_owned()))
 }
 
-/// What the pairing card last said, in the card rather than at the top of the page: a report is
+/// What the import card last said, in the card rather than at the top of the page: a report is
 /// about this one action, and an import that refreshed a row says more than "ok".
 fn pair_status(s: &State, k: &Kit) -> Option<El> {
     let line = |body: String, key: &str, color: Color| {
@@ -1559,28 +1565,89 @@ fn pair_status(s: &State, k: &Kit) -> Option<El> {
             tokens(k.dark).destructive,
         )),
         PairState::Added(edit) => {
+            // The first line says what the code configured; the rest explain what the user cannot
+            // see for themselves (an adopted server, a refused switch, a dsh host).
+            let first = match (edit.kind, edit.refreshed) {
+                (ImportKind::Server, _) => tf!(
+                    "services.pair.server_added",
+                    "name" => edit.name.clone()
+                ),
+                (ImportKind::Group, _) => tf!(
+                    "services.pair.group_added",
+                    "group" => edit.name.clone()
+                ),
+                (ImportKind::Service, true) => tf!(
+                    "services.pair.refreshed",
+                    "service" => edit.name.clone()
+                ),
+                (ImportKind::Service, false) => tf!(
+                    "services.pair.added",
+                    "service" => edit.name.clone()
+                ),
+            };
             let mut lines = vec![line(
-                if edit.refreshed {
-                    tf!("services.pair.refreshed", "service" => edit.service.clone())
+                first,
+                if edit.conflict {
+                    "pair-conflict"
                 } else {
-                    tf!("services.pair.added", "service" => edit.service.clone())
+                    "pair-added"
                 },
-                "pair-added",
-                tokens(k.dark).success,
+                if edit.conflict {
+                    tokens(k.dark).destructive
+                } else {
+                    tokens(k.dark).success
+                },
             )];
-            // Each of these explains something the user cannot see for themselves; the plain
-            // "added" case says only what happened.
-            if edit.adopted {
+            if edit.conflict {
+                // A refused switch is a question, not a failure: the code is held and the button
+                // below is what applies it.
+                let (current, incoming) = match s.pending_import.as_ref() {
+                    Some(invite) => (
+                        s.server_origin(),
+                        invite_server_label(invite),
+                    ),
+                    None => (s.server_origin(), edit.name.clone()),
+                };
+                lines.push(line(
+                    tf!(
+                        "services.pair.conflict.body",
+                        "current" => current,
+                        "incoming" => incoming
+                    ),
+                    "pair-conflict-body",
+                    faint,
+                ));
+                if s.pending_import.is_some() {
+                    lines.push(
+                        row()
+                            .key("pair-conflict-actions")
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                Button::new(t!("services.pair.conflict.switch"))
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut State| {
+                                        s.switch_to_pending_server();
+                                    })
+                                    .build(k)
+                                    .key("pair-conflict-switch"),
+                            )
+                            .child(
+                                Button::new(t!("services.pair.conflict.dismiss"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut State| s.dismiss_pending_import())
+                                    .build(k)
+                                    .key("pair-conflict-dismiss"),
+                            ),
+                    );
+                }
+            } else if edit.adopted {
                 lines.push(line(
                     t!("services.pair.adopted").to_owned(),
                     "pair-adopted",
-                    faint,
-                ));
-            }
-            if edit.mismatch {
-                lines.push(line(
-                    t!("services.pair.mismatch").to_owned(),
-                    "pair-mismatch",
                     faint,
                 ));
             }
@@ -1590,6 +1657,102 @@ fn pair_status(s: &State, k: &Kit) -> Option<El> {
             Some(col().key("pair-report").w_full().gap(2.0).children(lines))
         }
     }
+}
+
+/// What a held invite names, for the conflict sentence: its label, else its address.
+fn invite_server_label(invite: &ImportedInvite) -> String {
+    let server = match invite {
+        ImportedInvite::Server(server) => server,
+        ImportedInvite::Group(row) => &row.server,
+        ImportedInvite::Service(row) => &row.server,
+    };
+    server
+        .label
+        .clone()
+        .or_else(|| server.url.clone())
+        .unwrap_or_else(|| short_node(&server.node_id))
+}
+
+/// The TOFU warning, drawn at the top of Overview and Preferences.
+///
+/// A mismatch stops the engine, so this is the only place the user can act on it: both fingerprints
+/// in full (the whole question is "which 64 hex characters"), and one explicit button. "Not now"
+/// hides the card without changing anything — the next start reports it again.
+fn tofu_card(s: &State, k: &Kit) -> Option<El> {
+    let warning = s.tofu.as_ref()?;
+    let mut body = vec![
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(icon(&icons::KEY, 15.0).color(tokens(k.dark).destructive))
+            .child(
+                text(t!("tofu.title"))
+                    .font(meshly_theme::SECTION_TITLE)
+                    .color(k.c.text_base),
+            ),
+        text(tf!("tofu.body", "url" => warning.url.clone()))
+            .key("tofu-body")
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+        col()
+            .key("tofu-fingerprints")
+            .w_full()
+            .gap(2.0)
+            .child(
+                text(format!(
+                    "{}: {}",
+                    t!("tofu.cached"),
+                    warning.cached
+                ))
+                .key("tofu-cached")
+                .font(k.ty.mono)
+                .color(k.c.text_base),
+            )
+            .child(
+                text(format!(
+                    "{}: {}",
+                    t!("tofu.candidate"),
+                    warning.candidate
+                ))
+                .key("tofu-candidate")
+                .font(k.ty.mono)
+                .color(k.c.text_base),
+            ),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(t!("tofu.trust"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.trust_server())
+                    .build(k)
+                    .key("tofu-trust"),
+            )
+            .child(
+                Button::new(t!("tofu.dismiss"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.dismiss_tofu_warning())
+                    .build(k)
+                    .key("tofu-dismiss"),
+            ),
+    ];
+    if let Some(message) = s.engine.trust_error() {
+        body.push(
+            text(tf!("tofu.refused", "reason" => message.to_owned()))
+                .key("tofu-refused")
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    Some(surface(body, k).key("tofu-card"))
 }
 
 /// The merged consume list: one row per service key, its switch, and the live status the engine
@@ -1880,6 +2043,28 @@ fn muted(body: &str, k: &Kit) -> El {
 
 fn devices(s: &State, k: &Kit) -> El {
     let mut body = vec![page_intro(t!("devices.subtitle"), k)];
+    if !s.store.connection.uses_cloud() {
+        // The shell is never gated, so this page still draws — and it says why it has nothing to
+        // list rather than showing an empty account nobody can sign in to.
+        body.push(
+            surface(
+                vec![
+                    text(t!("devices.self_hosted.title"))
+                        .font(meshly_theme::SECTION_TITLE)
+                        .color(k.c.text_base),
+                    text(t!("devices.self_hosted.body"))
+                        .key("devices-self-hosted")
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ],
+                k,
+            )
+            .key("devices-self-hosted-card"),
+        );
+        return page(Tab::Devices, body);
+    }
     if s.session().signed_in() {
         body.push(register_surface(s, k));
         body.push(device_list(s, k));
@@ -2382,171 +2567,26 @@ fn preferences(s: &State, k: &Kit) -> El {
 
     let about = surface(about_section(s, k), k).key("preferences-about");
 
-    let connection = surface(
-        vec![
-            text(t!("preferences.worker.title"))
-                .font(meshly_theme::SECTION_TITLE)
-                .color(k.c.text_base),
-            text(t!("preferences.worker.help"))
-                .font(k.ty.caption())
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.forms.worker_url)
-                        .label(t!("preferences.worker.label"))
-                        .placeholder(Endpoint::default().normalized().to_owned())
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.forms.worker_url)
-                        .build(k)
-                        .key("worker-url")
-                        .grow(1.0),
-                )
-                .child(
-                    Button::new(t!("preferences.worker.save"))
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut State| {
-                            s.save_worker_url();
-                        })
-                        .build(k)
-                        .key("worker-save"),
-                )
-                .child(
-                    Button::new(t!("preferences.worker.reset"))
-                        .variant(ButtonVariant::Ghost)
-                        .disabled(s.store.worker_url.is_none())
-                        .on_press(|s: &mut State| s.reset_worker_url())
-                        .build(k)
-                        .key("worker-reset"),
-                ),
-            row().w_full().gap(12.0).center_y().child(
-                text(match &s.worker {
-                    WorkerUrlState::Quiet => tf!(
-                        "preferences.worker.in_effect",
-                        "url" => s.worker_origin()
-                    ),
-                    WorkerUrlState::Saved => {
-                        tf!("preferences.worker.saved", "url" => s.worker_origin())
-                    }
-                    WorkerUrlState::Reset => {
-                        tf!("preferences.worker.reset_done", "url" => s.worker_origin())
-                    }
-                    WorkerUrlState::Invalid(error) => {
-                        // Two sentences, one line: what happened, then why.
-                        let reason = i18n::Key::named(i18n::KEYS, endpoint_error_key(*error));
-                        format!(
-                            "{} {}",
-                            t!("preferences.worker.invalid"),
-                            i18n::text(reason)
-                        )
-                    }
-                })
-                .key("worker-state")
-                .font(k.ty.caption())
-                .color(match &s.worker {
-                    WorkerUrlState::Invalid(_) => k.c.danger.fg,
-                    _ => k.c.text_muted,
-                })
-                .wrap()
-                .w_full(),
-            ),
-        ],
-        k,
-    )
-    .key("preferences-connection");
-
-    let control = surface(
-        vec![
-            text(t!("preferences.control.title"))
-                .font(meshly_theme::SECTION_TITLE)
-                .color(k.c.text_base),
-            text(t!("preferences.control.help"))
-                .font(k.ty.caption())
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.forms.control_node)
-                        .label(t!("preferences.control.node"))
-                        .placeholder(t!("preferences.control.node"))
-                        .width(None)
-                        .on_edit(|s: &mut State| &mut s.forms.control_node)
-                        .build(k)
-                        .key("control-node")
-                        .grow(1.0),
-                )
-                .child(
-                    TextInput::new(&s.forms.control_token)
-                        .label(t!("preferences.control.token"))
-                        .placeholder(t!("preferences.control.token"))
-                        .secure()
-                        .width(Some(200.0))
-                        .on_edit(|s: &mut State| &mut s.forms.control_token)
-                        .build(k)
-                        .key("control-token"),
-                ),
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    Button::new(t!("preferences.control.save"))
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut State| {
-                            s.save_control_plane();
-                        })
-                        .build(k)
-                        .key("control-save"),
-                )
-                .child(
-                    Button::new(t!("preferences.control.clear"))
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut State| s.clear_control_plane())
-                        .build(k)
-                        .key("control-clear"),
-                )
-                .child(el().grow(1.0).a11y_hidden())
-                .child(
-                    text(if s.control_plane().is_some() {
-                        t!("preferences.control.state.configured")
-                    } else {
-                        t!("preferences.control.state.empty")
-                    })
-                    .key("control-state")
-                    .font(k.ty.caption())
-                    .color(k.c.text_muted),
-                ),
-        ],
-        k,
-    )
-    .key("preferences-control");
-
+    let connection = connection_surface(s, k);
     let groups = joined_groups_surface(s, k);
     let logs = surface(log_pane(s, k), k).key("preferences-logs");
 
-    page(
-        Tab::Preferences,
-        vec![
-            page_intro(t!("preferences.subtitle"), k),
-            appearance,
-            connection,
-            system,
-            account,
-            control,
-            groups,
-            logs,
-            about,
-        ],
-    )
+    let mut sections = vec![page_intro(t!("preferences.subtitle"), k)];
+    if let Some(card) = tofu_card(s, k) {
+        sections.push(card);
+    }
+    sections.extend([
+        appearance,
+        connection,
+        system,
+        account,
+        groups,
+        logs,
+        about,
+    ]);
+    page(Tab::Preferences, sections)
 }
+
 
 /// The log section: the header, the last lines the engine logged, and what to do with them.
 ///
@@ -2694,6 +2734,20 @@ fn about_section(s: &State, k: &Kit) -> Vec<El> {
             diagnostics_switch,
             k,
         ),
+    ];
+    // A switch that deliberately does nothing needs a sentence: in self-hosted mode the row records
+    // the preference without enabling anything.
+    if !s.store.connection.uses_cloud() {
+        out.push(
+            text(t!("preferences.diagnostics.self_hosted"))
+                .key("diagnostics-self-hosted")
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    }
+    out.extend([
         text(update_status_line(s))
             .key("update-status")
             .font(k.ty.caption())
@@ -2704,7 +2758,7 @@ fn about_section(s: &State, k: &Kit) -> Vec<El> {
             })
             .wrap()
             .w_full(),
-    ];
+    ]);
 
     if let Some(info) = s.updater.available() {
         if !info.notes.is_empty() {
@@ -3094,4 +3148,341 @@ fn about_row(name: &str, value: &str, k: &Kit) -> El {
                 .color(k.c.text_base)
                 .truncate_middle(),
         )
+}
+
+/// One labelled text field of the Connection card, and the key a test clicks it by.
+fn field_row(
+    field: &TextEdit,
+    label: &str,
+    placeholder: Option<String>,
+    secure: bool,
+    k: &Kit,
+    key: &'static str,
+    edit: fn(&mut State) -> &mut TextEdit,
+) -> El {
+    let mut input = TextInput::new(field).label(label).width(None).on_edit(edit);
+    if let Some(placeholder) = placeholder {
+        input = input.placeholder(placeholder);
+    }
+    if secure {
+        input = input.secure();
+    }
+    // A caption above the field, not only the kit's floating label: an empty advanced field would
+    // otherwise read as a blank row with no name until it is focused.
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(label.to_owned())
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+        )
+        .child(row().w_full().child(input.build(k).key(key).grow(1.0)))
+}
+
+/// The Connection card: one setting with two modes, and only the fields the mode actually uses.
+///
+/// Official is the default and needs nothing typed — the status line names the control plane and
+/// what meshly-core resolved it to. Self-hosted names the user's own server, and the card says
+/// plainly that the account service is off, because that is a promise the app keeps (see
+/// `Client::set_enabled`).
+fn connection_surface(s: &State, k: &Kit) -> El {
+    let official = s.connection_mode() == meshly_store::ConnectionMode::Official;
+    let mode_control = SegmentedControl::new(
+        &[
+            t!("preferences.connection.mode.official"),
+            t!("preferences.connection.mode.self_hosted"),
+        ],
+        Some(if official { 0 } else { 1 }),
+    )
+    .label(t!("preferences.connection.mode.label"))
+    .width(Some(220.0))
+    .on_pick(|s: &mut State, index: usize, _: &mut Tx| {
+        let mode = if index == 0 {
+            meshly_store::ConnectionMode::Official
+        } else {
+            meshly_store::ConnectionMode::SelfHosted
+        };
+        s.set_connection_mode(mode);
+    })
+    .build(k)
+    .key("connection-mode");
+
+    let status = s.connection();
+    let state_word = if !status.is_resolved() {
+        t!("preferences.connection.state.pending").to_owned()
+    } else {
+        let source = match status.source.as_str() {
+            "live" => t!("preferences.connection.source.live").to_owned(),
+            "cached" => t!("preferences.connection.source.cached").to_owned(),
+            _ => t!("preferences.connection.source.static").to_owned(),
+        };
+        let trust = match status.trust.as_str() {
+            "pinned_by_config" => t!("preferences.connection.trust.pinned_by_config").to_owned(),
+            "verified_signature" => {
+                t!("preferences.connection.trust.verified_signature").to_owned()
+            }
+            "tofu_first_use" => t!("preferences.connection.trust.tofu_first_use").to_owned(),
+            "tofu_matched" => t!("preferences.connection.trust.tofu_matched").to_owned(),
+            _ => String::new(),
+        };
+        if trust.is_empty() {
+            source
+        } else {
+            format!("{source} · {trust}")
+        }
+    };
+    let mode_word = if official {
+        t!("preferences.connection.mode.official")
+    } else {
+        t!("preferences.connection.mode.self_hosted")
+    };
+
+    let mut body = vec![
+        text(t!("preferences.connection.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        text(t!("preferences.connection.help"))
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+        setting_row(
+            t!("preferences.connection.mode.label"),
+            &tf!(
+                "preferences.connection.state",
+                "mode" => mode_word.to_owned(),
+                "state" => state_word
+            ),
+            mode_control,
+            k,
+        ),
+    ];
+    // What the engine resolved, in meshly-core's own words: the identity when there is one, else
+    // the address it is resolving from.
+    let line = status
+        .node_id
+        .clone()
+        .or_else(|| status.url.clone())
+        .unwrap_or_else(|| s.server_origin());
+    body.push(
+        text(line)
+            .key("connection-effective")
+            .font(k.ty.mono)
+            .color(k.c.text_faint)
+            .wrap()
+            .w_full(),
+    );
+
+    if official {
+        body.push(
+            text(t!("preferences.connection.official.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+        body.push(
+            text(t!("preferences.connection.advanced.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+        body.push(field_row(
+            &s.forms.connection_web,
+            t!("preferences.worker.label"),
+            Some(s.web_origin()),
+            false,
+            k,
+            "connection-web",
+            |s: &mut State| &mut s.forms.connection_web,
+        ));
+        body.push(field_row(
+            &s.forms.connection_server_url,
+            t!("preferences.connection.server_url.label"),
+            Some(meshly_engine::default_server_url()),
+            false,
+            k,
+            "connection-server-url",
+            |s: &mut State| &mut s.forms.connection_server_url,
+        ));
+    } else {
+        body.push(
+            text(t!("preferences.connection.self_hosted.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+        body.push(
+            text(t!("preferences.connection.cloud_off"))
+                .key("connection-cloud-off")
+                .font(k.ty.caption())
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full(),
+        );
+        // The fastest way in: the code an operator hands out carries the server *and* the group or
+        // service, so one paste is the whole setup. The Services page has the same importer with
+        // its picture picker; here it is the paste-and-go path.
+        body.push(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    TextInput::new(&s.forms.pair_payload)
+                        .label(t!("services.pair.payload"))
+                        .placeholder(t!("services.pair.payload"))
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.forms.pair_payload)
+                        .build(k)
+                        .key("connection-pair-payload")
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new(t!("services.pair.import"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut State| s.import_pair_text())
+                        .build(k)
+                        .key("connection-pair-import"),
+                ),
+        );
+        if let Some(status) = pair_status(s, k) {
+            body.push(status);
+        }
+        body.push(field_row(
+            &s.forms.connection_url,
+            t!("preferences.connection.url.label"),
+            Some("https://mesh.mycorp.com".to_owned()),
+            false,
+            k,
+            "connection-url",
+            |s: &mut State| &mut s.forms.connection_url,
+        ));
+        body.push(field_row(
+            &s.forms.connection_node,
+            t!("preferences.connection.node.label"),
+            None,
+            false,
+            k,
+            "connection-node",
+            |s: &mut State| &mut s.forms.connection_node,
+        ));
+        body.push(field_row(
+            &s.forms.connection_addrs,
+            t!("preferences.connection.addrs.label"),
+            Some("203.0.113.7:11204".to_owned()),
+            false,
+            k,
+            "connection-addrs",
+            |s: &mut State| &mut s.forms.connection_addrs,
+        ));
+        body.push(
+            text(t!("preferences.connection.addrs.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+        body.push(field_row(
+            &s.forms.connection_relay,
+            t!("preferences.connection.relay.label"),
+            Some("https://relay.mycorp.com".to_owned()),
+            false,
+            k,
+            "connection-relay",
+            |s: &mut State| &mut s.forms.connection_relay,
+        ));
+        body.push(field_row(
+            &s.forms.legacy_token,
+            t!("preferences.connection.legacy_token.label"),
+            None,
+            true,
+            k,
+            "connection-legacy-token",
+            |s: &mut State| &mut s.forms.legacy_token,
+        ));
+        body.push(
+            text(t!("preferences.connection.legacy_token.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    body.push(
+        row()
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .child(
+                Button::new(t!("preferences.connection.save"))
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut State| {
+                        s.save_connection();
+                    })
+                    .build(k)
+                    .key("connection-save"),
+            )
+            .child(
+                Button::new(t!("preferences.connection.reset"))
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(
+                        official
+                            && s.store.connection.web_url_override.is_none()
+                            && s.store.connection.server_url_override.is_none(),
+                    )
+                    .on_press(|s: &mut State| s.clear_connection())
+                    .build(k)
+                    .key("connection-reset"),
+            )
+            .child(el().grow(1.0).a11y_hidden())
+            .child(
+                text(match &s.worker {
+                    WorkerUrlState::Quiet => {
+                        tf!("preferences.worker.in_effect", "url" => s.server_origin())
+                    }
+                    WorkerUrlState::Saved => {
+                        tf!("preferences.worker.saved", "url" => s.server_origin())
+                    }
+                    WorkerUrlState::Reset => {
+                        tf!("preferences.worker.reset_done", "url" => s.server_origin())
+                    }
+                    WorkerUrlState::Invalid(error) => {
+                        let reason = i18n::Key::named(i18n::KEYS, endpoint_error_key(*error));
+                        format!(
+                            "{} {}",
+                            t!("preferences.worker.invalid"),
+                            i18n::text(reason)
+                        )
+                    }
+                })
+                .key("connection-state")
+                .font(k.ty.caption())
+                .color(match &s.worker {
+                    WorkerUrlState::Invalid(_) => k.c.danger.fg,
+                    _ => k.c.text_muted,
+                })
+                .wrap()
+                .w_full(),
+            ),
+    );
+    if let Some(notice) = s.notice.as_deref() {
+        body.push(
+            text(notice.to_owned())
+                .key("connection-error")
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    surface(body, k)
+        .key("preferences-connection")
+        // A dragged code lands here too: the field, the importer and the card are one path.
+        .on_drop_text(|s: &mut State, text, _| s.import_pair_payload(text.trim().to_owned()))
 }

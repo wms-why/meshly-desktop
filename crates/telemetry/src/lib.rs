@@ -2,7 +2,7 @@
 //!
 //! **One thread, no session, no identifiers.** A [`Telemetry`] handle is held by `State`; it owns
 //! a [`rune::task::serve`] worker (`meshly-telemetry`) with its own tokio runtime and a **separate,
-//! cookieless** `reqwest::Client` — diagnostics never carry the meshly.link session that
+//! cookieless** `reqwest::Client` — diagnostics never carry the account session that
 //! `meshly-net`'s jar holds. Nothing in this crate ever blocks or awaits on a frame thread.
 //!
 //! # What is collected
@@ -68,8 +68,12 @@ use crate::kinds::{ErrorCode, ErrorSrc, Timing, Via};
 pub use panic_hook::install_panic_hook;
 pub use wire::AppInfo;
 
-/// Default ingest origin. Overridable for tests (and only for tests).
-pub const DEFAULT_BASE_URL: &str = "https://meshly.link";
+/// Default ingest origin, and the same provisional domain `meshly-net` falls back to.
+///
+/// The app never relies on this: it points the worker at the origin it actually talks to
+/// (`Telemetry::set_base_url`). The constant exists so the crate is usable on its own in a test and
+/// so the two crates cannot drift to different defaults.
+pub const DEFAULT_BASE_URL: &str = "https://meshly.mysoul.fun";
 
 /// The environment variable that turns diagnostics off at startup.
 pub const OPT_OUT_ENV: &str = "MESHLY_DIAGNOSTICS";
@@ -245,8 +249,8 @@ impl Telemetry {
     }
 
     /// Points a *running* worker at another origin: the app calls this when the Preferences
-    /// Worker URL changes, so diagnostics follow the same meshly-web the rest of the app talks to
-    /// instead of always posting to `meshly.link`. The next flush uses it; a custom origin with no
+    /// connection changes, so diagnostics follow the same meshly-web the rest of the app talks to
+    /// instead of the build's default. The next flush uses it; a custom origin with no
     /// `/api/telemetry` answers 404 and the batch is dropped, silently.
     pub fn set_base_url(&mut self, base_url: impl Into<String>) {
         let base_url = base_url.into();

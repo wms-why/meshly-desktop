@@ -15,6 +15,25 @@ use serde_json::Value;
 
 use common::{FakeIngest, app, options, telemetry};
 
+/// The crate's own default origin is the provisional domain, and the app points the worker
+/// somewhere explicit anyway. A build that shipped the retired `meshly.link` literal would post to a
+/// host that no longer serves ingest, and nothing else in this tree would notice.
+#[test]
+fn the_default_ingest_origin_is_the_provisional_domain() {
+    assert_eq!(
+        meshly_telemetry::DEFAULT_BASE_URL,
+        "https://meshly.mysoul.fun"
+    );
+    let telemetry = Telemetry::from_env(app());
+    assert_eq!(telemetry.base_url(), meshly_telemetry::DEFAULT_BASE_URL);
+    assert_ne!(telemetry.base_url(), "https://meshly.link");
+
+    // And an explicit origin still wins, which is what the app always hands over.
+    let server = FakeIngest::start();
+    let telemetry = Telemetry::new(app(), options(&server));
+    assert_eq!(telemetry.base_url(), server.base_url);
+}
+
 #[test]
 fn the_envelope_carries_the_five_fields_and_a_session_event() {
     let server = FakeIngest::start();

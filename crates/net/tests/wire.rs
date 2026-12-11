@@ -73,6 +73,47 @@ fn sign_in_lands_the_session_cookie_and_the_lists() {
 }
 
 #[test]
+fn a_self_hosted_client_sends_no_request_at_all() {
+    let fake = Fake::start();
+    let mut client = Client::new(Endpoint::new(fake.base()));
+    // What a launch in self-hosted mode does before anything else.
+    client.set_enabled(false);
+    client.refresh();
+    client.sign_in();
+    client.restore_cookie(SESSION);
+    client.register("macbook", NODE_ID);
+    client.mint_token(NODE_ID);
+    client.sign_out();
+    // Give a request every chance to appear before concluding there was none: the thread, if one
+    // had been created at all, would have answered by now.
+    for _ in 0..50 {
+        client.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        fake.requests().is_empty(),
+        "self-hosted mode made {} official request(s): {:?}",
+        fake.requests().len(),
+        fake.requests().iter().map(|r| r.path.clone()).collect::<Vec<_>>()
+    );
+    assert!(client.session().account().is_none());
+    assert!(client.devices().is_empty());
+
+    // Switching back to official is what makes the first request happen, and only then.
+    client.set_enabled(true);
+    client.refresh();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while fake.requests().is_empty() {
+        client.poll();
+        assert!(
+            Instant::now() < deadline,
+            "official mode never probed the session"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn sign_out_drops_the_cookie_and_the_rows() {
     let fake = Fake::start();
     let mut client = signed_in_client(&fake, "good");
