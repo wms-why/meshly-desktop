@@ -87,6 +87,9 @@ pub(crate) struct Worker {
     shared: Shared,
     runtime: Option<Runtime>,
     endpoint: Endpoint,
+    /// Whether official traffic is allowed. `false` in self-hosted mode: every command below is
+    /// dropped before it can build a URL, so a disabled thread sends nothing at all.
+    enabled: bool,
     jar: Arc<reqwest::cookie::Jar>,
     http: reqwest::Client,
     opener: Opener,
@@ -112,6 +115,7 @@ impl Worker {
             },
             runtime: None,
             endpoint,
+            enabled: true,
             jar,
             http,
             opener,
@@ -120,6 +124,15 @@ impl Worker {
     }
 
     pub(crate) fn handle(&mut self, command: Command) {
+        // The switch is always obeyed; everything else is a request to the official deployment and
+        // is refused while it is off. This is the last line of defence behind `Client`'s own guard:
+        // a command queued before the switch was flipped must not slip through after it.
+        if let Command::SetEnabled(enabled) = command {
+            return self.set_enabled(enabled);
+        }
+        if !self.enabled {
+            return;
+        }
         match command {
             Command::SetEndpoint(endpoint) => {
                 self.endpoint = endpoint;
@@ -147,7 +160,35 @@ impl Worker {
             Command::Refresh => self.refresh(),
             Command::Register { name, node_id } => self.register(&name, &node_id),
             Command::MintToken { node_id } => self.mint_token(&node_id),
+            // Handled above, before the enabled check: unreachable here, and refused explicitly
+            // rather than silently so the compiler keeps this match exhaustive.
+            Command::SetEnabled(_) => {}
         }
+    }
+
+    /// Turns official traffic off (self-hosted) or back on.
+    ///
+    /// Off cancels a handoff, forgets the login URL and the cookie jar, and reports the empty state
+    /// in full: nothing that came from the account may stay on screen, and nothing may be sent for
+    /// it later. On changes nothing by itself — the app follows with the restore-or-probe it would
+    /// have done at launch, so there is exactly one code path that starts a session.
+    fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if enabled {
+            return;
+        }
+        self.abort_handoff();
+        self.shared.set_login_url(None);
+        self.forget_jar();
+        self.shared.emit(Event::SignIn(SignInPhase::Idle));
+        self.shared.emit(Event::Session(Session::SignedOut));
+        self.shared.emit_cookie(None);
+        self.shared.emit(Event::Services(Vec::new()));
+        self.shared.emit(Event::Devices(Vec::new()));
+        self.shared.emit(Event::Groups(Vec::new()));
     }
 
     // --- Refresh ------------------------------------------------------------------------------

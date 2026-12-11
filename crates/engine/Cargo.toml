@@ -13,15 +13,20 @@ description = "Runs meshly-core in process and exposes it to the desktop UI as t
 # `cargo build && cargo test` afterwards.
 [dependencies]
 # Default features are off: the engine embeds the client *library*, so it must not drag in the
-# CLI's `clap`/`tracing-subscriber`/`reqwest` stack or the `update`/`license`/`server-config`
-# planes of `common`. Only `pair-image` is kept — the pairing codec renders and scans QR images.
-meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "8409259cf1c0d58de04e3dc1985f8d77338c0a83", default-features = false, features = ["pair-image"] }
+# CLI's `clap`/`tracing-subscriber`/`update`/`license`/`server-config` planes. `pair-image`
+# renders and scans QR codes, and `discovery` is what resolves the control plane from a URL —
+# the official default included — so the engine starts with no NodeID typed in.
+meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "8409259cf1c0d58de04e3dc1985f8d77338c0a83", default-features = false, features = ["pair-image", "discovery"] }
 meshly-core-common = { git = "https://github.com/wms-why/meshly-core", rev = "8409259cf1c0d58de04e3dc1985f8d77338c0a83", default-features = false }
 # `rune::task::serve` (the long-lived engine thread) and `rune::Waker` (the frame wake-up).
 rune = { workspace = true }
 # The engine's own runtime: `meshly_core_client::run` runs on the caller's tokio, and never on the
 # frame thread. Version/features are unified with meshly-core's own tokio.
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time"] }
+# Downcasting the error `run` returns keeps its type: a `DiscoveryError::TofuMismatch` is the
+# one startup failure the UI has to turn into a decision rather than a sentence. Same major as
+# meshly-core's own anyhow, so the graph gains no second copy.
+anyhow = "1"
 # The log pane: meshly-core's libraries log through `tracing`, and in process there is no stderr to
 # read, so the engine installs the subscriber and forwards every line as an event. Same versions as
 # meshly-core's own binaries, so the graph gains no second copy.

@@ -17,6 +17,11 @@
 //! them unless the `tooling` feature is enabled, which is Rune's own rule.
 
 #![forbid(unsafe_code)]
+// `ld` says the object file is large enough that exception-handling offsets no longer fit its
+// compact unwind table. The engine now embeds meshly-core's discovery client (an HTTPS stack) so
+// the control plane can be resolved from a URL, and that is where the size comes from. It is a
+// quality-of-implementation note from the linker, not a defect in this crate.
+#![allow(linker_messages)]
 
 mod i18n;
 mod state;

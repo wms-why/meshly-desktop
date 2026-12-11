@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meshly_engine::{
-    ConsumeRow, ConsumerPhase, ControlPhase, ControlPlane, Engine, EngineConfig, ExposeRow,
+    ConsumeRow, ConsumerPhase, ControlPhase, Engine, EngineConfig, ExposeRow, ServerTarget,
     Services, Transport,
 };
 
@@ -169,10 +169,14 @@ enum Stream {
     Err(std::process::ChildStderr),
 }
 
-fn control(server_node_id: &str) -> ControlPlane {
-    ControlPlane {
-        server_node_id: server_node_id.to_owned(),
-        group_token: GROUP_TOKEN.to_owned(),
+/// The control plane a live server names: identity-only self-hosted, plus the legacy group token
+/// every client in this test's group shares.
+fn server(server_node_id: &str) -> ServerTarget {
+    ServerTarget::SelfHosted {
+        url: None,
+        node_id: Some(server_node_id.to_owned()),
+        addrs: Vec::new(),
+        relay_url: None,
     }
 }
 
@@ -208,7 +212,9 @@ fn a_consumer_reaches_live_over_a_direct_path_and_its_port_accepts_a_connection(
     let mut provider = Engine::new();
     provider.configure(EngineConfig {
         identity_path: Some(dir.join("provider.key")),
-        control: Some(control(&server_node_id)),
+        server: server(&server_node_id),
+        group_token: Some(GROUP_TOKEN.to_owned()),
+        offline: false,
         groups: Vec::new(),
         auth_token: None,
         services: Services {
@@ -229,7 +235,9 @@ fn a_consumer_reaches_live_over_a_direct_path_and_its_port_accepts_a_connection(
     let mut consumer = Engine::new();
     consumer.configure(EngineConfig {
         identity_path: Some(dir.join("consumer.key")),
-        control: Some(control(&server_node_id)),
+        server: server(&server_node_id),
+        group_token: Some(GROUP_TOKEN.to_owned()),
+        offline: false,
         groups: Vec::new(),
         auth_token: None,
         services: Services {
