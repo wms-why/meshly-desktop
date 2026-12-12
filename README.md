@@ -39,18 +39,21 @@ never reads a key file, opens a socket or awaits anything.
   the key itself and never formats a NodeID of its own.
 * **Start / Stop** is the button in the identity card. Starting loads the identity and reports it;
   stopping joins the engine thread, which returns only after every task it spawned and its endpoint
-  are gone. Launch does not start the engine by itself: with no control plane there is nothing to
-  join yet, and `cargo test` must not read the developer's own key. Signing in (M4) is an account,
-  not a control plane, so it does not start the engine either: Apply & Start and the identity card
-  are the two ways in.
-* **The control plane** is a server NodeID plus a group token. M2 supplies one from
-  **Preferences → Self-hosted control plane**: the NodeID goes into the settings document, the
-  group token into the system keychain. With none configured the engine loads the identity and
-  dials nothing, and the control line honestly reads "Control plane: not configured yet".
-  `EngineConfig::control` runs the full `meshly_core_client::run` loop in process when it is set.
-  A meshly.link session is **not** a control plane: it grants devices and services, not a server
-  NodeID to dial. So this section (or a pairing code) is the only source, and M5 restyles it rather
-  than replacing it.
+  are gone. Launch does not start the engine by itself: starting is always a deliberate act, and
+  `cargo test` must not read the developer's own key. Signing in (M4) is an account, not a control
+  plane, so it does not start the engine either: Apply & Start and the identity card are the two
+  ways in.
+* **The control plane** is one setting with two modes (`settings.json` → `connection`).
+  *Official* is the default and needs nothing typed: `meshly-core` resolves the control plane from
+  its own default discovery URL and pins what it finds, so a fresh install joins the mesh with no
+  NodeID anywhere in the UI. *Self-hosted* names a server the user runs — a discovery URL, a
+  NodeID, or both — from **Preferences → Connection** or from an imported `meshly2.` code. The
+  engine turns either into a typed `ServerTarget` (official becomes *no* `[server]` table at all)
+  and runs the full `meshly_core_client::run` loop in process; `EngineStatus::connection` reports
+  meshly-core's own `mode` / `source` / `trust` words unchanged. A web session is **not** a control
+  plane: it grants devices and services, not a server to dial. When a self-hosted server's identity
+  changes, the engine stops with `EngineEvent::TofuMismatch` and only **Trust and reconnect**
+  (`Command::TrustServer`) moves the pin.
 
 Status plumbing (control state, per-consumer phase / transport / bound port) is in `State` end to
 end, and the Services rows draw it from the engine's snapshots — no polling anywhere.
@@ -102,9 +105,15 @@ press Paste — and all four go to the same decoder.
 
 ## The account (M4)
 
-`crates/net` is the client for meshly-web (`meshly.link`) and the only place a socket to it is
-opened. It owns a `rune::task::serve` thread with its own tokio runtime, one `reqwest::Client` and
-one cookie jar; the UI sends `Command`s and drains `Event`s in `poll`, exactly like the engine.
+`crates/net` is the client for meshly-web and, with `crates/telemetry`, the only place a socket to
+it is opened. The origin comes from `meshly_net::defaults` (`FALLBACK_WEB_URL`, moved by
+`MESHLY_DEFAULT_WEB_URL` / `VITE_MESHLY_WEB_URL` at build time and by `connection.webUrlOverride`
+per install) — no view, fixture or document carries a domain. It owns a `rune::task::serve` thread
+with its own tokio runtime, one `reqwest::Client` and one cookie jar; the UI sends `Command`s and
+drains `Event`s in `poll`, exactly like the engine. In **self-hosted** mode
+`Command::SetEnabled(false)` stops it outright — zero requests to the official deployment, asserted
+by `crates/net/tests/wire.rs` — and `State::effective_diagnostics()` silences telemetry in the same
+frame.
 
 * **Sign-in is a browser round-trip.** `Command::SignIn` binds `127.0.0.1:0`, opens
   `{base}/login?client=meshly-client&callback_port={port}` in the system browser, and waits up to 60
@@ -148,13 +157,19 @@ thread:
 | `direct-connections` | direct rows: `id`, `service`, `kind`, `targetNodeId`, `localBind`, `user`, `keepaliveSecs`, `createdAt` |
 | `ssh-servers` | published SSH rows: `name`, `local_addr`, `user`, `keepalive_secs`, `enabled` |
 | `static-folders` | published folders: `name`, `root_dir`, `allow_directory_listing` |
-| `control-plane` | the self-hosted control plane's `server_node_id` (additive; the group token is in the keychain) |
-| `locale`, `theme`, `worker-url` | as before |
+| `connection` | the connection model: `mode` (`official` / `self_hosted`), the official-mode `webUrlOverride` / `serverUrlOverride`, and `selfHosted` (`url` / `nodeId` / `addrs` / `relayUrl` / `label`) |
+| `locale`, `theme` | as before |
+
+The pre-`connection` `control-plane` table and `worker-url` key are read once by
+`Store::migrate_connection` (a document that had a `server_node_id` becomes `self_hosted`; a
+`worker-url` becomes the official web override) and are never written again. Group credentials —
+a `[[join]]` password, or the legacy single group token — are keychain secrets, not document
+fields.
 
 Secrets are **not** in the document. They are filed in the OS keychain under the service name
 `meshly-desktop/<reference>` (Rune's credential store keeps one item per service name, so the row
 identity is part of the service name) with the account `shared_secret`. The one non-shared secret is
-the meshly.link session cookie at `session/meshly-link`: it is there so a launch can restore the
+the web session cookie at `session/meshly-link`: it is there so a launch can restore the
 session, and it is erased on sign-out. A Tauri-era document that
 still carries a plaintext `shared_secret` / `sharedSecret` is migrated into the keychain on load
 and the field is dropped on the next write.
@@ -181,13 +196,17 @@ Preferences holds what this build talks to and what it is doing.
 
 * **Appearance** — the three-state theme (resolved per frame, native chrome included) and the
   language, both remembered.
-* **Connection** — the meshly.link origin the Worker URL names. `Endpoint::try_new` checks what was
-  typed (scheme, host, no query), it is stored under `worker-url`, and the client is pointed at it
-  in the same turn. A different origin is a different account, so saving one drops the jar **and**
-  the persisted cookie — the row says so before it is pressed. "Use default" removes the key.
+* **Connection** — one card, two modes. *Official* needs nothing filled in; its two optional
+  overrides (web origin, control-plane discovery URL) are checked by `Endpoint::try_new` (scheme,
+  host, no query), and a different web origin drops the jar **and** the persisted cookie — the row
+  says so before it is pressed. *Self-hosted* takes a discovery URL and/or a NodeID plus optional
+  dial hints and a relay URL, and switching to it disconnects the account service entirely. The
+  card shows what meshly-core resolved (`mode · live discovery / cached document / pinned
+  identity`, and how it is trusted), carries the legacy group token field for a server that still
+  hands one out, and is where a TOFU warning lands with both fingerprints and **Trust and
+  reconnect**.
 * **Account** — who is signed in, sign out, and the handoff's controls while a browser round-trip
   is in flight (the same block the Devices tab draws).
-* **Self-hosted control plane** — the server NodeID (document) and group token (keychain).
 * **Log** — the engine's own lines, newest last. In process there is no stderr to read, so
   `crates/engine/src/logs.rs` installs the `tracing` subscriber meshly-core's libraries log
   through, and forwards each line as an `EngineEvent::Log`; the engine adds its own lifecycle
@@ -365,7 +384,15 @@ cannot drift with the engine's history:
 | | |
 |---|---|
 | Repository | `https://github.com/wms-why/meshly-core` |
-| **Pinned rev** | **`419f3cd611299ba7f0884552c36b67f5d8cbc28d`** (branch `feat/client-lib`) |
+| **Pinned rev** | **`8409259cf1c0d58de04e3dc1985f8d77338c0a83`** (meshly-core `main`) |
+| Features | `meshly-core-client` with `default-features = false, features = ["pair-image", "discovery"]` |
+
+While the connection work in meshly-core is not pushed yet, the workspace root `Cargo.toml` carries
+a `[patch."https://github.com/wms-why/meshly-core.git"]` that points `meshly-core-client` and
+`meshly-core-common` at the sibling checkout (`../meshly-core/crates/{client,common}`), so a local
+build and `cargo test` run against the commit next door rather than the pinned rev. **Remove that
+patch and bump `rev` to the pushed SHA before pushing this repo** — a CI checkout has no sibling
+directory, and `Cargo.lock` currently resolves the path crates.
 
 `Cargo.lock` also pins the **iroh family to `1.0.3`** (`iroh`, `iroh-relay`, `iroh-dns`,
 `iroh-base`), the versions meshly-core's own lock uses. Cargo would otherwise resolve `iroh 1.6`,
@@ -374,7 +401,8 @@ times out. If you `cargo update`, keep that family where it is — `crates/engin
 is what notices when it drifts.
 
 That rev carries the `[lib]` target this repo needs (`meshly_core_client::run`, `node_id`,
-`load_identity`, `pair`) and installs no global tracing subscriber, so the app keeps its own
+`load_identity`, `pair`, plus `discovery` and `invite` for the connection model) and installs no
+global tracing subscriber, so the app keeps its own
 logging. `node_id` returns iroh's canonical form, 64-char lowercase hex — the same string
 `meshly-core-client id` prints; `meshly-core-client id --base32` prints the unpadded base32 form of
 the same key. Bumping it is its own change with `cargo build && cargo test`; the Rune pin is

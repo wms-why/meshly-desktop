@@ -69,11 +69,34 @@ Bumping:
   `tracing` line may format. Mint it only with `meshly_engine::new_public_uuid` (meshly-core's own
   canonical-v4 generator) and check it only in `client_config`, which is also what refuses a duplicate
   across `[[expose]]` + `[[static]]`.
-- **The meshly.link session is the cookie jar**, and the jar's cookie is a keychain secret
-  (`session/meshly-link`), not a document field. No token file, no refresh-token logic, no password
-  field: sign-in happens in the system browser, through the loopback handoff.
-- **`net` opens the only socket to meshly-web**, and `store` owns every keychain and file call. A
-  view or a handler that wants either queues a command; it never does the I/O.
+- **The web session is the cookie jar**, and the jar's cookie is a keychain secret
+  (`session/meshly-link` — the key keeps its old name), not a document field. No token file, no
+  refresh-token logic, no password field: sign-in happens in the system browser, through the
+  loopback handoff. The origin comes from `meshly_net::defaults` (`FALLBACK_WEB_URL`, overridden per
+  install by `connection.webUrlOverride`) — never a literal in a view, a fixture or a document.
+- **One connection model, two modes.** `settings.json`'s `connection` (`ConnectionMode::Official` /
+  `SelfHosted` plus `SelfHostedSettings`) is the whole decision; the pre-`connection` `worker-url`
+  key and `control-plane` table are folded in once by `Store::migrate_connection` and never written
+  again. Official needs nothing typed — meshly-core discovers the control plane — and the engine
+  hands it a typed `ServerTarget`, which becomes *no* `[server]` table at all for zero-config
+  official. The app never assembles a NodeID for the official plane.
+- **Self-hosted means zero official traffic.** `connection.uses_cloud()` gates both outbound
+  workers: `Command::SetEnabled(false)` stops `meshly-net` (no sign-in, no cookie, no device or
+  group call) and `State::effective_diagnostics()` — process opt-outs && `uses_cloud()` &&
+  `store.diagnostics_enabled()` — stops `meshly-telemetry` in the same frame. A third caller goes
+  through that one predicate, never a boolean of its own; `crates/net/tests/wire.rs` asserts no
+  request is made while disabled.
+- **A changed control-plane identity is the user's decision.** `DiscoveryError::TofuMismatch` stops
+  the engine and surfaces as `EngineEvent::TofuMismatch`; only `Command::TrustServer` re-fetches,
+  verifies, pins as TOFU and reconnects. Nothing in the app moves a pin silently, and
+  `EngineStatus::connection` reports meshly-core's own `mode` / `source` / `trust` words unchanged.
+- **Invites go through meshly-core's codec.** `meshly_core_common::invite` decodes `meshly2.` and
+  legacy `meshly1.` server / group / service codes; the engine translates them into its own types
+  and `State::import_invite` applies them, refusing a code that names a *different* self-hosted
+  server unless the user switches explicitly.
+- **`net` and `telemetry` are the only crates that open a socket to meshly-web**, and `store` owns
+  every keychain and file call. A view or a handler that wants either queues a command; it never
+  does the I/O.
 - **A headless run never touches the desktop.** `--snap`, `--tree`, `--script` and `cargo test` must
   not put an icon in the menu bar, register a login item, post a notification or claim the
   single-instance name: gate every one of them on `rune::is_headless()` (see `system::attach`), and

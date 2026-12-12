@@ -1,6 +1,6 @@
 # Architecture
 
-M4 is the shell, a real engine, a real Services tab, pairing and the meshly.link account:
+M4 is the shell, a real engine, a real Services tab, pairing and the meshly-web account:
 `meshly-core` runs in process, the Overview shows this host's NodeID, the Services rows draw the
 engine's own status, a pairing code becomes a consumer row, signing in adds the account's devices and
 cloud grants, and `meshly-store` writes a JSON document and the keychain. This file records the shape
@@ -15,7 +15,7 @@ the milestones grow into, so M5–M6 add code instead of re-deciding structure.
                   │              │               │
         ┌─────────▼────┐ ┌───────▼──────┐ ┌──────▼───────┐ ┌────────────┐
         │ meshly-engine│ │ meshly-net   │ │ meshly-store │ │meshly-theme│
-        │ (meshly-core)│ │ (meshly.link)│ │ (disk+keychain)│ │ (kit tokens)│
+        │ (meshly-core)│ │ (meshly-web) │ │ (disk+keychain)│ │ (kit tokens)│
         └──────────────┘ └──────────────┘ └──────────────┘ └────────────┘
 ```
 
@@ -40,10 +40,15 @@ Rules:
   `Store::load_from` / `save_to` pair plus the `StoreIo` handle (jobs out, events back through the
   Rune waker) that the app actually uses, so no file write and no keychain call ever happens on the
   frame thread.
-- **`net` is the only crate that opens a socket to meshly-web.** It owns the cookie jar (so the
-  session has one home), the browser handoff and the four API calls; `app` maps its rows into the
-  document and writes the cookie through `store`'s keychain seam. `net` never writes a file.
-- `engine` depends on `meshly-core` by pinned `rev` (`419f3cd…`, see `README.md`) and on `rune` for
+- **`net` and `telemetry` are the only crates that open a socket to meshly-web**, and both are
+  gated on the connection mode (see [Connection model](#connection-model)). `net` owns the cookie
+  jar (so the session has one home), the browser handoff and the four API calls; `app` maps its rows
+  into the document and writes the cookie through `store`'s keychain seam. `net` never writes a
+  file. Neither crate spells an origin: `net::defaults::FALLBACK_WEB_URL` and
+  `telemetry::DEFAULT_BASE_URL` are the two constants, and both mirror meshly-core's
+  `common::defaults` / meshly-web's `site-config.ts`.
+- `engine` depends on `meshly-core` by pinned `rev` (`8409259…`, see `README.md`, which also
+  records the temporary sibling-checkout `[patch]`) and on `rune` for
   `task::serve`/`Waker`. It takes no dependency on the UI beyond those types: `app` cannot name
   `meshly_core_client`, and a test that compares the card's text with the identity file calls
   `meshly_engine::node_id`, not `meshly_core_client::node_id`.
@@ -59,7 +64,7 @@ pub struct State {
     locale: usize,            // resolved index into the i18n catalog
     sidebar: PaneState,       // the leading pane's width / collapsed flag (owned by rune-kit)
     engine: Engine,           // the meshly-core handle: phase, NodeID, control + consumer status
-    net: Client,              // meshly.link client: session, devices, cloud rows (M4)
+    net: Client,              // meshly-web client: session, devices, cloud rows (M4)
     store: Store,             // persisted document; theme + locale live here
 }
 ```
@@ -122,9 +127,11 @@ UI thread ── Job::Start(config) ──▶ rune::task::serve thread `meshly-e
   generated and formatted in one place; the UI renders whatever it is given and never touches the
   file.
 
-What is still missing by design: without a control plane in Preferences `EngineConfig::control` is
-`None`, the control phase is `NotConfigured` and an Apply says so instead of dialling; with no
-services configured `EngineStatus::consumers` is empty — never filled with placeholders.
+What is still missing by design: with no services configured `EngineStatus::consumers` is empty —
+never filled with placeholders. A control plane is always *resolvable* (official is the default and
+meshly-core discovers it), so the engine's connection status simply reports "not resolved yet"
+until a run gets that far; a self-hosted mode with neither a URL nor a NodeID is refused with a
+sentence naming the Preferences card rather than dialling nothing.
 
 ## Threading
 
@@ -199,8 +206,8 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   names and row shapes, an atomic temp-file + rename write, the `SecretStore` seam
   (`KeychainSecrets` / `MemorySecrets`), and a migration of a Tauri-era plaintext secret into the
   keychain.
-- **Preferences gained the self-hosted control plane** (server NodeID in the document, group token
-  in the keychain). It is one self-contained surface so M5 can restyle it.
+- **Preferences gained the connection card** — one setting with two modes, described under
+  [Connection model](#connection-model). It replaced the separate self-hosted NodeID form.
 
 ## What M3 added
 
@@ -251,11 +258,11 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   the NodeID the **engine** loaded plus a typed name. Without a session the page is a sign-in card;
   Preferences carries the account block (who is signed in, the origin, sign-out) and the same handoff
   controls.
-- **The Worker URL is a document key with a control.** Preferences → Connection parses what was
-  typed (`Endpoint::try_new`: scheme, host, no query), stores the override under `worker-url` and
+- **The web origin is a document key with a control.** Preferences → Connection parses what was
+  typed (`Endpoint::try_new`: scheme, host, no query), stores it as `connection.webUrlOverride` and
   hands it to `Client::set_endpoint`, which drops the jar and tells the app to erase the persisted
-  cookie — one origin's session is not another's. "Use default" deletes the key instead of storing
-  the default string, so a fresh document and a reset document are the same document.
+  cookie — one origin's session is not another's. Empty means the build's default rather than a
+  stored copy of it, so a fresh document and a reset document are the same document.
 - **The test seam is `Client::inject`.** The app's headless tests and the `--scene` previews put a
   session, a device list and cloud rows in place as events, so the UI is exercised without a network;
   the wire itself is covered by `crates/net/tests/wire.rs`, which runs the real client against a real
@@ -325,6 +332,37 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   installs the tray one frame later, retrying once and then choosing the tray over the nicety.
   Measured both ways: 38×33 with the tray first, 1000×680 after.
 
+## Connection model
+One setting decides which control plane the engine dials and whether the official deployment may be
+contacted at all. It lives in `settings.json` as `connection` (`meshly-store`), is drawn by one
+Preferences card, and is the only thing the app needs to know about servers.
+
+- **Two modes, one protocol.** `ConnectionMode::Official` (the default, and what "nothing
+  configured" means) and `ConnectionMode::SelfHosted`. The engine turns the document into a typed
+  `ServerTarget`; official becomes **no `[server]` table at all**, so meshly-core resolves the
+  control plane from its own default discovery URL, and self-hosted becomes
+  `[server] url / node_id / addrs / relay_url`. The app never assembles a NodeID for the official
+  plane, and never duplicates meshly-core's resolution logic.
+- **Migration is lossless and one-way.** `Store::migrate_connection` folds the old `control-plane`
+  table (a `server_node_id` → `self_hosted`) and the old `worker-url` key (→ the official web
+  override) into `connection`, then stops writing them.
+- **Self-hosted means zero official traffic.** `connection.uses_cloud()` gates both outbound
+  workers in the same frame: `Command::SetEnabled(false)` stops `net` (no sign-in, no cookie, no
+  device or group call) and `State::effective_diagnostics()` = process opt-outs && `uses_cloud()` &&
+  `store.diagnostics_enabled()` stops `telemetry`. `crates/net/tests/wire.rs` asserts that a
+  disabled client sends nothing.
+- **Trust is meshly-core's, and a change needs a human.** `EngineStatus::connection` passes
+  meshly-core's `mode` / `source` (`live` / `cached` / `static`) / `trust` (`pinned_by_config`,
+  `verified_signature`, `tofu_first_use`, `tofu_matched`) straight through. A
+  `DiscoveryError::TofuMismatch` stops the engine and becomes `EngineEvent::TofuMismatch`, which
+  Overview and Preferences render with both fingerprints; only `Command::TrustServer` re-fetches,
+  verifies, pins as TOFU and reconnects.
+- **Invites come from meshly-core's codec.** `meshly_core_common::invite` decodes `meshly2.` (and
+  legacy `meshly1.`) `server` / `group` / `service` codes — text, file, clipboard image or dropped
+  image — on the engine thread. `State::import_invite` applies the result, keeps a group password in
+  the keychain, and refuses a code naming a *different* self-hosted server unless the user switches
+  explicitly (the card says which).
+
 ## Diagnostics telemetry
 
 `crates/telemetry` (`meshly-telemetry`) is a fourth `rune::task::serve` worker next to the engine,
@@ -333,8 +371,11 @@ the store and `net`: its own thread (`meshly-telemetry`), its own tokio runtime,
 touches it and nothing in it ever blocks or awaits on the frame thread.
 
 - **It has no session and no cookie jar.** The crate builds its own `reqwest::Client` with the
-  `cookies` feature deliberately *not* enabled, so diagnostics cannot pick up the meshly.link
-  session `net` owns. Requests are `POST {base}/api/telemetry` with a JSON body and nothing else.
+  `cookies` feature deliberately *not* enabled, so diagnostics cannot pick up the web session `net`
+  owns. Requests are `POST {base}/api/telemetry` with a JSON body and nothing else, where `base` is
+  `telemetry::DEFAULT_BASE_URL` (one constant, mirroring meshly-core's `common::defaults`). It is
+  switched by the same predicate as `net` — `State::effective_diagnostics()` — so a self-hosted
+  install sends nothing, while the Preferences row keeps recording the user's choice.
 - **What it sends.** Five event kinds only: `session` (once per process start), `panic` (scrubbed),
   `error` (a closed `(src, code)` pair with a count), `timing` (a closed set of named durations)
   and `usage` (counts for a closed set of feature keys, with no timestamps). Batching: 20 events or
