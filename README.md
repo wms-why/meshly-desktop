@@ -384,15 +384,14 @@ cannot drift with the engine's history:
 | | |
 |---|---|
 | Repository | `https://github.com/wms-why/meshly-core` |
-| **Pinned rev** | **`8409259cf1c0d58de04e3dc1985f8d77338c0a83`** (meshly-core `main`) |
+| **Pinned rev** | **`61c873afdc4005f0dc56958042e643f96bf1540c`** (meshly-core `main`) |
 | Features | `meshly-core-client` with `default-features = false, features = ["pair-image", "discovery"]` |
 
-While the connection work in meshly-core is not pushed yet, the workspace root `Cargo.toml` carries
-a `[patch."https://github.com/wms-why/meshly-core.git"]` that points `meshly-core-client` and
-`meshly-core-common` at the sibling checkout (`../meshly-core/crates/{client,common}`), so a local
-build and `cargo test` run against the commit next door rather than the pinned rev. **Remove that
-patch and bump `rev` to the pushed SHA before pushing this repo** — a CI checkout has no sibling
-directory, and `Cargo.lock` currently resolves the path crates.
+The rev is the commit that carries the connection model (`common::defaults`, `common::discovery`,
+`common::invite`, `[server]`, `meshly import` / `meshly server …`, the server's discovery
+endpoint). It is a **rev**, not a branch: a client build must not drift with the engine's history.
+Bumping it is its own change — remove the old rev from both lines of `crates/engine/Cargo.toml`,
+run `cargo build && cargo test`, and update the row above in the same commit.
 
 `Cargo.lock` also pins the **iroh family to `1.0.3`** (`iroh`, `iroh-relay`, `iroh-dns`,
 `iroh-base`), the versions meshly-core's own lock uses. Cargo would otherwise resolve `iroh 1.6`,

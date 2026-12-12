@@ -16,8 +16,8 @@ description = "Runs meshly-core in process and exposes it to the desktop UI as t
 # CLI's `clap`/`tracing-subscriber`/`update`/`license`/`server-config` planes. `pair-image`
 # renders and scans QR codes, and `discovery` is what resolves the control plane from a URL —
 # the official default included — so the engine starts with no NodeID typed in.
-meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "8409259cf1c0d58de04e3dc1985f8d77338c0a83", default-features = false, features = ["pair-image", "discovery"] }
-meshly-core-common = { git = "https://github.com/wms-why/meshly-core", rev = "8409259cf1c0d58de04e3dc1985f8d77338c0a83", default-features = false }
+meshly-core-client = { git = "https://github.com/wms-why/meshly-core", rev = "61c873afdc4005f0dc56958042e643f96bf1540c", default-features = false, features = ["pair-image", "discovery"] }
+meshly-core-common = { git = "https://github.com/wms-why/meshly-core", rev = "61c873afdc4005f0dc56958042e643f96bf1540c", default-features = false }
 # `rune::task::serve` (the long-lived engine thread) and `rune::Waker` (the frame wake-up).
 rune = { workspace = true }
 # The engine's own runtime: `meshly_core_client::run` runs on the caller's tokio, and never on the

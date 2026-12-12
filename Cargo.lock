@@ -3167,6 +3167,7 @@ dependencies = [
 [[package]]
 name = "meshly-core-client"
 version = "0.1.5"
+source = "git+https://github.com/wms-why/meshly-core?rev=61c873afdc4005f0dc56958042e643f96bf1540c#61c873afdc4005f0dc56958042e643f96bf1540c"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3195,6 +3196,7 @@ dependencies = [
 [[package]]
 name = "meshly-core-common"
 version = "0.1.5"
+source = "git+https://github.com/wms-why/meshly-core?rev=61c873afdc4005f0dc56958042e643f96bf1540c#61c873afdc4005f0dc56958042e643f96bf1540c"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
