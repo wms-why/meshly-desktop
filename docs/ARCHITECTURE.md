@@ -47,8 +47,7 @@ Rules:
   file. Neither crate spells an origin: `net::defaults::FALLBACK_WEB_URL` and
   `telemetry::DEFAULT_BASE_URL` are the two constants, and both mirror meshly-core's
   `common::defaults` / meshly-web's `site-config.ts`.
-- `engine` depends on `meshly-core` by pinned `rev` (`8409259…`, see `README.md`, which also
-  records the temporary sibling-checkout `[patch]`) and on `rune` for
+- `engine` depends on `meshly-core` by pinned `rev` (`61c873a…`, see `README.md`) and on `rune` for
   `task::serve`/`Waker`. It takes no dependency on the UI beyond those types: `app` cannot name
   `meshly_core_client`, and a test that compares the card's text with the identity file calls
   `meshly_engine::node_id`, not `meshly_core_client::node_id`.
