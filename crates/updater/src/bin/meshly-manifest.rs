@@ -1,7 +1,14 @@
-//! Generates `latest.json` release manifests (and optionally signs assets with Ed25519).
+//! Generates `latest.json` release manifests (and optionally signs assets with Ed25519), and
+//! re-verifies a generated manifest against the key the app embeds.
 //!
 //! Used by `.github/workflows/release.yml` so manifest serialization and signing payloads stay in
 //! sync with `meshly-updater`.
+//!
+//! ```text
+//! meshly-manifest --version 0.1.1 --tag v0.1.1 --base-url … --asset … --out latest.json
+//! meshly-manifest --keygen                       # prints MESHLY_UPDATE_PUBKEY / _SIGNING_KEY
+//! meshly-manifest --verify latest.json macos-aarch64 …   # needs MESHLY_UPDATE_PUBKEY
+//! ```
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -12,7 +19,7 @@ use std::process::ExitCode;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
-use meshly_updater::{AssetFormat, PlatformAsset, ReleaseManifest, signing_payload};
+use meshly_updater::{AssetFormat, PlatformAsset, ReleaseManifest, signing_payload, verify_asset_signature};
 
 fn main() -> ExitCode {
     if let Err(message) = run(std::env::args().skip(1).collect()) {
@@ -23,8 +30,18 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
-    if args.first().map(String::as_str) == Some("--keygen") {
-        return keygen();
+    match args.first().map(String::as_str) {
+        Some("--keygen") => return keygen(),
+        Some("--verify") => {
+            let mut rest = args.into_iter().skip(1);
+            let path = PathBuf::from(
+                rest.next()
+                    .ok_or("--verify needs a manifest path: --verify <latest.json> [<platform>…]")?,
+            );
+            let expected: Vec<String> = rest.collect();
+            return verify_manifest(&path, &expected);
+        }
+        _ => {}
     }
 
     let mut version: Option<String> = None;
@@ -154,6 +171,53 @@ fn hash_file(path: &PathBuf) -> Result<(String, u64), String> {
         hasher.update(&buf[..n]);
     }
     Ok((hex::encode(hasher.finalize()), size))
+}
+
+/// Re-checks a generated manifest against the public key the app embeds.
+///
+/// The pipeline embeds `MESHLY_UPDATE_PUBKEY` into the binaries at build time and signs the
+/// manifest with `MESHLY_UPDATE_SIGNING_KEY`. If those are not the same keypair — or the signing
+/// key was missing entirely — every installed client refuses the release with "release asset is
+/// missing required Ed25519 signature", and nothing before this check notices: the build is green
+/// and the release is public. So the release job runs `--verify` after generating the manifest.
+///
+/// `expected` names the platforms that must be present; an empty list only checks what is there.
+fn verify_manifest(path: &PathBuf, expected: &[String]) -> Result<(), String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let manifest: ReleaseManifest = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid manifest {}: {e}", path.display()))?;
+
+    let key = std::env::var("MESHLY_UPDATE_PUBKEY")
+        .map_err(|_| "MESHLY_UPDATE_PUBKEY must be set to verify a manifest".to_owned())?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("MESHLY_UPDATE_PUBKEY is empty; cannot verify a manifest".to_owned());
+    }
+
+    for platform in expected {
+        if !manifest.platforms.contains_key(platform) {
+            return Err(format!(
+                "manifest has no entry for {platform} (it lists: {})",
+                manifest
+                    .platforms
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    if manifest.platforms.is_empty() {
+        return Err("manifest lists no platforms".to_owned());
+    }
+
+    for (platform, asset) in &manifest.platforms {
+        verify_asset_signature(Some(key), &manifest.version, platform, asset)
+            .map_err(|e| format!("{platform}: {e}"))?;
+        println!("signature: {platform} verified (version {})", manifest.version);
+    }
+    Ok(())
 }
 
 fn load_signing_key() -> Result<Option<SigningKey>, String> {

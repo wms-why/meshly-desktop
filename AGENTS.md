@@ -126,6 +126,22 @@ The same trap as the umbrella's `brand/icon.svg`: the copy is the input, not the
 of the window's 1000×680). That is why `System::poll` gives AppKit the name on its first frame and
 installs the tray one frame later — keep that order.
 
+## Self-update
+
+A release is two artefacts that must agree: every binary embeds an Ed25519 verifying key at
+compile time (`MESHLY_UPDATE_PUBKEY`, a repository **variable**) and `latest.json` is signed with
+the matching secret (`MESHLY_UPDATE_SIGNING_KEY`, a repository **secret**). With a key embedded, a
+missing or mismatched signature is a hard error in the client — every installed app refuses the
+release — so `release.yml` refuses to build when only one of the two is set, greps the key back out
+of each built binary, and re-verifies the generated manifest (`meshly-manifest --verify`).
+
+- Generate a pair with `cargo run -p meshly-updater --bin meshly-manifest -- --keygen`.
+- The private half lives **outside** the repo — the private key storage outside the repo holds it. Losing
+  it is a rotation, and a rotation strands every installed client: they pin the old public key and
+  reject manifests signed with the new one.
+- Both halves set or neither: "neither" publishes an unsigned `latest.json` with a `::warning` and
+  clients fall back to sha256-only. "One" is an outage, which is why the workflow fails on it.
+
 ## Threading
 
 The UI thread runs one frame at a time and must never block: no `.await`, no socket, no keychain

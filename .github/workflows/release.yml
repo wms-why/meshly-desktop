@@ -19,6 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
+      signing: ${{ steps.signing.outputs.signing }}
     steps:
       - uses: actions/checkout@v4
       - id: ver
@@ -36,6 +37,40 @@ jobs:
           fi
           echo "version=${cargo_ver}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      # The binaries embed the public key at compile time; the manifest is signed here. Half of
+      # that pair is worse than neither: with a key embedded and no signature the manifest is
+      # refused by every installed client ("release asset is missing required Ed25519
+      # signature") while the release still publishes; with a signature and no embedded key the
+      # signature is never checked. Both are release-stopping, so check before the build starts.
+      - name: Check the update signing configuration
+        id: signing
+        shell: bash
+        env:
+          PUBKEY: ${{ vars.MESHLY_UPDATE_PUBKEY }}
+          SIGNING_KEY: ${{ secrets.MESHLY_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          pubkey="${PUBKEY//[[:space:]]/}"
+          key="${SIGNING_KEY//[[:space:]]/}"
+          if [ -z "${pubkey}" ] && [ -z "${key}" ]; then
+            echo "::warning::neither MESHLY_UPDATE_PUBKEY (repository variable) nor MESHLY_UPDATE_SIGNING_KEY (secret) is set: latest.json is published unsigned and clients fall back to sha256-only verification. Generate a pair with 'cargo run -p meshly-updater --bin meshly-manifest -- --keygen'."
+            echo "signing=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "${pubkey}" ] || [ -z "${key}" ]; then
+            echo "::error::MESHLY_UPDATE_PUBKEY and MESHLY_UPDATE_SIGNING_KEY must be set together (public key as a repository *variable*, signing key as a *secret*). Only one is set, which publishes releases no client will install."
+            exit 1
+          fi
+          if ! [[ "${pubkey}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::MESHLY_UPDATE_PUBKEY must be a 32-byte Ed25519 key as 64 hex characters, got ${#pubkey}"
+            exit 1
+          fi
+          if ! [[ "${key}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::MESHLY_UPDATE_SIGNING_KEY must be a 32-byte seed as 64 hex characters, got ${#key}"
+            exit 1
+          fi
+          echo "signing=true" >> "$GITHUB_OUTPUT"
 
   build:
     name: build ${{ matrix.platform }}
@@ -104,7 +139,20 @@ jobs:
       - name: Build binary
         env:
           MESHLY_UPDATE_PUBKEY: ${{ vars.MESHLY_UPDATE_PUBKEY }}
-        run: cargo build --release --target ${{ matrix.target }} --bin meshly
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin meshly
+
+      # `option_env!` bakes the key in at compile time, and a build that missed it (a typo in the
+      # variable name, a cached target dir) silently downgrades the shipped client to sha256-only
+      # verification while the manifest stays signed. Look for the key in the binary itself.
+      - name: Check the binary embeds the update key
+        if: needs.check-version.outputs.signing == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/meshly"
+          [ -f "${bin}.exe" ] && bin="${bin}.exe"
+          grep -qaF "${{ vars.MESHLY_UPDATE_PUBKEY }}" "${bin}"
+          echo "update key embedded in ${bin}"
 
       - name: Package macOS .app bundle
         if: runner.os == 'macOS'
@@ -186,7 +234,7 @@ jobs:
           BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
           URL="https://github.com/${{ github.repository }}/releases/tag/${TAG}"
 
-          cargo run --release -p meshly-updater --bin meshly-manifest -- \
+          cargo run --locked --release -p meshly-updater --bin meshly-manifest -- \
             --version "$VER" \
             --tag "$TAG" \
             --release-url "$URL" \
@@ -201,11 +249,29 @@ jobs:
           cat dist/latest.json
           cat dist/checksums.txt
 
+      # The manifest is only as good as the keypair behind it: if the signing secret and the
+      # repository variable disagree, the release publishes and *every* installed client then
+      # refuses it. Verify exactly what the binaries will check, before publishing anything.
+      - name: Verify the manifest against the embedded key
+        if: needs.check-version.outputs.signing == 'true'
+        env:
+          MESHLY_UPDATE_PUBKEY: ${{ vars.MESHLY_UPDATE_PUBKEY }}
+        run: |
+          set -euo pipefail
+          cargo run --locked --release -p meshly-updater --bin meshly-manifest -- \
+            --verify dist/latest.json \
+            macos-aarch64 macos-x86_64 linux-x86_64 windows-x86_64
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.check-version.outputs.tag }}
           name: ${{ needs.check-version.outputs.tag }}
+          # A prerelease tag is `v<version>-rc.1` / `-beta.2`, so match the marker anywhere in
+          # the tag: otherwise `-rc.1` publishes as stable and `releases/latest` points at it,
+          # which is the feed every installed app tracks.
+          prerelease: ${{ contains(needs.check-version.outputs.tag, '-rc') || contains(needs.check-version.outputs.tag, '-beta') }}
+          fail_on_unmatched_files: true
           generate_release_notes: true
           files: |
             dist/meshly-macos-aarch64.app.tar.gz
