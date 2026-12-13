@@ -81,9 +81,11 @@ pub struct Tokens {
     pub ring: Color,
     /// The plate a QR code is drawn on: pure white in both appearances.
     ///
-    /// Not a palette colour — the web app has no counterpart yet, because it draws no QR — but a
-    /// scannability requirement: the modules are black on white, and a camera reads contrast, not
-    /// taste. A dark-theme QR is a QR a phone may refuse.
+    /// A scannability requirement rather than a palette colour: the modules are black on white, and
+    /// a camera reads contrast, not taste. A dark-theme QR is a QR a phone may refuse.
+    ///
+    /// Mirrors `--qr-surface` in `meshly-web/src/styles/app.css` — the source of truth for this
+    /// table — where the same reasoning gives the web app a white plate in both themes.
     pub qr_surface: Color,
 }
 

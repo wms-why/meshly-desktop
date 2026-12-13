@@ -135,12 +135,39 @@ impl std::fmt::Debug for ServiceShareBundle {
     }
 }
 
+/// Hides the codec's error type from callers, so a caller can hold one without depending on
+/// `meshly_core_common`: the sentence is all that leaves this module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareError(String);
+
+impl ShareError {
+    /// The codec's own sentence, ready to show: it names the field that has to change.
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ShareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ShareError {}
+
+impl From<String> for ShareError {
+    fn from(message: String) -> ShareError {
+        ShareError(message)
+    }
+}
+
 /// Encodes one service share: a `meshly2.` code through meshly-core's codec, plus its QR image.
 ///
 /// The error is the codec's own sentence — a NodeID that is not 64 hex characters, a service name
 /// the server would refuse, a legacy token with no per-service secret — because that is what the
 /// user has to fix, and re-wording it here would only make it harder to match against the CLI.
-pub fn encode_service_share(req: &ServiceShareRequest) -> Result<ServiceShareBundle, String> {
+#[must_use = "a share that is not shown or handed on did nothing"]
+pub fn encode_service_share(req: &ServiceShareRequest) -> Result<ServiceShareBundle, ShareError> {
     let (group, password, grp) = match &req.group {
         ShareGroupCredential::Password { group, password } => {
             (Some(group.clone()), Some(password.clone()), None)
@@ -318,7 +345,7 @@ mod tests {
         })
         .expect_err("a legacy token with no secret cannot be consumed");
         assert!(
-            error.contains("sec"),
+            error.message().contains("sec"),
             "the codec's own sentence names the missing field: {error}"
         );
 
@@ -349,7 +376,7 @@ mod tests {
             ..request(password())
         };
         let error = encode_service_share(&req).expect_err("a public bind is not a hint");
-        assert!(error.contains("loopback"), "{error}");
+        assert!(error.message().contains("loopback"), "{error}");
     }
 
     /// The CLI line is one shell word after the command, quoted, and it holds the code verbatim.

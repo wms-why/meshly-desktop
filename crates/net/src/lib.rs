@@ -307,8 +307,13 @@ impl fmt::Display for ApiError {
     }
 }
 
+impl std::error::Error for ApiError {}
+
 /// What the app asks the net thread to do. `Send`, no references.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is manual because [`Command::RestoreCookie`] carries the session cookie: a log line or a
+/// panic message must not be the one place that header is printed.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Command {
     /// Point the client at another origin. Drops the session: a cookie for one origin is not a
     /// cookie for another.
@@ -339,9 +344,42 @@ pub enum Command {
     MintToken { node_id: String },
 }
 
+impl fmt::Debug for Command {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Command::SetEndpoint(endpoint) => f.debug_tuple("SetEndpoint").field(endpoint).finish(),
+            Command::SetEnabled(enabled) => f.debug_tuple("SetEnabled").field(enabled).finish(),
+            // The `Cookie` header is the session: it is a keychain secret and never prose.
+            Command::RestoreCookie(_) => f.write_str("RestoreCookie(\"\u{2026}\")"),
+            Command::SignIn => f.write_str("SignIn"),
+            Command::CancelSignIn => f.write_str("CancelSignIn"),
+            Command::Reopen => f.write_str("Reopen"),
+            Command::SignOut => f.write_str("SignOut"),
+            Command::Refresh => f.write_str("Refresh"),
+            Command::Register { name, node_id } => f
+                .debug_struct("Register")
+                .field("name", name)
+                .field("node_id", node_id)
+                .finish(),
+            Command::RenameDevice { id, name } => f
+                .debug_struct("RenameDevice")
+                .field("id", id)
+                .field("name", name)
+                .finish(),
+            Command::DeleteDevice { id } => f.debug_struct("DeleteDevice").field("id", id).finish(),
+            Command::MintToken { node_id } => f
+                .debug_struct("MintToken")
+                .field("node_id", node_id)
+                .finish(),
+        }
+    }
+}
+
 /// What the net thread reports. The app drains these in `poll`; each is also applied to the cached
 /// mirror, so a view reads [`Client::session`] rather than a stored event.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is manual because [`Event::Cookie`] carries the session cookie verbatim.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Event {
     /// The session the last probe settled on.
     Session(Session),
@@ -374,8 +412,40 @@ pub enum Event {
     /// Its own event because [`Event::Failed`] is shared with every other call — a failed refresh
     /// or registration must not be mistaken for "the mint I was waiting for is done".
     MintSettled,
+    /// A device call failed for a reason that is not the session's: a refused name, a 404, a
+    /// transport failure. Its own event because [`Event::Failed`] is shared with every other call,
+    /// and the Devices page must not adopt a failure that came from somewhere else.
+    DeviceFailed(ApiError),
     /// A call failed. The next success clears it.
     Failed(ApiError),
+}
+
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Event::Session(session) => f.debug_tuple("Session").field(session).finish(),
+            // The `Cookie` header is the session: `Some(_)` is a credential, `None` is not.
+            Event::Cookie(Some(_)) => f.write_str("Cookie(Some(\"\u{2026}\"))"),
+            Event::Cookie(None) => f.write_str("Cookie(None)"),
+            Event::Services(rows) => f.debug_tuple("Services").field(&rows.len()).finish(),
+            Event::Devices(rows) => f.debug_tuple("Devices").field(&rows.len()).finish(),
+            Event::Groups(rows) => f.debug_tuple("Groups").field(&rows.len()).finish(),
+            // `Option<Entitlement>` already redacts the token in its own `Debug`.
+            Event::Entitlement(row) => f.debug_tuple("Entitlement").field(row).finish(),
+            Event::Registered(id) => f.debug_tuple("Registered").field(id).finish(),
+            Event::DeviceRenamed { id, name } => f
+                .debug_struct("DeviceRenamed")
+                .field("id", id)
+                .field("name", name)
+                .finish(),
+            Event::DeviceDeleted(id) => f.debug_tuple("DeviceDeleted").field(id).finish(),
+            Event::SignIn(phase) => f.debug_tuple("SignIn").field(phase).finish(),
+            Event::SessionExpired => f.write_str("SessionExpired"),
+            Event::MintSettled => f.write_str("MintSettled"),
+            Event::DeviceFailed(error) => f.debug_tuple("DeviceFailed").field(error).finish(),
+            Event::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+        }
+    }
 }
 
 /// The channel pair between the UI thread and the net thread, created on the first command.
@@ -421,6 +491,11 @@ pub struct Client {
     device_renamed: Option<(String, String)>,
     /// The last deleted device's id, until the UI has said so.
     device_deleted: Option<String>,
+    /// The last device-mutation failure, until the Devices page has read it.
+    ///
+    /// Apart from [`Client::error`] on purpose: a refresh or a mint that failed while a rename was
+    /// on the wire must not be reported as the rename's reason.
+    device_error: Option<ApiError>,
     /// The last failure, cleared by the next success.
     error: Option<ApiError>,
     /// The jar export the app still has to persist. `Some(None)` means "forget it".
@@ -430,10 +505,10 @@ pub struct Client {
     /// Whether the last call needing the session answered 401. Cleared by any new attempt to have
     /// a session (a sign-in, a sign-out, official mode coming back on, a signed-in probe).
     session_expired: bool,
-    /// How many mint attempts have settled. A `Command::MintToken` ends in exactly one of
-    /// `Entitlement`, `MintSettled` or `SessionExpired`, so a caller that recorded this number when
-    /// it asked can tell when its attempt is done — including the `Ok(None)` case, which emits no
-    /// token at all, and a transient failure, which emits no token either.
+    /// How many mint attempts have settled. A `Command::MintToken` ends in exactly one
+    /// [`Event::MintSettled`], whichever way it ended — a token, no token, a 401 or a transient
+    /// failure — so a caller that recorded this number when it asked can tell when its attempt is
+    /// done. This is the only event that moves the counter.
     mint_settled: u64,
     link: Option<Link>,
     /// Whether this client may talk to the official deployment at all. `false` is self-hosted
@@ -474,6 +549,7 @@ impl Client {
             registered: None,
             device_renamed: None,
             device_deleted: None,
+            device_error: None,
             error: None,
             cookie: None,
             entitlement_update: None,
@@ -583,6 +659,17 @@ impl Client {
             self.devices.clear();
             self.groups.clear();
             self.error = None;
+            self.device_error = None;
+            // The token is the account's: self-hosted mode has no account, so it goes with the
+            // rest. Leaving it cached would let a switch back to official reuse a credential for
+            // an account that is no longer signed in here. Only queue an erasure when there was
+            // something to erase: a cold self-hosted launch never held a token, and a keychain
+            // delete job for it would be work nobody asked for.
+            if self.entitlement.take().is_some() {
+                self.entitlement_update = Some(None);
+            } else {
+                self.entitlement_update = None;
+            }
             // Nothing about an account survives into self-hosted mode, including its expiry.
             self.session_expired = false;
         }
@@ -703,6 +790,19 @@ impl Client {
         self.device_deleted.take()
     }
 
+    /// Takes the last device-mutation failure, if the net thread reported one.
+    ///
+    /// Its own channel rather than [`Client::error`]: a refresh or a mint that failed while a
+    /// rename was in flight would otherwise be shown as the rename's reason.
+    pub fn take_device_error(&mut self) -> Option<ApiError> {
+        self.device_error.take()
+    }
+
+    /// The last device-mutation failure, without consuming it.
+    pub fn device_error(&self) -> Option<&ApiError> {
+        self.device_error.as_ref()
+    }
+
     /// Applies everything the net thread produced since the last call. Returns whether anything a
     /// view draws changed.
     ///
@@ -775,8 +875,6 @@ impl Client {
                 self.entitlement_update = Some(entitlement.as_ref().map(|row| row.token.clone()));
                 self.entitlement = entitlement;
                 self.error = None;
-                // A mint ends here, in `MintSettled` or in `SessionExpired`: this one delivered.
-                self.mint_settled += 1;
                 changed
             }
             Event::Registered(id) => {
@@ -806,6 +904,11 @@ impl Client {
                 self.sign_in = phase;
                 changed
             }
+            Event::DeviceFailed(error) => {
+                let changed = self.device_error.as_ref() != Some(&error);
+                self.device_error = Some(error);
+                changed
+            }
             Event::Failed(error) => {
                 // Deliberately *not* a settled mint: `Failed` is shared with the refresh, the
                 // registration and the sign-in exchange, and any of those landing while a mint is
@@ -822,14 +925,15 @@ impl Client {
                 // The worker has already cleared the session, the cookie, the lists and the token;
                 // this only records that the reason was an expired session, so the shell can say
                 // so instead of showing a banner about a network error.
-                self.mint_settled += 1;
                 let changed = !self.session_expired;
                 self.session_expired = true;
                 self.error = None;
                 changed
             }
             Event::MintSettled => {
-                // Nothing a view draws changed; the caller is watching the counter.
+                // The *only* place the counter moves. A token, an empty answer, a 401 and a
+                // transient failure each end one attempt, and `Worker::mint_token` emits this
+                // exactly once on every one of those paths.
                 self.mint_settled += 1;
                 false
             }
@@ -957,6 +1061,39 @@ mod tests {
         assert!(client.enabled());
     }
 
+    /// A cold self-hosted launch never held a token, so turning the official side off must not
+    /// queue a keychain erasure for one — while a real switch away from a held token still does.
+    #[test]
+    fn only_a_held_token_is_erased_when_official_mode_is_turned_off() {
+        let mut client = Client::new(Endpoint::default());
+        client.set_enabled(false);
+        assert!(
+            client.take_entitlement_update().is_none(),
+            "nothing was held, so there is nothing to delete"
+        );
+
+        client.set_enabled(true);
+        client.inject(Event::Entitlement(Some(Entitlement {
+            token: "held.token".to_owned(),
+            expires_at: 1_765_003_600,
+            node_id: "0".repeat(64),
+            plan: "pro".to_owned(),
+            scopes: Vec::new(),
+        })));
+        assert_eq!(
+            client.take_entitlement_update(),
+            Some(Some("held.token".to_owned()))
+        );
+
+        client.set_enabled(false);
+        assert_eq!(
+            client.take_entitlement_update(),
+            Some(None),
+            "a token was held, so the keychain entry has to go"
+        );
+        assert!(client.entitlement().is_none());
+    }
+
     #[test]
     fn an_account_labels_itself_with_the_name_then_the_address() {
         let named = Account {
@@ -969,5 +1106,32 @@ mod tests {
             email: "ada@example.com".into(),
         };
         assert_eq!(unnamed.label(), "ada@example.com");
+    }
+
+    /// The session cookie is a keychain secret. `Debug` is what a log line or a panic message
+    /// prints, so neither shape that carries one may print it.
+    #[test]
+    fn the_session_cookie_never_reaches_a_debug_line() {
+        let header = "better-auth.session_token=sess-do-not-print";
+        let command = format!("{:?}", Command::RestoreCookie(header.to_owned()));
+        assert!(!command.contains("sess-do-not-print"), "{command}");
+        assert!(command.contains('\u{2026}'), "and it says why: {command}");
+
+        let event = format!("{:?}", Event::Cookie(Some(header.to_owned())));
+        assert!(!event.contains("sess-do-not-print"), "{event}");
+        assert!(event.contains('\u{2026}'), "{event}");
+
+        // `None` carries no credential, so it reads as itself (a test asserts on it).
+        assert_eq!(format!("{:?}", Event::Cookie(None)), "Cookie(None)");
+        // And the rest of the enum still prints its own fields.
+        assert_eq!(
+            format!(
+                "{:?}",
+                Command::DeleteDevice {
+                    id: "dev-1".to_owned()
+                }
+            ),
+            "DeleteDevice { id: \"dev-1\" }"
+        );
     }
 }

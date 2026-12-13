@@ -47,10 +47,11 @@ use meshly_net::{Device, EndpointError, Session, SignInPhase};
 
 use crate::i18n::{self, t, tf, tn};
 use crate::state::{
-    Candidate, ImportKind, LOG_CAPACITY, PairImage, PairState, PublishKind, RowSource, SharePanel,
-    ShareUnavailable, State, Tab, WorkerUrlState, consumer_open_url, consumer_ssh_command,
-    format_day, is_web_url, level_label,
+    Candidate, ImportKind, LOG_CAPACITY, OnboardingStatus, PairImage, PairState, PublishKind,
+    RowSource, SharePanel, ShareUnavailable, State, Tab, WorkerUrlState, consumer_open_url,
+    consumer_ssh_command, format_day, is_web_url, level_label,
 };
+use crate::system::SavedShare;
 
 /// How long a copied secret stays on the clipboard before Rune clears it.
 const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
@@ -408,7 +409,8 @@ fn onboarding_card(s: &State, k: &Kit) -> El {
             .child(
                 text(tf!(
                     "overview.onboarding.progress",
-                    "done" => status.completed_count()
+                    "done" => status.completed_count(),
+                    "total" => OnboardingStatus::STEPS
                 ))
                 .key("onboarding-progress")
                 .font(k.ty.caption())
@@ -702,11 +704,18 @@ fn capabilities_card(s: &State, k: &Kit) -> El {
             );
         }
         body.push(caps);
-        if let Some(warning) = auth.warning.clone().or_else(|| {
-            entitled
-                .filter(|row| row.expires_at <= unix_now())
-                .map(|_| t!("overview.capabilities.expired").to_owned())
-        }) {
+        // A silent renewal that is on the wire is the calm case: say it is being refreshed rather
+        // than asking for a sign-in the app is already trying to avoid.
+        let refreshing = s.entitlement_refreshing() && !s.net.session_expired();
+        // Only fall back to the client-side "expired" sentence when nothing is fixing it. While a
+        // renewal is in flight an expired token is expected, and telling the user to sign in again
+        // would be advice the app is already acting on. A warning the engine set is still shown:
+        // that one is about something a renewal cannot repair.
+        let expired = (!refreshing)
+            .then(|| entitled.filter(|row| row.expires_at <= unix_now()))
+            .flatten()
+            .map(|_| t!("overview.capabilities.expired").to_owned());
+        if let Some(warning) = auth.warning.clone().or(expired) {
             body.push(
                 text(warning)
                     .key("capability-warning")
@@ -716,9 +725,7 @@ fn capabilities_card(s: &State, k: &Kit) -> El {
                     .w_full(),
             );
         }
-        // A silent renewal that is on the wire is the calm case: say it is being refreshed rather
-        // than asking for a sign-in the app is already trying to avoid.
-        if s.entitlement_refreshing() && !s.net.session_expired() {
+        if refreshing {
             body.push(
                 text(t!("overview.capabilities.refreshing"))
                     .key("capability-refreshing")
@@ -1434,36 +1441,60 @@ fn public_block(s: &State, published: PublishRow<'_>, k: &Kit) -> El {
     shell(children)
 }
 
-fn ssh_row(s: &State, index: usize, row: &meshly_store::SshServer, k: &Kit) -> El {
-    let reference = secret_reference(SecretScope::Ssh, "", &row.name);
+fn ssh_row(s: &State, index: usize, server: &meshly_store::SshServer, k: &Kit) -> El {
+    let reference = secret_reference(SecretScope::Ssh, "", &server.name);
     let mut lines = vec![
-        text(row.local_addr.clone())
+        text(server.local_addr.clone())
             .font(k.ty.mono)
             .color(k.c.text_muted)
             .w_full(),
     ];
-    if let Some(user) = row.user.as_deref() {
+    if let Some(user) = server.user.as_deref() {
         lines.push(muted(
             &tf!("services.publish.ssh.user.value", "user" => user),
             k,
         ));
     }
-    if let Some(keepalive) = row.keepalive_secs {
+    if let Some(keepalive) = server.keepalive_secs {
         lines.push(muted(
             &tf!("services.publish.ssh.keepalive.value", "seconds" => keepalive),
             k,
         ));
     }
+    // The same switch `expose_row` draws: the three published kinds share one capability matrix,
+    // and `State::services()` already skips a disabled SSH row — without a toggle here that path
+    // was unreachable from the shell.
+    lines.push(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Switch::new(server.enabled)
+                    .label(t!("services.publish.ssh.enabled"))
+                    .on_toggle(move |s: &mut State| s.toggle_ssh(index))
+                    .build(k)
+                    .key(format!("ssh-{index}-enabled")),
+            )
+            .child(el().grow(1.0).a11y_hidden()),
+    );
+    if !server.enabled {
+        // A switched-off row keeps its row and its secret but is not handed to the engine, so a
+        // Share button would offer a code for a service the server does not know.
+        lines.push(
+            muted(t!("services.publish.ssh.disabled"), k).key(format!("ssh-{index}-disabled")),
+        );
+    }
     let shell = row_shell(
         format!("ssh-row-{index}"),
-        row.name.clone(),
+        server.name.clone(),
         lines,
         secret_controls(s, &reference, &format!("ssh-{index}"), k),
-        share_actions(s, PublishKind::Ssh, index, &row.name, true, k),
+        share_actions(s, PublishKind::Ssh, index, &server.name, server.enabled, k),
         move |s: &mut State| s.remove_ssh(index),
         k,
     );
-    with_share_panel(shell, s, PublishKind::Ssh, &row.name, k)
+    with_share_panel(shell, s, PublishKind::Ssh, &server.name, k)
 }
 
 fn expose_form(s: &State, k: &Kit) -> El {
@@ -2170,7 +2201,12 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
         ),
         runtime_line(index, phase, transport, port, status, k),
     ];
-    if let Some(hint) = ssh_hint(candidate, status.and_then(|status| status.local_port)) {
+    if let Some(hint) = consumer_ssh_command(
+        candidate.kind,
+        &candidate.local_bind,
+        status.and_then(|status| status.local_port),
+        candidate.user.as_deref(),
+    ) {
         children.push(
             text(hint)
                 .key(format!("consume-hint-{index}"))
@@ -2301,10 +2337,6 @@ fn runtime_line(
 
 /// The ssh command the Tauri client showed for a forwarded SSH row once the engine reported the
 /// port it actually bound.
-fn ssh_hint(row: &Candidate, port: Option<u16>) -> Option<String> {
-    consumer_ssh_command(row.kind, &row.local_bind, port, row.user.as_deref())
-}
-
 fn kind_label(kind: ServiceKind) -> &'static str {
     match kind {
         ServiceKind::Tcp => t!("services.kind.tcp"),
@@ -2568,6 +2600,13 @@ fn share_panel(panel: &SharePanel, k: &Kit) -> El {
     let command = ready.bundle.cli_command.clone();
     let png = ready.bundle.qr_png.clone();
     let file_name = format!("{}-invite.png", panel.service);
+    // Snapshotted now, on the frame the button is pressed: the dialog is asynchronous, so reading
+    // the open panel when it answers would save whichever row the user moved to by then.
+    let saved = SavedShare {
+        kind: panel.kind,
+        service: panel.service.clone(),
+    };
+    let save_png = png.clone();
     let mut actions = vec![
         Button::new(t!("services.share.copy_code"))
             .variant(ButtonVariant::Neutral)
@@ -2599,20 +2638,24 @@ fn share_panel(panel: &SharePanel, k: &Kit) -> El {
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
             .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                let tag = saved.clone();
+                let png = save_png.clone();
                 tx.save_file(
                     FileDialogOptions {
                         title: t!("services.share.save_title").to_owned(),
                         file_name: Some(file_name.clone()),
                         ..FileDialogOptions::default()
                     },
-                    |s: &mut State, answer, _| {
+                    move |s: &mut State, answer, _| {
                         // The dialog only chose the place; the write is a task, and its answer
                         // comes back through `poll` as the card's own line.
                         match answer {
-                            Ok(Some(path)) => s.save_share_png(path),
+                            Ok(Some(path)) => {
+                                s.save_share_png(tag.kind, tag.service.clone(), path, png.clone());
+                            }
                             Ok(None) => {}
                             Err(error) => {
-                                s.apply_share_saved(Err(error.to_string()));
+                                s.apply_share_saved(tag.clone(), Err(error.to_string()));
                             }
                         }
                     },

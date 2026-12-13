@@ -930,7 +930,10 @@ enum Job {
 }
 
 /// What the worker thread answers with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is manual because [`StoreEvent::Secret`] carries a keychain value: a log line or a panic
+/// message must not be the one place a `shared_secret` is printed.
+#[derive(Clone, PartialEq, Eq)]
 pub enum StoreEvent {
     /// The document reached the disk.
     Saved,
@@ -947,6 +950,22 @@ pub enum StoreEvent {
     SecretsReady,
     /// A file or keychain call failed; the message is the platform's own.
     Failed(String),
+}
+
+impl fmt::Debug for StoreEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreEvent::Saved => f.write_str("Saved"),
+            // The reference is a key, not a credential; the value never prints.
+            StoreEvent::Secret { reference, secret } => f
+                .debug_struct("Secret")
+                .field("reference", reference)
+                .field("secret", &secret.as_ref().map(|_| "\u{2026}"))
+                .finish(),
+            StoreEvent::SecretsReady => f.write_str("SecretsReady"),
+            StoreEvent::Failed(message) => f.debug_tuple("Failed").field(message).finish(),
+        }
+    }
 }
 
 /// The handle the app holds: jobs go out on a channel, events come back through the waker.
@@ -1211,6 +1230,33 @@ mod tests {
     }
 
     // --- connection model -------------------------------------------------------------------
+
+    /// A secret's *value* is a keychain credential; the reference is a key. `Debug` is what a log
+    /// line or a panic message prints, so only the reference may appear there.
+    #[test]
+    fn a_secret_event_never_prints_the_secret() {
+        let event = StoreEvent::Secret {
+            reference: "expose/web".to_owned(),
+            secret: Some("feedfacecafebeef-do-not-print".to_owned()),
+        };
+        let printed = format!("{event:?}");
+        assert!(!printed.contains("do-not-print"), "{printed}");
+        assert!(
+            printed.contains("expose/web"),
+            "the key still names it: {printed}"
+        );
+        assert!(printed.contains('\u{2026}'), "{printed}");
+
+        // `None` means "the keychain has no such secret", which is not a credential.
+        let empty = format!(
+            "{:?}",
+            StoreEvent::Secret {
+                reference: "expose/web".to_owned(),
+                secret: None,
+            }
+        );
+        assert!(empty.contains("None"), "{empty}");
+    }
 
     #[test]
     fn a_fresh_document_is_official_with_every_override_unset() {

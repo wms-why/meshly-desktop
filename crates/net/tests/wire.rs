@@ -439,6 +439,68 @@ fn a_transient_mint_failure_keeps_the_token_it_had() {
     assert!(!client.session_expired());
 }
 
+/// Every way a mint can end settles exactly one attempt, and nothing else settles one: the counter
+/// is what the app's retry cooldown is armed from, so a double count would be a double wait and a
+/// missing one would be a mint loop.
+#[test]
+fn every_mint_outcome_settles_exactly_one_attempt() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+
+    // 200: a token.
+    let before = client.mint_settled();
+    client.mint_token(NODE_ID);
+    wait_for(
+        &mut client,
+        |client| client.mint_settled() == before + 1,
+        "the delivered mint to settle once",
+    );
+    assert!(client.entitlement().is_some());
+
+    // 503: no signing key. Still one settled attempt, and no banner.
+    let before = client.mint_settled();
+    client.mint_token("unsigned");
+    wait_for(
+        &mut client,
+        |client| client.mint_settled() == before + 1,
+        "the unconfigured mint to settle once",
+    );
+    assert!(client.entitlement().is_none());
+    assert!(client.error().is_none());
+
+    // 500: a transient failure. One settled attempt and one banner.
+    let before = client.mint_settled();
+    client.mint_token("boom");
+    wait_for(
+        &mut client,
+        |client| client.mint_settled() == before + 1,
+        "the failed mint to settle once",
+    );
+    assert!(client.error().is_some());
+
+    // 401: the session is over. Still exactly one settled attempt — `SessionExpired` is a reason,
+    // not a second settlement.
+    let before = client.mint_settled();
+    client.mint_token("expired");
+    wait_for(
+        &mut client,
+        |client| client.session_expired() && client.mint_settled() == before + 1,
+        "the 401 mint to settle once",
+    );
+
+    // And no further frame moves it: the counter only moves on a `MintSettled` event.
+    let settled = client.mint_settled();
+    for _ in 0..20 {
+        client.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        client.mint_settled(),
+        settled,
+        "draining the inbox again is not another settlement"
+    );
+}
+
 /// A 401 on a mint is not a transient failure: the session is over, everything it stood for is
 /// dropped in one batch, and the event says what happened instead of a generic banner.
 #[test]
@@ -480,6 +542,59 @@ fn an_expired_session_on_mint_clears_everything_and_says_so() {
     assert!(!client.session_expired());
 }
 
+/// Self-hosted mode has no account, so the cached token goes with it — and coming back to official
+/// mints a fresh one rather than reusing a credential nobody is signed in for.
+#[test]
+fn a_mode_round_trip_drops_the_cached_token_and_mints_a_fresh_one() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    let cookie = take_cookie(&mut client).expect("the sign-in left a cookie to persist");
+    client.mint_token(NODE_ID);
+    wait_for(
+        &mut client,
+        |client| client.entitlement().is_some(),
+        "the first token",
+    );
+
+    // Official -> self-hosted: the token is dropped locally and queued for erasure from the
+    // keychain, in the same call that turns the account service off.
+    client.set_enabled(false);
+    assert!(
+        client.entitlement().is_none(),
+        "the mirror is cleared before the thread even answers"
+    );
+    assert_eq!(
+        client.take_entitlement_update(),
+        Some(None),
+        "and the app is told to erase the keychain entry"
+    );
+
+    // Self-hosted -> official: the app restores the cookie it kept, and the next mint is a real
+    // request rather than a cached token handed back.
+    client.set_enabled(true);
+    client.restore_cookie(cookie);
+    wait_for(
+        &mut client,
+        |client| client.session().signed_in(),
+        "the restored session",
+    );
+    assert!(
+        client.entitlement().is_none(),
+        "nothing came back by itself"
+    );
+    let before = client.mint_settled();
+    client.mint_token(NODE_ID);
+    wait_for(
+        &mut client,
+        |client| client.mint_settled() == before + 1,
+        "the fresh mint to settle",
+    );
+    assert!(
+        client.entitlement().is_some(),
+        "a new token was minted after the round trip"
+    );
+}
+
 /// A rename updates the row the server keeps, and the client reports it and then re-reads the
 /// lists: the device name a view draws, and the device name on the services it shares, come from
 /// one answer.
@@ -514,7 +629,9 @@ fn a_rename_reaches_the_server_and_the_lists_follow() {
     );
 }
 
-/// A refused name is the server's reason, not a status code: the row keeps the name it had.
+/// A refused name is the server's reason, not a status code: the row keeps the name it had, and
+/// the refusal belongs to the Devices page rather than to the account banner every other call
+/// shares.
 #[test]
 fn a_refused_rename_reports_the_reason_and_changes_nothing() {
     let fake = Fake::start();
@@ -523,15 +640,24 @@ fn a_refused_rename_reports_the_reason_and_changes_nothing() {
     client.rename_device("dev-1", "   ");
     wait_for(
         &mut client,
-        |client| client.error().is_some(),
+        |client| client.device_error().is_some(),
         "the refusal",
     );
     assert_eq!(
-        client.error(),
+        client.device_error(),
         Some(&ApiError::Refused {
             status: 400,
             reason: "name".to_owned(),
         })
+    );
+    assert!(
+        client.take_device_error().is_some(),
+        "the Devices page is the reader that consumes it"
+    );
+    assert_eq!(client.device_error(), None);
+    assert!(
+        client.error().is_none(),
+        "a device refusal is not the shared banner"
     );
     assert_eq!(client.devices()[0].name, "my-macbook");
     assert_eq!(client.take_device_renamed(), None);
@@ -547,11 +673,11 @@ fn renaming_an_unknown_device_is_not_found() {
     client.rename_device("dev-unknown", "whatever");
     wait_for(
         &mut client,
-        |client| client.error().is_some(),
+        |client| client.device_error().is_some(),
         "the not-found answer",
     );
     assert_eq!(
-        client.error(),
+        client.device_error(),
         Some(&ApiError::Refused {
             status: 404,
             reason: "not-found".to_owned(),
@@ -560,11 +686,13 @@ fn renaming_an_unknown_device_is_not_found() {
     assert_eq!(client.take_device_renamed(), None);
 }
 
-/// A 401 on a rename means the session is over: the same teardown a failed mint does.
+/// A 401 on a rename means the session is over: the same teardown a failed mint does - and, unlike
+/// a mint, it does not settle one, so the app's retry cooldown is not armed by it.
 #[test]
 fn an_expired_session_on_a_rename_clears_everything() {
     let fake = Fake::start();
     let mut client = signed_in_client(&fake, "good");
+    let settled_before = client.mint_settled();
 
     client.rename_device("dev-expired", "lab-box");
     wait_for(
@@ -577,7 +705,17 @@ fn an_expired_session_on_a_rename_clears_everything() {
     assert!(client.devices().is_empty());
     assert!(client.services().is_empty());
     assert!(client.error().is_none());
+    assert_eq!(
+        client.take_device_error(),
+        None,
+        "a 401 is not a device failure"
+    );
     assert_eq!(client.take_device_renamed(), None);
+    assert_eq!(
+        client.mint_settled(),
+        settled_before,
+        "a rename has nothing to do with a mint attempt"
+    );
 }
 
 /// A delete removes the device and everything hanging off it; the refreshed list is what shows it,
@@ -612,24 +750,28 @@ fn deleting_an_unknown_device_is_not_found() {
     client.delete_device("dev-unknown");
     wait_for(
         &mut client,
-        |client| client.error().is_some(),
+        |client| client.device_error().is_some(),
         "the not-found answer",
     );
     assert_eq!(
-        client.error(),
+        client.device_error(),
         Some(&ApiError::Refused {
             status: 404,
             reason: "not-found".to_owned(),
         })
     );
+    assert!(client.error().is_none(), "and not the shared banner");
     assert_eq!(client.devices().len(), 1, "nothing was removed");
     assert_eq!(client.take_device_deleted(), None);
 }
 
+/// A 401 on a delete tears the session down — and leaves the mint counter alone, so a download that
+/// happens to be running is not "settled" by an unrelated device call.
 #[test]
-fn an_expired_session_on_a_delete_clears_everything() {
+fn an_expired_session_on_a_delete_clears_everything_without_settling_a_mint() {
     let fake = Fake::start();
     let mut client = signed_in_client(&fake, "good");
+    let settled_before = client.mint_settled();
 
     client.delete_device("dev-expired");
     wait_for(
@@ -640,6 +782,11 @@ fn an_expired_session_on_a_delete_clears_everything() {
     assert!(!client.session().signed_in());
     assert!(client.devices().is_empty());
     assert_eq!(client.take_device_deleted(), None);
+    assert_eq!(
+        client.mint_settled(),
+        settled_before,
+        "a 401 on a delete is not a settled mint"
+    );
 }
 
 /// An id that is not one path segment is refused before anything is sent: a value from a

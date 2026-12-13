@@ -191,6 +191,9 @@ impl Worker {
         self.shared.emit(Event::Services(Vec::new()));
         self.shared.emit(Event::Devices(Vec::new()));
         self.shared.emit(Event::Groups(Vec::new()));
+        // The token is the account's. Dropping it here is what keeps a later switch back to
+        // official from reusing a credential nobody is signed in for.
+        self.shared.emit(Event::Entitlement(None));
     }
 
     // --- Refresh ------------------------------------------------------------------------------
@@ -327,27 +330,55 @@ impl Worker {
 
     // --- Rename and delete ----------------------------------------------------------------------
 
+    /// Runs one device mutation and turns its three possible endings into the one event stream it
+    /// belongs to.
+    ///
+    /// `Some` is the answer, and the caller emits its own success event. `None` means the attempt
+    /// ended without one: a 401 is the shared expired-session teardown, and anything else (a
+    /// refusal, a 404, a transport failure, a runtime that would not start) is
+    /// [`Event::DeviceFailed`]. Never [`Event::Failed`]: that banner is shared with the refresh and
+    /// the mint, and a stale one must not be read as this rename's reason.
+    fn device_call<T, Fut>(
+        &mut self,
+        build: impl FnOnce(reqwest::Client, Endpoint) -> Fut,
+    ) -> Option<T>
+    where
+        Fut: Future<Output = Result<T, ApiError>>,
+    {
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let outcome = match self.block_on(build(http, endpoint)) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.shared.emit(Event::DeviceFailed(error));
+                return None;
+            }
+        };
+        match outcome {
+            Ok(value) => Some(value),
+            Err(ApiError::Unauthorized) => {
+                self.session_expired();
+                None
+            }
+            Err(error) => {
+                self.shared.emit(Event::DeviceFailed(error));
+                None
+            }
+        }
+    }
+
     /// Renames one device, then asks for the lists again.
     ///
     /// A rename lands in three places a view reads: the device's own row, the device name on every
-    /// service it shares, and nothing else — but only the server knows the trimmed name and the
+    /// service it shares, and nothing else - but only the server knows the trimmed name and the
     /// order the rows come back in, so the refresh is what makes the page and the server agree.
     fn rename_device(&mut self, id: &str, name: &str) {
-        let http = self.http.clone();
-        let endpoint = self.endpoint.clone();
         let target = id.to_owned();
         let wanted = name.to_owned();
-        let outcome = match self
-            .block_on(async move { api::rename_device(&http, &endpoint, &target, &wanted).await })
-        {
-            Ok(outcome) => outcome,
-            // The runtime would not come up: nothing was attempted, so the session is intact.
-            Err(error) => return self.shared.emit(Event::Failed(error)),
-        };
-        let stored = match outcome {
-            Ok(stored) => stored,
-            Err(ApiError::Unauthorized) => return self.session_expired(),
-            Err(error) => return self.shared.emit(Event::Failed(error)),
+        let Some(stored) = self.device_call(move |http, endpoint| async move {
+            api::rename_device(&http, &endpoint, &target, &wanted).await
+        }) else {
+            return;
         };
         self.shared.emit(Event::DeviceRenamed {
             id: id.to_owned(),
@@ -361,19 +392,14 @@ impl Worker {
     /// The delete itself is the server's cascade; the refresh is what takes the row out of the
     /// device list and the device count out of every group that had it.
     fn delete_device(&mut self, id: &str) {
-        let http = self.http.clone();
-        let endpoint = self.endpoint.clone();
         let target = id.to_owned();
-        let outcome = match self
-            .block_on(async move { api::delete_device(&http, &endpoint, &target).await })
+        if self
+            .device_call(move |http, endpoint| async move {
+                api::delete_device(&http, &endpoint, &target).await
+            })
+            .is_none()
         {
-            Ok(outcome) => outcome,
-            Err(error) => return self.shared.emit(Event::Failed(error)),
-        };
-        match outcome {
-            Ok(()) => (),
-            Err(ApiError::Unauthorized) => return self.session_expired(),
-            Err(error) => return self.shared.emit(Event::Failed(error)),
+            return;
         }
         self.shared.emit(Event::DeviceDeleted(id.to_owned()));
         self.refresh();
@@ -391,6 +417,7 @@ impl Worker {
                 // The runtime itself would not come up. Not a session problem unless it says so.
                 Err(ApiError::Unauthorized) => {
                     self.session_expired();
+                    self.shared.emit(Event::MintSettled);
                     return;
                 }
                 Err(error) => {
@@ -406,8 +433,15 @@ impl Worker {
             // A 401 on a call that needs the session is not a transient error: the cookie is gone
             // and everything it stood for goes with it.
             Err(ApiError::Unauthorized) => self.session_expired(),
-            Err(error) => self.mint_failed(error),
+            Err(error) => {
+                self.mint_failed(error);
+                return;
+            }
         }
+        // Exactly one `MintSettled` per attempt, whichever way it ended: this is the only event
+        // that moves the counter the app watches, so every early return above either emitted it
+        // (`mint_failed`) or emits it here.
+        self.shared.emit(Event::MintSettled);
     }
 
     /// A mint that failed for a reason that is not the session's fault: a 500, a transport error, a

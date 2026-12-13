@@ -21,13 +21,15 @@
 //! items only when one of those changed — and, for the same reason, the labels follow the catalog
 //! when the language is switched.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rune::login_item::{self, LoginItemStatus};
 use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Waker};
 
 use crate::i18n::{t, tf, tn};
+use crate::state::PublishKind;
 
 /// The app's reverse-DNS id: the bundle identifier `scripts/mac-app` writes, the tray's name on
 /// Linux, the login item's file name off macOS, and the notification identity on Windows.
@@ -93,12 +95,26 @@ impl LoginItem {
     }
 }
 
+/// The share panel a queued PNG write belongs to.
+///
+/// Carried through the task thread so an answer that lands after the user switched panels is
+/// applied to the panel that asked for it — or dropped, rather than printed on the new one as if
+/// the new one's code had been saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedShare {
+    pub kind: PublishKind,
+    pub service: String,
+}
+
+/// A task's answer for a file it was asked to write.
+pub type SavedFile = (SavedShare, Result<PathBuf, String>);
+
 /// What a task thread reports back.
 enum Message {
     Login(Result<LoginItemStatus, String>),
-    /// A file a task wrote for the user (the share panel's QR PNG): the path it landed on, or why
-    /// it did not.
-    Saved(Result<PathBuf, String>),
+    /// A file a task wrote for the user (the share panel's QR PNG): which panel asked, the path it
+    /// landed on, or why it did not.
+    Saved(SavedFile),
 }
 
 /// The app's handle to everything outside the window.
@@ -122,8 +138,8 @@ pub struct System {
     /// many frames have been spent on it.
     tray_due: bool,
     frame_tries: u8,
-    /// The last file a task wrote, waiting for `take_saved`.
-    saved: Option<Result<PathBuf, String>>,
+    /// The last file a task wrote, waiting for `take_saved`, with the panel that asked for it.
+    saved: Option<SavedFile>,
 }
 
 impl Default for System {
@@ -267,25 +283,32 @@ impl System {
     /// Writes `bytes` to `path` on a task thread: a file write is I/O, and the frame thread runs
     /// one frame at a time and never blocks (`AGENTS.md`).
     ///
-    /// The answer — the path, or the OS's own error — arrives through the inbox and is read by
-    /// [`System::take_saved`] on a later frame, exactly like the login item's.
-    pub fn write_file(&mut self, path: PathBuf, bytes: Vec<u8>) {
+    /// The answer — the path, or the OS's own error — arrives through the inbox tagged with `tag`
+    /// and is read by [`System::take_saved`] on a later frame, exactly like the login item's.
+    ///
+    /// The write itself is atomic and private: a sibling temp file at `0o600` is renamed over the
+    /// target, so a QR PNG (a credential: it is a way into the service) is never readable by another
+    /// local account and never exists half-written.
+    pub fn write_file(&mut self, path: PathBuf, bytes: Vec<u8>, tag: SavedShare) {
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker);
+        // A copy for the failure path: the closure takes the original.
+        let failed_tag = tag.clone();
         let spawned = rune::task::spawn("meshly-save-file", move || {
-            let result = std::fs::write(&path, &bytes)
+            let result = write_private(&path, &bytes)
                 .map(|()| path.clone())
                 .map_err(|error| format!("{}: {error}", path.display()));
-            report(&inbox, &waker, Message::Saved(result));
+            report(&inbox, &waker, Message::Saved((tag, result)));
         });
         if let Err(error) = spawned {
-            self.saved = Some(Err(error.to_string()));
+            // The tag still matches, so the panel that asked gets the reason instead of silence.
+            self.saved = Some((failed_tag, Err(error.to_string())));
         }
     }
 
     /// The last file write's answer, oldest first (there is at most one queued: the panel's save
     /// button replaces its own notice).
-    pub fn take_saved(&mut self) -> Option<Result<PathBuf, String>> {
+    pub fn take_saved(&mut self) -> Option<SavedFile> {
         self.saved.take()
     }
 
@@ -359,6 +382,48 @@ impl System {
         }
         let _ = rune::task::spawn("meshly-notify", move || rune_notify::remove(&[id.as_str()]));
     }
+}
+
+/// Writes `bytes` to `path` atomically and with restrictive permissions.
+///
+/// A QR PNG is a credential — it is a way into the published service — so it is written the way a
+/// secret file is: a sibling temp file created `0o600` (a rename is only atomic on one filesystem,
+/// and a temp name a concurrent save cannot collide with), then renamed over the target. A failed
+/// write removes the temp file rather than leaving a partial image behind.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().map_or_else(
+        || "share.png".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    // The pid keeps two processes apart; the nanosecond keeps two saves in one process apart.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    let temp = dir.join(format!(".{name}.{}.{nonce}.tmp", std::process::id()));
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Nothing is readable until the rename lands, and what lands is 0600.
+        options.mode(0o600);
+    }
+    let written = (|| {
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// Queues one answer and asks for a frame. The waker is cloned out before it is called: it belongs

@@ -207,6 +207,28 @@ fn click(rt: &mut Runtime<State>, key: &str) {
     rt.click(key);
 }
 
+/// Presses a share panel's Save button the way the view does: the panel's QR bytes and its
+/// `(kind, service)` identity are snapshotted now, because the OS dialog answers later and the user
+/// may have opened another row by then.
+fn save_share(rt: &mut Runtime<State>, path: PathBuf) {
+    rt.update(|s, _| {
+        let (kind, service, png) = s
+            .share
+            .as_ref()
+            .and_then(|panel| {
+                panel.ready.as_ref().map(|ready| {
+                    (
+                        panel.kind,
+                        panel.service.clone(),
+                        ready.bundle.qr_png.clone(),
+                    )
+                })
+            })
+            .expect("an open share panel with a code");
+        s.save_share_png(kind, service, path, png);
+    });
+}
+
 /// Focuses a text field and types into it through the runtime's own input path.
 fn fill(rt: &mut Runtime<State>, key: &str, text: &str) {
     rt.click(key);
@@ -532,6 +554,18 @@ fn starting_the_engine_shows_the_real_node_id_on_overview() {
     let _guard = lock_locale();
     let expected = meshly_engine::node_id(Some(identity_path())).expect("the identity's NodeID");
     let mut rt = app_runtime();
+    // The keychain seam is process-wide, so another test's control-plane token can be in hand
+    // here. This test is about the identity: with nothing to register the control plane is
+    // `NotConfigured`, not "unregistered", and that is a fact about this document rather than
+    // about test order.
+    rt.update(|s, _| {
+        s.secrets
+            .remove(&secret_reference(SecretScope::ControlPlane, "", ""));
+    });
+    assert!(
+        rt.state.legacy_group_token().is_none(),
+        "a leftover group token would turn this document into one with something to dial"
+    );
 
     // Nothing is read until the user starts the engine.
     assert!(rt.state.engine.node_id().is_none());
@@ -1728,7 +1762,7 @@ fn the_share_panel_is_drawn_with_every_control() {
     // Save it: the write is a task, and the card says where the file went.
     let path = std::env::temp_dir().join(format!("meshly-share-{}.png", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    rt.update(|s, _| s.save_share_png(path.clone()));
+    save_share(&mut rt, path.clone());
     wait_for(&mut rt, "the QR PNG to land", |s| {
         s.share
             .as_ref()
@@ -1886,7 +1920,7 @@ fn a_rebuilt_code_drops_the_previous_save_notice() {
     let path =
         std::env::temp_dir().join(format!("meshly-share-rebuild-{}.png", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    rt.update(|s, _| s.save_share_png(path.clone()));
+    save_share(&mut rt, path.clone());
     wait_for(&mut rt, "the QR PNG to land", |s| {
         s.share
             .as_ref()
@@ -4509,11 +4543,13 @@ fn a_short_lived_token_does_not_become_a_mint_loop() {
     rt.update(|s, _| {
         assert!(s.sync_entitlement_at(unix, now));
         // The answer is a token, but one that already satisfies the renewal check: twelve hours.
+        // `MintSettled` follows it, exactly as `Worker::mint_token` emits it.
         s.net.inject(Event::Entitlement(Some(entitlement(
             unix + 12 * 3_600,
             FAKE_NODE,
             "short.lived.token",
         ))));
+        s.net.inject(Event::MintSettled);
         s.sync_net();
     });
     assert!(!rt.state.entitlement_refreshing());
@@ -5052,4 +5088,694 @@ fn a_self_hosted_launch_starts_with_diagnostics_off() {
     // send in this mode.
     state.diagnostics_allowed = true;
     assert!(!state.effective_diagnostics());
+}
+
+// --- Post-review regressions ---------------------------------------------------------------
+//
+// One test per finding from the code review: each names the bug it would have caught, so a
+// regression fails with a sentence rather than a diff.
+
+/// A `State` whose document is its own temp file and whose engine identity is the shared test one.
+///
+/// `store_path()` is process-wide (so the shell tests do not race each other's screenshots), which
+/// makes it useless for "did this get written to disk": another test's save could be the last
+/// writer. A persistence test therefore owns a file of its own and polls it.
+fn isolated_state(tag: &str) -> (State, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("meshly-doc-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp document directory");
+    let path = dir.join("settings.json");
+    let mut state = State::with_store(
+        Store::default(),
+        path.clone(),
+        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+    );
+    state.engine.configure(EngineConfig {
+        identity_path: Some(identity_path().to_path_buf()),
+        ..EngineConfig::default()
+    });
+    (state, path)
+}
+
+/// The document once the store worker has written it. `persist` is a job on that thread, so a test
+/// that has only edited state has to give the write a moment.
+fn wait_document(path: &Path) -> Store {
+    let start = Instant::now();
+    loop {
+        // `Store::load_from` treats a missing file as a fresh install, which is right for a launch
+        // and useless here: a test that asserts on the document has to wait for one to exist.
+        if path.exists() {
+            let (store, _) = Store::load_from(path).expect("the document is valid JSON");
+            return store;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the document at {} was never written",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `add_expose`, `add_static` and `add_ssh` each file a secret in the keychain, so the row that
+/// names it has to reach the document in the same breath: quitting before Apply & Start used to
+/// lose the row and leave an orphaned secret behind.
+#[test]
+fn adding_a_published_row_persists_it_without_apply() {
+    let _guard = lock_locale();
+    let (mut s, path) = isolated_state("add-persists");
+    let root = static_root().to_str().expect("utf-8 path").to_owned();
+
+    s.forms.expose_name.text = "web".to_owned();
+    s.forms.expose_addr.text = "127.0.0.1:8080".to_owned();
+    assert!(s.add_expose(), "{:?}", s.notice);
+    assert!(
+        s.dirty,
+        "and the running config is stale, which Apply is for"
+    );
+
+    s.forms.static_name.text = "files".to_owned();
+    s.forms.static_dir.text = root;
+    assert!(s.add_static(), "{:?}", s.notice);
+
+    s.forms.ssh_name.text = "box".to_owned();
+    s.forms.ssh_addr.text = "127.0.0.1:22".to_owned();
+    assert!(s.add_ssh(), "{:?}", s.notice);
+
+    // No `apply()`, no engine start: the document alone has to carry all three rows.
+    let saved = wait_document(&path);
+    assert_eq!(saved.expose.len(), 1, "the local TCP row was written");
+    assert_eq!(saved.expose[0].name, "web");
+    assert_eq!(saved.statics.len(), 1, "the static folder was written");
+    assert_eq!(saved.statics[0].name, "files");
+    assert_eq!(saved.ssh.len(), 1, "the SSH server was written");
+    assert_eq!(saved.ssh[0].name, "box");
+}
+
+/// A manual Start hands the engine the document's config first. Before this, `auto_start = false`
+/// or a Start pressed before the keychain answered started it with `EngineConfig::default()` — the
+/// official control plane, no services — which in self-hosted mode dials the wrong server.
+#[test]
+fn a_manual_start_in_self_hosted_mode_dials_the_configured_server() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| {
+        s.set_auto_start(false);
+        s.store.connection.self_hosted.url = Some("https://mesh.example.com".to_owned());
+        assert!(s.set_connection_mode(meshly_store::ConnectionMode::SelfHosted));
+    });
+    assert!(!rt.state.auto_start_enabled());
+
+    rt.update(|s, _| s.start_engine());
+    let config = rt.state.engine.config();
+    assert!(
+        matches!(
+            config.server,
+            meshly_engine::ServerTarget::SelfHosted { .. }
+        ),
+        "a self-hosted install must never start on the official plane: {:?}",
+        config.server
+    );
+    assert!(
+        matches!(
+            rt.state.server_target(),
+            meshly_engine::ServerTarget::SelfHosted { .. }
+        ),
+        "and it is the document's target, not a default"
+    );
+}
+
+/// Leaving official mode drops the entitlement token — in memory, in the keychain and in the
+/// running engine — and coming back mints a fresh one instead of reusing a credential nobody is
+/// signed in for.
+#[test]
+fn a_mode_round_trip_drops_the_token_and_mints_a_fresh_one() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    signed_in_and_running(&mut rt, "ada@example.com");
+    let now = Instant::now();
+    let unix = 1_765_000_000;
+
+    rt.update(|s, _| {
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            unix + 3 * 86_400,
+            FAKE_NODE,
+            "official.token",
+        ))));
+        s.sync_net();
+    });
+    wait_secret(&mut rt, &entitlement_reference(), Some("official.token"));
+    assert_eq!(
+        rt.state.engine.config().auth_token.as_deref(),
+        Some("official.token")
+    );
+
+    // Official -> self-hosted. `sync_net` is the step that hands the running engine the cleared
+    // token, exactly as it would on the next frame.
+    rt.update(|s, _| {
+        assert!(s.set_connection_mode(meshly_store::ConnectionMode::SelfHosted));
+        s.sync_net();
+    });
+    assert!(!rt.state.net.enabled());
+    assert!(
+        rt.state.net.entitlement().is_none(),
+        "the mirror is cleared"
+    );
+    assert_eq!(
+        rt.state.entitlement_token(),
+        None,
+        "and so is the app's copy"
+    );
+    // The running engine keeps its config until Apply & Start (`apply` is what reconfigures it),
+    // so this test is about the *cached* token: the app's copy and the keychain entry both go.
+    wait_secret(&mut rt, &entitlement_reference(), None);
+
+    // Self-hosted -> official: the account comes back, and nothing came back with it by itself.
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&opened);
+    rt.update(|s, _| {
+        s.net.opener(move |url| {
+            seen.lock().expect("opened").push(url.to_owned());
+        });
+        assert!(s.set_connection_mode(meshly_store::ConnectionMode::Official));
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Ada".to_owned(),
+            email: "ada@example.com".to_owned(),
+        })));
+    });
+    assert!(
+        rt.state.net.entitlement().is_none(),
+        "the token the previous mode threw away is not reused"
+    );
+    let asked = std::cell::Cell::new(false);
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now)));
+    assert!(asked.get(), "returning to official mints a fresh token");
+    assert!(rt.state.entitlement_refreshing());
+    assert!(
+        opened.lock().expect("opened").is_empty(),
+        "and nothing opened a browser: {:?}",
+        opened.lock().expect("opened")
+    );
+}
+
+/// A 401 during a renewal arms a one-minute cooldown for `(email, node_id)`. "Sign in again" is the
+/// user saying the session is fresh, so it clears that cooldown: signing back in with the same
+/// account must not be blocked from minting for the rest of the minute.
+#[test]
+fn signing_in_again_clears_the_mint_cooldown() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    signed_in_and_running(&mut rt, "ada@example.com");
+    let now = Instant::now();
+    let unix = 1_765_000_000;
+
+    // A mint went out and settled without a token: the cooldown is armed.
+    rt.update(|s, _| {
+        assert!(s.sync_entitlement_at(unix, now));
+        s.settle_entitlement_mint(unix, now);
+    });
+    let asked = std::cell::Cell::new(true);
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now + Duration::from_secs(5))));
+    assert!(!asked.get(), "five seconds is inside the cooldown");
+
+    // "Sign in again", with the browser stubbed out: a test must not open one.
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&opened);
+    rt.update(|s, _| {
+        s.net.opener(move |url| {
+            seen.lock().expect("opened").push(url.to_owned());
+        });
+        s.start_sign_in();
+    });
+    let asked = std::cell::Cell::new(false);
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now + Duration::from_secs(5))));
+    assert!(
+        asked.get(),
+        "a new sign-in is a new attempt, not a retry of the old one"
+    );
+}
+
+const STALE_NET_ERROR: &str = "the refresh failed";
+
+/// A refresh or a mint that failed while a rename was on the wire is not the rename's answer.
+/// `Event::DeviceFailed` is its own channel for exactly this reason.
+#[test]
+fn a_stale_net_error_is_not_reported_as_a_device_failure() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    signed_in(
+        &mut rt,
+        vec![a_device("dev-1", "my-macbook", 1_765_000_000_000, None)],
+        Vec::new(),
+    );
+
+    rt.update(|s, _| {
+        s.start_rename_device("dev-1", "my-macbook");
+        s.device_rename_input.text = "lab-box".to_owned();
+        assert!(s.submit_rename_device());
+    });
+    assert!(rt.state.device_pending, "the rename is on the wire");
+
+    rt.update(|s, _| {
+        s.net.inject(Event::Failed(meshly_net::ApiError::Transport(
+            STALE_NET_ERROR.to_owned(),
+        )));
+        s.sync_net();
+    });
+    assert!(
+        rt.state.device_notice.is_none(),
+        "a failed refresh is not this rename's reason: {:?}",
+        rt.state.device_notice
+    );
+    assert!(
+        rt.state.device_pending,
+        "the rename is still on the wire — nothing has answered it"
+    );
+    assert!(
+        rt.state.account_error().is_some(),
+        "the account banner keeps its own line"
+    );
+
+    // And the device's own failure is what lands in the section.
+    rt.update(|s, _| {
+        s.net
+            .inject(Event::DeviceFailed(meshly_net::ApiError::Refused {
+                status: 400,
+                reason: "name".to_owned(),
+            }));
+        s.sync_net();
+    });
+    assert_eq!(rt.state.device_notice.as_deref(), Some("name"));
+    assert!(!rt.state.device_pending);
+}
+
+/// A 401 tears the session down; an editor or a confirmation left behind would be answering a
+/// question about a row that is no longer there.
+#[test]
+fn an_expired_session_closes_device_editing_even_before_the_list_empties() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    signed_in(
+        &mut rt,
+        vec![a_device("dev-1", "my-macbook", 1_765_000_000_000, None)],
+        Vec::new(),
+    );
+
+    // A rename in flight, and only the expiry event — no `Devices` batch, so the orphan-row check
+    // cannot be what closes it.
+    rt.update(|s, _| {
+        s.start_rename_device("dev-1", "my-macbook");
+        s.device_rename_input.text = "lab-box".to_owned();
+        assert!(s.submit_rename_device());
+        s.net.inject(Event::SessionExpired);
+        s.sync_net();
+    });
+    assert!(!rt.state.device_pending, "not stuck waiting for a rename");
+    assert!(rt.state.device_rename.is_none());
+
+    // The same for a delete confirmation the user already answered.
+    rt.update(|s, _| {
+        s.start_rename_device("dev-1", "my-macbook");
+        s.request_delete_device("dev-1");
+    });
+    rt.update(|s, _| {
+        s.net.inject(Event::SessionExpired);
+        s.sync_net();
+    });
+    assert!(rt.state.device_delete_confirm.is_none());
+}
+
+/// The three published kinds share one capability matrix, so an `[[ssh]]` row draws the same
+/// `enabled` switch an `[[expose]]` row does: off keeps the row and its secret in the document,
+/// takes it out of the engine tables, and takes its Share button and panel with it.
+#[test]
+fn a_published_ssh_row_has_its_own_switch() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "ssh-name", "box");
+    fill(&mut rt, "ssh-addr", "127.0.0.1:22");
+    click(&mut rt, "ssh-add");
+    assert_eq!(rt.state.store.ssh.len(), 1, "{:?}", rt.state.notice);
+
+    let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "ssh-0-enabled").is_some(),
+        "the switch is drawn: {:?}",
+        labels(&tree)
+    );
+    assert!(node(&tree, "ssh-0-share").is_some());
+    assert_eq!(
+        rt.state.services().ssh.len(),
+        1,
+        "an enabled server is published"
+    );
+
+    // Off, through the control the user has.
+    click(&mut rt, "ssh-0-enabled");
+    assert!(!rt.state.store.ssh[0].enabled);
+    assert!(
+        rt.state.services().ssh.is_empty(),
+        "a disabled server is not handed to the engine"
+    );
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "ssh-0-disabled").is_some(), "the row says why");
+    assert!(
+        node(&tree, "ssh-0-share").is_none(),
+        "and offers nothing to share: {:?}",
+        labels(&tree)
+    );
+
+    // Back on.
+    click(&mut rt, "ssh-0-enabled");
+    assert!(rt.state.store.ssh[0].enabled);
+    assert_eq!(rt.state.services().ssh.len(), 1);
+    assert!(node(&nodes(&mut rt), "ssh-0-share").is_some());
+
+    // An open panel goes with the row when it is switched off.
+    click(&mut rt, "ssh-0-share");
+    assert!(rt.state.share.is_some(), "the panel opened");
+    rt.update(|s, _| s.toggle_ssh(0));
+    assert!(
+        rt.state.share.is_none(),
+        "a code for a service the server does not know is not left on screen"
+    );
+}
+
+/// The `[[ssh]]` switch is the document's, like every other row control.
+#[test]
+fn the_ssh_switch_is_persisted() {
+    let _guard = lock_locale();
+    let (mut s, path) = isolated_state("ssh-toggle");
+    s.forms.ssh_name.text = "box".to_owned();
+    s.forms.ssh_addr.text = "127.0.0.1:22".to_owned();
+    assert!(s.add_ssh(), "{:?}", s.notice);
+    s.toggle_ssh(0);
+    let saved = wait_document(&path);
+    assert_eq!(saved.ssh.len(), 1);
+    assert!(
+        !saved.ssh[0].enabled,
+        "the switch reaches settings.json, not only memory"
+    );
+}
+
+/// While a renewal is on the wire an expired token is expected: the card says it is refreshing
+/// rather than telling the user to sign in for something the app is already doing.
+#[test]
+fn a_token_being_renewed_is_not_a_sign_in_prompt() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    signed_in_and_running(&mut rt, "ada@example.com");
+    rt.update(|s, _| {
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            1_000,
+            FAKE_NODE,
+            "expired.token",
+        ))));
+        s.sync_net();
+        assert!(s.sync_entitlement_at(1_765_000_000, Instant::now()));
+        s.tab = Tab::Overview;
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "capability-refreshing").is_some());
+    assert!(
+        node(&tree, "capability-warning").is_none(),
+        "an expired token that is being renewed is not a reason to sign in: {:?}",
+        labels(&tree)
+    );
+}
+
+/// Switching back to official resets the connection block but not the launch preference: the switch
+/// is about this install, not about any server.
+#[test]
+fn clearing_the_connection_keeps_the_launch_preference() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| {
+        s.set_auto_start(false);
+        assert!(s.set_connection_mode(meshly_store::ConnectionMode::SelfHosted));
+        s.store.connection.self_hosted.url = Some("https://mesh.example.com".to_owned());
+        s.clear_connection();
+        assert!(
+            !s.auto_start_enabled(),
+            "the launch switch survives a mode reset"
+        );
+        assert_eq!(s.connection_mode(), meshly_store::ConnectionMode::Official);
+        assert!(s.store.connection.self_hosted.is_empty());
+    });
+}
+
+/// A save is a file write on a task thread; the dialog that asked for it is asynchronous. Between
+/// the two the user may open another row's panel, and that panel must not be told about a file its
+/// own code had nothing to do with.
+#[test]
+fn a_save_that_finishes_after_switching_panels_lands_on_its_own_panel_only() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    for (name, addr) in [("console", "127.0.0.1:8080"), ("api", "127.0.0.1:8081")] {
+        fill(&mut rt, "expose-name", name);
+        fill(&mut rt, "expose-addr", addr);
+        click(&mut rt, "expose-add");
+    }
+    assert_eq!(rt.state.store.expose.len(), 2, "{:?}", rt.state.notice);
+
+    rt.update(|s, _| s.open_share(PublishKind::Expose, "console"));
+    let path = std::env::temp_dir().join(format!("meshly-share-switch-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    // Press Save on "console" (the bytes and the panel identity are snapshotted here), then move to
+    // the other row before the write answers.
+    save_share(&mut rt, path.clone());
+    rt.update(|s, _| s.open_share(PublishKind::Expose, "api"));
+
+    // The write really did run: the file is on disk.
+    let start = Instant::now();
+    while !path.exists() {
+        rt.frame(1.0 / 60.0);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the QR PNG was never written"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Give the answer every chance to land on the open panel.
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let panel = rt.state.share.as_ref().expect("the second panel is open");
+    assert_eq!(panel.service, "api");
+    assert!(
+        panel.save_notice.is_none(),
+        "the previous panel's file was reported on this one: {:?}",
+        panel.save_notice
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A QR PNG is a way into the published service, so the file it is written to is private — and it
+/// is written atomically, so a reader never sees half an image.
+#[cfg(unix)]
+#[test]
+fn a_saved_qr_png_is_private_to_the_user() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    click(&mut rt, "expose-0-share");
+
+    let path = std::env::temp_dir().join(format!("meshly-share-mode-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    save_share(&mut rt, path.clone());
+    wait_for(&mut rt, "the QR PNG to land", |s| {
+        s.share
+            .as_ref()
+            .and_then(|panel| panel.save_notice.clone())
+            .is_some()
+    });
+
+    let mode = std::fs::metadata(&path)
+        .expect("the file the card says it wrote")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "the QR file mode is {mode:o}, not 600");
+    let _ = std::fs::remove_file(&path);
+    // No temp file is left behind beside it.
+    let leftovers: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+        .expect("the temp directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with('.') && name.contains("share-mode") && name.ends_with(".tmp")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "a temp file was left: {leftovers:?}");
+}
+
+/// The four string predicates that turn a document or a pairing payload into a URL or a shell word.
+///
+/// Each one is a boundary between "a value this app produced" and "a value somebody else wrote": a
+/// bind, a login hint, a link. The cases below are the injection shapes, not the happy path.
+#[test]
+fn links_hosts_and_login_hints_are_validated_not_passed_through() {
+    use crate::state::{consumer_open_url, consumer_ssh_command, is_loopback_addr, is_web_url};
+    use meshly_store::ServiceKind;
+
+    // `is_web_url`: a scheme prefix is not a URL.
+    for good in [
+        "https://meshly.example",
+        "http://127.0.0.1:8080",
+        "https://abc.meshly.example/",
+        "https://meshly.example/x?y=1#z",
+        "https://[::1]:8443/path",
+    ] {
+        assert!(is_web_url(good), "{good:?} is a link");
+    }
+    for bad in [
+        "https://",
+        "https:///path",
+        "http://?x",
+        "https://foo bar",
+        "https://example.com/a b",
+        "https://exa\ttple.com",
+        "https://evil.com@good.example",
+        "https://example.com:notaport",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "meshly.example",
+        "",
+    ] {
+        assert!(!is_web_url(bad), "{bad:?} was accepted as a link");
+    }
+
+    // `is_loopback_addr`: a real parse, not a `127.` prefix test — `127.evil.com` is a hostname
+    // somebody else owns, and a code that names it would send a consumer off this machine.
+    for good in [
+        "127.0.0.1:8080",
+        "127.1.2.3:80",
+        "localhost:8080",
+        "LOCALHOST:8080",
+        "[::1]:8080",
+        "[0:0:0:0:0:0:0:1]:8080",
+    ] {
+        assert!(is_loopback_addr(good), "{good:?} stays on this machine");
+    }
+    for bad in [
+        "127.evil.com:8080",
+        "0.0.0.0:8080",
+        "bad;host:80",
+        "localhost:",
+        "localhost:0",
+        "localhost:notaport",
+        "[::]:8080",
+        "meshly.example:8080",
+    ] {
+        assert!(!is_loopback_addr(bad), "{bad:?} was treated as loopback");
+    }
+
+    // `is_safe_ssh_user` through its one caller: a leading `-` is an option, and a metacharacter
+    // ends the word. Neither may reach the `ssh` line.
+    for bad in [
+        "-oProxyCommand=evil",
+        "foo;rm -rf /",
+        "$(whoami)",
+        "a b",
+        "",
+        "  ",
+        "a`id`",
+        "a|b",
+    ] {
+        assert_eq!(
+            consumer_ssh_command(ServiceKind::Ssh, "127.0.0.1:0", Some(2222), Some(bad)).as_deref(),
+            Some("ssh 127.0.0.1 -p 2222"),
+            "{bad:?} was pasted into the command"
+        );
+    }
+    // A dotted, dashed, underscored login name is still a login name.
+    assert_eq!(
+        consumer_ssh_command(
+            ServiceKind::Ssh,
+            "127.0.0.1:0",
+            Some(2222),
+            Some("deploy-bot_1.eu")
+        )
+        .as_deref(),
+        Some("ssh deploy-bot_1.eu@127.0.0.1 -p 2222")
+    );
+
+    // `browser_host` through its two callers: a bind that is neither an address nor a hostname
+    // produces no button at all, rather than a URL with a junk host in it.
+    for bad in [
+        "bad;host:80",
+        "http://x",
+        "a/b:1",
+        "[zzzz]:1",
+        "host:notaport",
+    ] {
+        assert_eq!(
+            consumer_open_url(ServiceKind::Tcp, bad, Some(8080)),
+            None,
+            "{bad:?} produced a URL"
+        );
+        assert_eq!(
+            consumer_ssh_command(ServiceKind::Ssh, bad, Some(2222), None),
+            None,
+            "{bad:?} produced an ssh line"
+        );
+    }
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "my-laptop:8080", Some(8080)).as_deref(),
+        Some("http://my-laptop:8080"),
+        "a real hostname is a real host"
+    );
+
+    // A bracketed IPv6 literal still has to carry a real port: `:notaport` and a bare `:` are not
+    // one, and neither is a number no port can be.
+    assert!(!is_web_url("https://[::1]:notaport"));
+    assert!(!is_web_url("https://[::1]:"));
+    assert!(is_web_url("https://[::1]:8080"));
+    assert!(is_web_url("https://[::1]"));
+    assert!(!is_web_url("https://example.com:99999"));
+    assert!(!is_web_url("https://example.com:0"));
+    assert!(is_web_url("https://example.com:8443"));
+    for bad in ["[::1]:notaport", "[::1]:", "[::1]:99999"] {
+        assert_eq!(
+            consumer_open_url(ServiceKind::Tcp, bad, Some(8080)),
+            None,
+            "{bad:?} produced a URL"
+        );
+        assert_eq!(
+            consumer_ssh_command(ServiceKind::Ssh, bad, Some(22), None),
+            None,
+            "{bad:?} produced an ssh line"
+        );
+    }
+    // `0` is a real port in a bind string: it means "the OS picks one".
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "[::1]:0", Some(8080)).as_deref(),
+        Some("http://[::1]:8080")
+    );
 }

@@ -59,7 +59,7 @@ use meshly_telemetry::{Event as TelemetryEvent, Options as TelemetryOptions, Tel
 use meshly_updater::{DEFAULT_RELEASES_URL, Updater};
 
 use crate::i18n::{self, t, tf};
-use crate::system::{System, TrayAction};
+use crate::system::{SavedShare, System, TrayAction};
 
 /// How many log lines the pane keeps. A ring, not a file: the pane is for the last few sessions'
 /// worth of "what did the engine just do", and the lines `meshly-core` emits per tunnel are chatty.
@@ -1097,6 +1097,9 @@ impl State {
         self.forms.expose_addr.text.clear();
         self.telemetry.usage(usage::SERVICE_ADD);
         self.notice = None;
+        // The row has to outlive the process, not just the session: quitting before Apply & Start
+        // must not lose it while its keychain secret stays behind as an orphan.
+        self.touch();
         true
     }
 
@@ -1171,6 +1174,9 @@ impl State {
         self.forms.static_listing = false;
         self.telemetry.usage(usage::SERVICE_ADD);
         self.notice = None;
+        // Persisted at once, like every other row: the secret is already in the keychain, so a
+        // quit before Apply must not leave it there with no row naming it.
+        self.touch();
         true
     }
 
@@ -1338,30 +1344,44 @@ impl State {
         true
     }
 
-    /// Writes the open panel's QR PNG to `path`, off the frame thread.
+    /// Writes one share's QR PNG to `path`, off the frame thread.
     ///
     /// The dialog has already asked where and the person has already said yes; the write itself is
     /// file I/O, so it goes to a task and answers through the same inbox the login item uses.
-    pub fn save_share_png(&mut self, path: PathBuf) {
-        let Some(png) = self
-            .share
-            .as_ref()
-            .and_then(|panel| panel.ready.as_ref())
-            .map(|ready| ready.bundle.qr_png.clone())
-        else {
-            return;
-        };
-        if let Some(panel) = self.share.as_mut() {
+    ///
+    /// `kind`, `service` and `png` are snapshotted by the caller at the moment the Save button was
+    /// pressed, not read from [`State::share`] here: the OS dialog is asynchronous, so by the time
+    /// it answers the user may have opened another panel's row. The tag travels with the write so
+    /// the answer can only land on the panel that asked for it.
+    pub fn save_share_png(
+        &mut self,
+        kind: PublishKind,
+        service: String,
+        path: PathBuf,
+        png: Vec<u8>,
+    ) {
+        // Clear a previous "Saved to …" only on the panel this write belongs to.
+        if let Some(panel) = self.share.as_mut()
+            && panel.kind == kind
+            && panel.service == service
+        {
             panel.save_notice = None;
         }
-        self.system.write_file(path, png);
+        self.system
+            .write_file(path, png, SavedShare { kind, service });
     }
 
-    /// The write's answer, on the frame thread. `false` when the panel closed while it ran.
-    pub fn apply_share_saved(&mut self, result: Result<PathBuf, String>) -> bool {
+    /// The write's answer, on the frame thread.
+    ///
+    /// `false` when the open panel is not the one that asked: a save that finishes after the user
+    /// moved to another row must not put this file's path on that row's card.
+    pub fn apply_share_saved(&mut self, tag: SavedShare, result: Result<PathBuf, String>) -> bool {
         let Some(panel) = self.share.as_mut() else {
             return false;
         };
+        if panel.kind != tag.kind || panel.service != tag.service {
+            return false;
+        }
         panel.save_notice = Some(match result {
             Ok(path) => tf!("services.share.saved", "path" => path.display().to_string()),
             Err(error) => tf!("services.share.save_failed", "error" => error),
@@ -1489,6 +1509,9 @@ impl State {
         self.share_server_url().hash(&mut hasher);
         for candidate in candidates {
             candidate.label.hash(&mut hasher);
+            // The discriminant first, so the two shapes can never collide even if their payloads
+            // hash alike; then the credential itself, which is what a rebuild must react to.
+            std::mem::discriminant(&candidate.credential).hash(&mut hasher);
             match &candidate.credential {
                 ShareGroupCredential::Password { group, password } => {
                     group.hash(&mut hasher);
@@ -1562,7 +1585,7 @@ impl State {
                 );
                 Ok(ShareReady { bundle, pixels })
             }
-            Err(error) => Err(ShareUnavailable::Error(error)),
+            Err(error) => Err(ShareUnavailable::Error(error.to_string())),
         };
         ShareResolution {
             labels,
@@ -1605,7 +1628,26 @@ impl State {
         self.forms.ssh_keepalive.text.clear();
         self.telemetry.usage(usage::SERVICE_ADD);
         self.notice = None;
+        // Same rule as the other two published kinds: the row is the document's from the moment it
+        // is accepted, and its keychain secret belongs to it.
+        self.touch();
         true
+    }
+
+    /// Switches one published SSH server on or off. Same rule as `toggle_expose`: the row, its
+    /// secret and its address stay in the document, and off only means "do not hand this to the
+    /// engine" — plus the share panel, which would otherwise offer a code for a service the server
+    /// does not know.
+    pub fn toggle_ssh(&mut self, index: usize) {
+        let Some(row) = self.store.ssh.get_mut(index) else {
+            return;
+        };
+        row.enabled = !row.enabled;
+        let (name, enabled) = (row.name.clone(), row.enabled);
+        if !enabled {
+            self.close_share_for(PublishKind::Ssh, &name);
+        }
+        self.touch();
     }
 
     /// Removes a published SSH server and its secret.
@@ -1966,6 +2008,10 @@ impl State {
     /// field: sign-in happens where the password and the OAuth consent live.
     pub fn start_sign_in(&mut self) {
         self.register_notice = None;
+        // A 401 during a renewal arms a cooldown for `(email, node_id)`. Signing in again is the
+        // user saying the session is fresh, so the same account must be allowed to mint at once
+        // instead of waiting out the previous attempt's minute.
+        self.reset_entitlement_sync();
         self.telemetry.usage(usage::SIGNIN_START);
         self.telemetry_timing.signin = Some(Instant::now());
         self.net.sign_in();
@@ -1977,6 +2023,13 @@ impl State {
         // Whatever starts the engine — this button, the tray, Apply & Start, the launch itself —
         // the launch-time decision is now made, so a late `SecretsReady` cannot start it again.
         self.auto_start_done = true;
+        // A start that is not Apply & Start has to hand the engine the document's config first:
+        // `auto_start = false`, or a Start pressed before the keychain answered, would otherwise
+        // start with `EngineConfig::default()` — `ServerTarget::Official` and no services, which
+        // in self-hosted mode is the wrong server entirely.
+        if !self.engine.is_running() {
+            self.engine.configure(self.engine_config());
+        }
         self.telemetry.usage(usage::ENGINE_START);
         self.telemetry_timing.engine_start = Some(Instant::now());
         self.engine.start();
@@ -2082,10 +2135,12 @@ impl State {
 
     /// Whether the token held is for this device and far enough from expiry.
     fn entitlement_needs_mint(&self, now_unix: i64, node: &str) -> bool {
+        // A token expiring within the renewal window is renewed before it lapses.
         match self.net.entitlement() {
             None => true,
             Some(row) => {
-                row.node_id != node || row.expires_at <= now_unix + ENTITLEMENT_RENEW_WINDOW_SECS
+                row.node_id != node
+                    || row.expires_at <= now_unix.saturating_add(ENTITLEMENT_RENEW_WINDOW_SECS)
             }
         }
     }
@@ -2312,10 +2367,21 @@ impl State {
             changed = true;
         }
         // A mutation that answered with an error never produces one of the events above, so its
-        // failure is the section's line instead — and the account block keeps its own.
-        if self.device_pending && self.net.error().is_some() {
+        // failure is the section's line instead — read from the device call's own channel, so a
+        // refresh or a mint that failed meanwhile is not reported as this rename's reason.
+        if let Some(error) = self.net.take_device_error() {
             self.device_pending = false;
-            self.device_notice = self.net.error().map(ToString::to_string);
+            self.device_notice = Some(error.to_string());
+            changed = true;
+        }
+        // An expired session empties the device list, so any editor or confirmation left for a row
+        // that is no longer drawn would be answering a question about nothing.
+        if self.net.session_expired()
+            && (self.device_pending
+                || self.device_rename.is_some()
+                || self.device_delete_confirm.is_some())
+        {
+            self.close_device_editing();
             changed = true;
         }
         changed |= self.reconcile_device_editing();
@@ -2877,7 +2943,13 @@ impl State {
 
     /// Returns to the official default: no overrides, no self-hosted server.
     pub fn clear_connection(&mut self) {
-        self.store.connection = ConnectionSettings::default();
+        // A preference about this install, not about any server: switching back to official must
+        // not silently re-arm a launch the user switched off.
+        let auto_start = self.store.connection.auto_start;
+        self.store.connection = ConnectionSettings {
+            auto_start,
+            ..ConnectionSettings::default()
+        };
         self.forms.connection_web.text.clear();
         self.forms.connection_server_url.text.clear();
         self.forms.connection_url.text.clear();
@@ -3262,9 +3334,83 @@ fn trimmed(edit: &TextEdit) -> String {
 /// Whether a link is one this app hands to the system browser.
 ///
 /// `https` and `http` only: the address comes from the control plane or from a row, and a `file:`
-/// or `javascript:` URL either could invent is not a link a desktop shell should follow.
+/// or `javascript:` URL either could invent is not a link a desktop shell should follow. A scheme
+/// prefix is not a URL on its own, so the check goes further: no whitespace or control characters
+/// (a browser strips some of them, which is how `https://exa\tmple.com` becomes something else),
+/// and a non-empty authority before any path, query or fragment.
+#[must_use]
 pub fn is_web_url(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://")
+    let rest = match url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    {
+        Some(rest) => rest,
+        None => return false,
+    };
+    // A URL never contains a space; a control character is either stripped or rejected by every
+    // client, so neither may reach one.
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    // The authority ends at the first `/`, `?` or `#`.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // Userinfo (`user@host`) is refused: nothing this app opens needs one, and
+    // `https://evil.com@good.example` is exactly the shape a reader mis-parses.
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    // The port, if one is given, has to be a port; `https://example.com:notaport` is not a URL.
+    let host = if let Some(inner) = authority.strip_prefix('[') {
+        // `[::1]:8080` - the host is inside the brackets and must parse as an IPv6 literal, and a
+        // port after it (if there is one) has to be a real one.
+        match inner.split_once(']') {
+            Some((host, tail)) => {
+                let port_ok = tail.is_empty()
+                    || tail
+                        .strip_prefix(':')
+                        .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+                if !port_ok || host.parse::<std::net::Ipv6Addr>().is_err() {
+                    return false;
+                }
+                return true;
+            }
+            None => return false,
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                // A `u16` parse, not a digits check: `:99999` is not a port either.
+                if !port.parse::<u16>().is_ok_and(|port| port > 0) {
+                    return false;
+                }
+                host
+            }
+            None => authority,
+        }
+    };
+    // A host this app can name: an IP literal or a DNS name. Nothing exotic is needed by a control
+    // plane or a row.
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    is_hostname(host)
+}
+
+/// Whether `host` is a DNS name this app would dial: dotted, no empty labels, `a-z0-9-` only.
+///
+/// A leading or trailing `-` in a label is illegal in a hostname, and a trailing dot is only the
+/// fully-qualified spelling — neither is worth accepting from a value that came off the wire.
+fn is_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('.')
+        && !host.starts_with('-')
+        && !host.ends_with('.')
+        && !host.ends_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !host.contains("..")
 }
 
 /// The address a live consumer row is reachable at in a browser, or `None` when there is nothing
@@ -3282,7 +3428,7 @@ pub fn consumer_open_url(
         return None;
     }
     let port = live_port.filter(|port| *port != 0)?;
-    let host = browser_host(local_bind);
+    let host = browser_host(local_bind)?;
     // A browser needs an IPv6 literal in brackets; a plain `http://::1:8080` is not a URL.
     Some(if host.contains(':') {
         format!("http://[{host}]:{port}")
@@ -3306,7 +3452,7 @@ pub fn consumer_ssh_command(
         return None;
     }
     let port = live_port.filter(|port| *port > 0)?;
-    let host = browser_host(local_bind);
+    let host = browser_host(local_bind)?;
     match user.map(str::trim).filter(|user| is_safe_ssh_user(user)) {
         Some(user) => Some(format!("ssh {user}@{host} -p {port}")),
         None => Some(format!("ssh {host} -p {port}")),
@@ -3314,8 +3460,18 @@ pub fn consumer_ssh_command(
 }
 
 /// Whether a login hint can sit unquoted in a shell word.
+///
+/// A login name is typed into a command line this app puts on the clipboard, so the rule is the
+/// narrow POSIX one, not "no spaces": a leading `-` would be read by `ssh` as an option (`-o
+/// ProxyCommand=…` is a whole command), and a shell metacharacter would end the word and start
+/// another.
 fn is_safe_ssh_user(user: &str) -> bool {
-    !user.is_empty() && !user.chars().any(|c| c.is_whitespace() || c.is_control())
+    let mut bytes = user.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphanumeric() || first == b'_' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// The host part of a bind address, made reachable from this machine.
@@ -3323,7 +3479,11 @@ fn is_safe_ssh_user(user: &str) -> bool {
 /// A wildcard bind means "every interface", which is not somewhere a browser or a client on this
 /// machine can go; `127.0.0.1` is the address such a row is reached at from here. Everything else —
 /// a hostname, a loopback v4, a bracketed or bare v6 — comes back as written.
-fn browser_host(local_bind: &str) -> String {
+///
+/// `None` for anything that is neither an IP literal nor a hostname: the bind string comes from a
+/// document or a pairing payload, and a value that is not an address must not be pasted into a
+/// `http://…` URL or an `ssh` line.
+fn browser_host(local_bind: &str) -> Option<String> {
     let trimmed = local_bind.trim();
     let host = if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
         ip.to_string()
@@ -3331,13 +3491,23 @@ fn browser_host(local_bind: &str) -> String {
         addr.ip().to_string()
     } else if let Some(rest) = trimmed.strip_prefix('[') {
         // `[::1]:8080` and a bare `[::]` keep their brackets and the port follows the closing one.
-        rest.split_once(']')
-            .map_or(rest, |(host, _port)| host)
-            .to_owned()
+        let (host, tail) = rest.split_once(']')?;
+        // A port here may be `0` ("the OS picks"), but an empty `:` or a word is not a port.
+        let port_ok = tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok());
+        if !port_ok || host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        host.to_owned()
     } else {
         match trimmed.rsplit_once(':') {
             // `localhost:8080`, or anything else with a port: the host is what precedes it.
-            Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            Some((host, port)) if !port.is_empty() => {
+                if !port.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
                 host.to_owned()
             }
             _ => trimmed.to_owned(),
@@ -3345,9 +3515,13 @@ fn browser_host(local_bind: &str) -> String {
     };
     let host = host.trim();
     if host.is_empty() || host == "0.0.0.0" || host == "::" {
-        "127.0.0.1".to_owned()
+        return Some("127.0.0.1".to_owned());
+    }
+    // An IP literal is an address; anything else has to at least look like a hostname.
+    if host.parse::<std::net::IpAddr>().is_ok() || is_hostname(host) {
+        Some(host.to_owned())
     } else {
-        host.to_owned()
+        None
     }
 }
 
@@ -3356,9 +3530,23 @@ fn browser_host(local_bind: &str) -> String {
 /// Only useful for a hint: an invite may suggest a consumer's `local_bind`, and meshly-core refuses
 /// one that is not loopback — a code that told a stranger to listen on `0.0.0.0` would be handing
 /// out their own machine.
-fn is_loopback_addr(addr: &str) -> bool {
-    let host = addr.rsplit_once(':').map_or(addr, |(host, _port)| host);
-    host == "localhost" || host == "[::1]" || host.starts_with("127.")
+///
+/// The check is a real parse, not a prefix test: `127.evil.com:8080` starts with `127.` and is a
+/// perfectly ordinary hostname somebody else owns. `localhost` is the one name with no literal.
+pub(crate) fn is_loopback_addr(addr: &str) -> bool {
+    let addr = addr.trim();
+    if addr
+        .parse::<std::net::SocketAddr>()
+        .is_ok_and(|parsed| parsed.ip().is_loopback())
+    {
+        return true;
+    }
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        && !port.is_empty()
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 /// The Tauri client's `defaultLocalPort`: an SSH forward asks the OS for a port (the engine
@@ -3503,8 +3691,8 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= state.system.poll();
-    if let Some(result) = state.system.take_saved() {
-        changed |= state.apply_share_saved(result);
+    if let Some((tag, result)) = state.system.take_saved() {
+        changed |= state.apply_share_saved(tag, result);
     }
     // An open share panel follows its inputs: the engine resolving the control plane, a group
     // import landing, a secret regenerated. Cheap when nothing moved (a hash), and it never

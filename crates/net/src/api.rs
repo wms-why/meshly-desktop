@@ -122,7 +122,14 @@ pub async fn mint_token(
     node_id: &str,
 ) -> Result<Option<Entitlement>, ApiError> {
     let body = serde_json::json!({ "nodeId": node_id });
-    let (status, bytes) = send_json(http, endpoint, "/api/mesh/token", &body).await?;
+    let (status, bytes) = send_method(
+        http,
+        endpoint,
+        reqwest::Method::POST,
+        "/api/mesh/token",
+        Some(&body),
+    )
+    .await?;
     match status {
         503 => return Ok(None),
         401 | 403 => return Err(ApiError::Unauthorized),
@@ -151,7 +158,14 @@ pub async fn register(
         name,
         iroh_node_id: node_id,
     };
-    let (status, bytes) = send_json(http, endpoint, "/api/devices/register", &body).await?;
+    let (status, bytes) = send_method(
+        http,
+        endpoint,
+        reqwest::Method::POST,
+        "/api/devices/register",
+        Some(&body),
+    )
+    .await?;
     // The route answers `{ok:true,id}` or `{ok:false,reason}` with 400/409, so a refusal's reason
     // is in the body and is worth more than the code.
     if let Ok(answer) = serde_json::from_slice::<WireRegisterAnswer>(&bytes) {
@@ -205,7 +219,9 @@ pub async fn delete_device(
     id: &str,
 ) -> Result<(), ApiError> {
     let path = device_path(id)?;
-    let (status, bytes) = send_method(http, endpoint, reqwest::Method::DELETE, &path, None).await?;
+    let (status, bytes) =
+        send_method::<serde_json::Value>(http, endpoint, reqwest::Method::DELETE, &path, None)
+            .await?;
     if (200..300).contains(&status) {
         Ok(())
     } else {
@@ -220,7 +236,14 @@ pub async fn exchange(
     token: &str,
 ) -> Result<(), ApiError> {
     let body = WireExchange { token };
-    let (status, bytes) = send_json(http, endpoint, "/api/auth/handoff/exchange", &body).await?;
+    let (status, bytes) = send_method(
+        http,
+        endpoint,
+        reqwest::Method::POST,
+        "/api/auth/handoff/exchange",
+        Some(&body),
+    )
+    .await?;
     if (200..300).contains(&status) {
         return Ok(());
     }
@@ -232,8 +255,14 @@ pub async fn exchange(
 
 /// `POST /api/auth/sign-out` → the server drops the session. The caller drops the jar.
 pub async fn sign_out(http: &reqwest::Client, endpoint: &Endpoint) -> Result<(), ApiError> {
-    let (status, bytes) =
-        send_json(http, endpoint, "/api/auth/sign-out", &serde_json::json!({})).await?;
+    let (status, bytes) = send_method(
+        http,
+        endpoint,
+        reqwest::Method::POST,
+        "/api/auth/sign-out",
+        Some(&serde_json::json!({})),
+    )
+    .await?;
     match status {
         // 401 is fine: the session was already gone, which is what we wanted.
         401 => Ok(()),
@@ -265,32 +294,14 @@ async fn get_json<T: DeserializeOwned>(
     }
 }
 
-async fn send_json<B: Serialize>(
-    http: &reqwest::Client,
-    endpoint: &Endpoint,
-    path: &str,
-    body: &B,
-) -> Result<(u16, Vec<u8>), ApiError> {
-    let response = http
-        .post(endpoint.url(path))
-        .header(reqwest::header::ORIGIN, endpoint.origin())
-        .header(reqwest::header::ACCEPT, "application/json")
-        .json(body)
-        .send()
-        .await
-        .map_err(transport)?;
-    let status = response.status().as_u16();
-    let bytes = response.bytes().await.map_err(transport)?;
-    Ok((status, bytes.to_vec()))
-}
-
-/// One request with an arbitrary method (the JSON helpers above only ever POST).
-async fn send_method(
+/// One request with an arbitrary method and an optional JSON body: the single place a request is
+/// built, so the `Origin` and `Accept` headers cannot be forgotten on a new call.
+async fn send_method<B: Serialize>(
     http: &reqwest::Client,
     endpoint: &Endpoint,
     method: reqwest::Method,
     path: &str,
-    body: Option<&serde_json::Value>,
+    body: Option<&B>,
 ) -> Result<(u16, Vec<u8>), ApiError> {
     let mut request = http
         .request(method, endpoint.url(path))
