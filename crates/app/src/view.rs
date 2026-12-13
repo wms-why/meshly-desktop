@@ -43,7 +43,7 @@ use meshly_store::{GroupSecretKind, SecretScope, ServiceKind, Theme, secret_refe
 use meshly_theme::{icons, tokens};
 use meshly_updater::{InstallBlockReason, UpdateInfo, UpdatePhase};
 
-use meshly_net::{EndpointError, Session, SignInPhase};
+use meshly_net::{Device, EndpointError, Session, SignInPhase};
 
 use crate::i18n::{self, t, tf, tn};
 use crate::state::{
@@ -3034,6 +3034,18 @@ fn device_list(s: &State, k: &Kit) -> El {
             .font(meshly_theme::SECTION_TITLE)
             .color(k.c.text_base),
     ];
+    // The section's own line: what the last rename or delete did, in this account's terms rather
+    // than the account card's.
+    if let Some(notice) = &s.device_notice {
+        children.push(
+            text(notice.clone())
+                .key("devices-notice")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
     if s.devices().is_empty() {
         children.push(empty_state(
             &icons::DEVICES,
@@ -3048,6 +3060,11 @@ fn device_list(s: &State, k: &Kit) -> El {
                 Some(ms) => tf!("devices.row.seen", "date" => format_day(ms)),
                 None => t!("devices.row.never_seen").to_owned(),
             };
+            let renaming = s.device_rename.as_deref() == Some(device.id.as_str());
+            let confirming = s.device_delete_confirm.as_deref() == Some(device.id.as_str());
+            let rename_id = device.id.clone();
+            let rename_current = device.name.clone();
+            let delete_id = device.id.clone();
             children.push(
                 col()
                     .key(format!("device-row-{index}"))
@@ -3082,6 +3099,29 @@ fn device_list(s: &State, k: &Kit) -> El {
                                     .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(node.clone()))
                                     .build(k)
                                     .key(format!("device-copy-{index}")),
+                            )
+                            // Renaming and removing are one press each: the row says what it is
+                            // called, and the two things a person does about that are here rather
+                            // than behind a menu they have to find.
+                            .child(
+                                Button::new(t!("devices.row.rename"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut State| {
+                                        s.start_rename_device(&rename_id, &rename_current)
+                                    })
+                                    .build(k)
+                                    .key(format!("device-{index}-rename")),
+                            )
+                            .child(
+                                Button::new(t!("devices.row.delete"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut State| {
+                                        s.request_delete_device(&delete_id)
+                                    })
+                                    .build(k)
+                                    .key(format!("device-{index}-delete")),
                             ),
                     )
                     .child(
@@ -3097,11 +3137,129 @@ fn device_list(s: &State, k: &Kit) -> El {
                             .key(format!("device-seen-{index}"))
                             .font(k.ty.caption())
                             .color(k.c.text_faint),
-                    ),
+                    )
+                    .child(device_editor(s, renaming, index, k))
+                    .child(device_delete_bar(s, device, confirming, index, k)),
             );
         }
     }
     surface(children, k).key("devices-list")
+}
+
+/// The inline rename field for one row, or an empty element when this is not the row being
+/// renamed.
+///
+/// `enabled` is the caller's `s.device_rename == this id`: the field is built from the one
+/// `State::device_rename_input`, so a hidden field would still be a second place a keystroke could
+/// land.
+fn device_editor(s: &State, enabled: bool, index: usize, k: &Kit) -> El {
+    if !enabled {
+        return el().a11y_hidden();
+    }
+    row()
+        .key(format!("device-{index}-rename-editor"))
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.device_rename_input)
+                .label(t!("devices.rename.label"))
+                .placeholder(t!("devices.rename.placeholder"))
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.device_rename_input)
+                .build(k)
+                .key(format!("device-{index}-rename-input"))
+                .grow(1.0),
+        )
+        .child(
+            Button::new(t!("devices.rename.save"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.submit_rename_device();
+                })
+                .build(k)
+                .key(format!("device-{index}-rename-save")),
+        )
+        .child(
+            Button::new(t!("devices.rename.cancel"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.cancel_rename_device();
+                })
+                .build(k)
+                .key(format!("device-{index}-rename-cancel")),
+        )
+}
+
+/// The confirmation a Remove press opens. Nothing is deleted until the second press.
+fn device_delete_bar(s: &State, device: &Device, enabled: bool, index: usize, k: &Kit) -> El {
+    if !enabled {
+        return el().a11y_hidden();
+    }
+    let mut lines = vec![
+        text(tf!("devices.delete.confirm", "name" => device.name.clone()))
+            .key(format!("device-{index}-delete-prompt"))
+            .font(k.ty.caption())
+            .color(tokens(k.dark).destructive)
+            .wrap()
+            .w_full(),
+        text(t!("devices.delete.cascade"))
+            .key(format!("device-{index}-delete-cascade"))
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    ];
+    // This machine can be removed, and it is the one honest place to say what that costs: the
+    // identity keeps working locally, but the account no longer knows about it until it is
+    // registered again.
+    if s.is_current_host_device(device) {
+        lines.push(
+            text(t!("devices.delete.this_host"))
+                .key(format!("device-{index}-delete-this-host"))
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    lines.push(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(t!("devices.delete.button"))
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| {
+                        s.confirm_delete_device();
+                    })
+                    .build(k)
+                    .key(format!("device-{index}-delete-confirm")),
+            )
+            .child(
+                Button::new(t!("devices.delete.cancel"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| {
+                        s.cancel_delete_device();
+                    })
+                    .build(k)
+                    .key(format!("device-{index}-delete-cancel")),
+            ),
+    );
+    col()
+        .key(format!("device-{index}-delete-confirm-bar"))
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .fill(k.c.layer_02)
+        .radius(k.radius.sm)
+        .items_start()
+        .children(lines)
 }
 
 fn preferences(s: &State, k: &Kit) -> El {

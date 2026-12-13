@@ -159,6 +159,8 @@ impl Worker {
             Command::SignOut => self.sign_out(),
             Command::Refresh => self.refresh(),
             Command::Register { name, node_id } => self.register(&name, &node_id),
+            Command::RenameDevice { id, name } => self.rename_device(&id, &name),
+            Command::DeleteDevice { id } => self.delete_device(&id),
             Command::MintToken { node_id } => self.mint_token(&node_id),
             // Handled above, before the enabled check: unreachable here, and refused explicitly
             // rather than silently so the compiler keeps this match exhaustive.
@@ -321,6 +323,60 @@ impl Worker {
                 self.shared.emit(Event::Failed(error));
             }
         }
+    }
+
+    // --- Rename and delete ----------------------------------------------------------------------
+
+    /// Renames one device, then asks for the lists again.
+    ///
+    /// A rename lands in three places a view reads: the device's own row, the device name on every
+    /// service it shares, and nothing else — but only the server knows the trimmed name and the
+    /// order the rows come back in, so the refresh is what makes the page and the server agree.
+    fn rename_device(&mut self, id: &str, name: &str) {
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let target = id.to_owned();
+        let wanted = name.to_owned();
+        let outcome = match self
+            .block_on(async move { api::rename_device(&http, &endpoint, &target, &wanted).await })
+        {
+            Ok(outcome) => outcome,
+            // The runtime would not come up: nothing was attempted, so the session is intact.
+            Err(error) => return self.shared.emit(Event::Failed(error)),
+        };
+        let stored = match outcome {
+            Ok(stored) => stored,
+            Err(ApiError::Unauthorized) => return self.session_expired(),
+            Err(error) => return self.shared.emit(Event::Failed(error)),
+        };
+        self.shared.emit(Event::DeviceRenamed {
+            id: id.to_owned(),
+            name: stored,
+        });
+        self.refresh();
+    }
+
+    /// Removes one device and everything hanging off it, then asks for the lists again.
+    ///
+    /// The delete itself is the server's cascade; the refresh is what takes the row out of the
+    /// device list and the device count out of every group that had it.
+    fn delete_device(&mut self, id: &str) {
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let target = id.to_owned();
+        let outcome = match self
+            .block_on(async move { api::delete_device(&http, &endpoint, &target).await })
+        {
+            Ok(outcome) => outcome,
+            Err(error) => return self.shared.emit(Event::Failed(error)),
+        };
+        match outcome {
+            Ok(()) => (),
+            Err(ApiError::Unauthorized) => return self.session_expired(),
+            Err(error) => return self.shared.emit(Event::Failed(error)),
+        }
+        self.shared.emit(Event::DeviceDeleted(id.to_owned()));
+        self.refresh();
     }
 
     // --- Entitlement --------------------------------------------------------------------------

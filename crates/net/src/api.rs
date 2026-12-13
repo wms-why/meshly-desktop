@@ -174,6 +174,45 @@ pub async fn register(
     }
 }
 
+/// `PATCH /api/devices/{id}` → the name the server stored.
+///
+/// The server owns the name rule (trimmed, 1..=64) and answers `{ok:false,reason:"name"}` when it
+/// refuses one, so the answer is quoted rather than second-guessed here.
+pub async fn rename_device(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    id: &str,
+    name: &str,
+) -> Result<String, ApiError> {
+    let path = device_path(id)?;
+    let body = serde_json::json!({ "name": name });
+    let (status, bytes) =
+        send_method(http, endpoint, reqwest::Method::PATCH, &path, Some(&body)).await?;
+    if !(200..300).contains(&status) {
+        return Err(status_error(status, &bytes));
+    }
+    let answer: WireRenameAnswer =
+        serde_json::from_slice(&bytes).map_err(|error| ApiError::Decode(error.to_string()))?;
+    answer
+        .name
+        .ok_or_else(|| ApiError::Decode("rename answered without a name".into()))
+}
+
+/// `DELETE /api/devices/{id}` → the device and everything hanging off it are gone.
+pub async fn delete_device(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    id: &str,
+) -> Result<(), ApiError> {
+    let path = device_path(id)?;
+    let (status, bytes) = send_method(http, endpoint, reqwest::Method::DELETE, &path, None).await?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(status_error(status, &bytes))
+    }
+}
+
 /// `POST /api/auth/handoff/exchange` → the session cookie lands in `http`'s jar.
 pub async fn exchange(
     http: &reqwest::Client,
@@ -243,6 +282,47 @@ async fn send_json<B: Serialize>(
     let status = response.status().as_u16();
     let bytes = response.bytes().await.map_err(transport)?;
     Ok((status, bytes.to_vec()))
+}
+
+/// One request with an arbitrary method (the JSON helpers above only ever POST).
+async fn send_method(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<(u16, Vec<u8>), ApiError> {
+    let mut request = http
+        .request(method, endpoint.url(path))
+        .header(reqwest::header::ORIGIN, endpoint.origin())
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().await.map_err(transport)?;
+    let status = response.status().as_u16();
+    let bytes = response.bytes().await.map_err(transport)?;
+    Ok((status, bytes.to_vec()))
+}
+
+/// A device id as one path segment.
+///
+/// The ids meshly-web hands out are UUIDs. Anything else — empty, or carrying `/`, `?` or a
+/// space — is refused here instead of being sent, so a value can never steer the request at a
+/// different route. Nothing has been sent when this fails, which is what the reason says.
+fn device_path(id: &str) -> Result<String, ApiError> {
+    let id = id.trim();
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(ApiError::Refused {
+            status: 400,
+            reason: format!("not a device id: {id:?}"),
+        });
+    }
+    Ok(format!("/api/devices/{id}"))
 }
 
 fn transport(error: reqwest::Error) -> ApiError {
@@ -338,6 +418,12 @@ struct WireRegisterRequest<'a> {
 }
 
 #[derive(serde::Deserialize)]
+struct WireRenameAnswer {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
 struct WireRegisterAnswer {
     #[serde(default)]
     ok: bool,
@@ -365,5 +451,33 @@ struct WireReason {
 impl WireReason {
     fn reason(self) -> Option<String> {
         self.reason.or(self.message).filter(|text| !text.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_path;
+
+    /// A device id is one path segment: the ids meshly-web hands out are UUIDs, and anything that
+    /// could steer the request at another route is refused before it is sent.
+    #[test]
+    fn a_device_id_is_one_path_segment() {
+        assert_eq!(
+            device_path(" dev-1 ").as_deref(),
+            Ok("/api/devices/dev-1"),
+            "a stray space is trimmed, not sent"
+        );
+        for bad in [
+            "",
+            "   ",
+            "../admin",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a b",
+            "dev-1/../x",
+        ] {
+            assert!(device_path(bad).is_err(), "{bad:?} was accepted");
+        }
     }
 }

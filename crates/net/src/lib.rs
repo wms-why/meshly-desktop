@@ -331,6 +331,10 @@ pub enum Command {
     Refresh,
     /// `POST /api/devices/register` with this Host's NodeID.
     Register { name: String, node_id: String },
+    /// `PATCH /api/devices/{id}`: rename one of this account's devices.
+    RenameDevice { id: String, name: String },
+    /// `DELETE /api/devices/{id}`: remove a device and its group memberships and grants.
+    DeleteDevice { id: String },
     /// `POST /api/mesh/token` for the local NodeID.
     MintToken { node_id: String },
 }
@@ -354,6 +358,10 @@ pub enum Event {
     Entitlement(Option<Entitlement>),
     /// A registration landed; the string is the new device's id.
     Registered(String),
+    /// A rename landed: the device's id and the name the server stored (already trimmed).
+    DeviceRenamed { id: String, name: String },
+    /// A device — and its group memberships and grants — was removed. The id it was.
+    DeviceDeleted(String),
     /// The handoff changed phase.
     SignIn(SignInPhase),
     /// The session behind the cookie is gone: a call that needs it answered 401. Everything that
@@ -409,6 +417,10 @@ pub struct Client {
     entitlement: Option<Entitlement>,
     /// The last registration's device id, until the UI says it showed it.
     registered: Option<String>,
+    /// The last rename's `(id, name)`, until the UI has said so.
+    device_renamed: Option<(String, String)>,
+    /// The last deleted device's id, until the UI has said so.
+    device_deleted: Option<String>,
     /// The last failure, cleared by the next success.
     error: Option<ApiError>,
     /// The jar export the app still has to persist. `Some(None)` means "forget it".
@@ -460,6 +472,8 @@ impl Client {
             groups: Vec::new(),
             entitlement: None,
             registered: None,
+            device_renamed: None,
+            device_deleted: None,
             error: None,
             cookie: None,
             entitlement_update: None,
@@ -654,6 +668,20 @@ impl Client {
         });
     }
 
+    /// Renames one of this account's devices. The answer arrives as [`Event::DeviceRenamed`], and
+    /// the lists are refreshed right behind it.
+    pub fn rename_device(&mut self, id: impl Into<String>, name: impl Into<String>) {
+        self.send(Command::RenameDevice {
+            id: id.into(),
+            name: name.into(),
+        });
+    }
+
+    /// Removes one of this account's devices, with its group memberships and grants.
+    pub fn delete_device(&mut self, id: impl Into<String>) {
+        self.send(Command::DeleteDevice { id: id.into() });
+    }
+
     pub fn mint_token(&mut self, node_id: impl Into<String>) {
         self.send(Command::MintToken {
             node_id: node_id.into(),
@@ -663,6 +691,16 @@ impl Client {
     /// Takes the registration id once the UI has shown it.
     pub fn take_registered(&mut self) -> Option<String> {
         self.registered.take()
+    }
+
+    /// Takes the last rename's `(device id, stored name)` once the UI has shown it.
+    pub fn take_device_renamed(&mut self) -> Option<(String, String)> {
+        self.device_renamed.take()
+    }
+
+    /// Takes the last deleted device's id once the UI has shown it.
+    pub fn take_device_deleted(&mut self) -> Option<String> {
+        self.device_deleted.take()
     }
 
     /// Applies everything the net thread produced since the last call. Returns whether anything a
@@ -743,6 +781,16 @@ impl Client {
             }
             Event::Registered(id) => {
                 self.registered = Some(id);
+                self.error = None;
+                true
+            }
+            Event::DeviceRenamed { id, name } => {
+                self.device_renamed = Some((id, name));
+                self.error = None;
+                true
+            }
+            Event::DeviceDeleted(id) => {
+                self.device_deleted = Some(id);
                 self.error = None;
                 true
             }

@@ -2853,6 +2853,294 @@ fn the_devices_page_lists_the_accounts_devices() {
     );
 }
 
+/// Renaming a device is one row at a time, and the name rule is the server's: a blank name and a
+/// 65-character one are answered in the section, an unchanged name is not sent at all.
+#[test]
+fn a_device_rename_is_validated_before_it_is_sent() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    // Any command that does go out must not reach the real deployment.
+    offline_net(&mut rt);
+    signed_in(
+        &mut rt,
+        vec![a_device("dev-laptop", "macbook", 1_765_000_000_000, None)],
+        Vec::new(),
+    );
+    rt.update(|s, _| s.tab = Tab::Devices);
+    rt.frame(1.0 / 60.0);
+
+    // Opening the editor seeds it with the row's current name, and closes anything else.
+    rt.update(|s, _| s.device_delete_confirm = Some("dev-laptop".to_owned()));
+    click(&mut rt, "device-0-rename");
+    assert_eq!(rt.state.device_rename.as_deref(), Some("dev-laptop"));
+    assert_eq!(rt.state.device_rename_input.text, "macbook");
+    assert_eq!(
+        rt.state.device_delete_confirm, None,
+        "a rename and a pending removal are not open together"
+    );
+
+    // Blank and over-long names say so without a request.
+    for bad in [String::new(), "   ".to_owned(), "a".repeat(65)] {
+        rt.update(|s, _| s.device_rename_input.text = bad.clone());
+        let mut sent = true;
+        rt.update(|s, _| sent = s.submit_rename_device());
+        assert!(!sent, "{bad:?} would have been sent");
+        assert_eq!(
+            rt.state.device_notice.as_deref(),
+            Some("A device name is 1 to 64 characters.")
+        );
+        assert_eq!(
+            rt.state.device_rename.as_deref(),
+            Some("dev-laptop"),
+            "the editor stays open so the name can be fixed"
+        );
+    }
+    assert!(!rt.state.device_pending);
+
+    // Exactly 64 characters is accepted, and the editor closes while the answer is on the wire.
+    rt.update(|s, _| s.device_rename_input.text = "a".repeat(64));
+    let mut sent = false;
+    rt.update(|s, _| sent = s.submit_rename_device());
+    assert!(sent);
+    assert_eq!(rt.state.device_rename, None);
+    assert!(rt.state.device_pending);
+
+    // An unchanged name is not a request at all: opening, typing nothing, saving closes it.
+    rt.update(|s, _| {
+        s.device_pending = false;
+        s.start_rename_device("dev-laptop", "macbook");
+    });
+    let mut sent = true;
+    rt.update(|s, _| sent = s.submit_rename_device());
+    assert!(!sent, "the row already says that");
+    assert_eq!(rt.state.device_rename, None);
+    assert_eq!(
+        rt.state.device_notice, None,
+        "and there is nothing to report"
+    );
+
+    // Cancel closes without sending.
+    click(&mut rt, "device-0-rename");
+    click(&mut rt, "device-0-rename-cancel");
+    assert_eq!(rt.state.device_rename, None);
+}
+
+/// The row's own editor is drawn only for the row it belongs to, and the failure the server answers
+/// becomes the section's line rather than a banner about the network.
+#[test]
+fn the_device_editor_is_drawn_for_one_row_and_reports_the_servers_answer() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    offline_net(&mut rt);
+    signed_in(
+        &mut rt,
+        vec![
+            a_device("dev-home", "home-server", 1_764_547_200_000, None),
+            a_device("dev-laptop", "macbook", 1_765_000_000_000, None),
+        ],
+        Vec::new(),
+    );
+    rt.update(|s, _| s.tab = Tab::Devices);
+    rt.frame(1.0 / 60.0);
+
+    assert!(node(&nodes(&mut rt), "device-0-rename-input").is_none());
+    click(&mut rt, "device-1-rename");
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "device-1-rename-input").is_some());
+    assert!(
+        node(&tree, "device-0-rename-input").is_none(),
+        "one field, in the row being renamed"
+    );
+    assert!(node(&tree, "device-1-rename-save").is_some());
+    assert!(node(&tree, "device-1-rename-cancel").is_some());
+
+    // The server's answer is what the section says.
+    rt.update(|s, _| {
+        s.net.inject(Event::DeviceRenamed {
+            id: "dev-laptop".to_owned(),
+            name: "lab-box".to_owned(),
+        });
+        s.sync_net();
+    });
+    assert_eq!(
+        rt.state.device_notice.as_deref(),
+        Some("Renamed to lab-box.")
+    );
+}
+
+/// Removing a device is two presses: the first opens a confirmation, and only the second sends the
+/// delete. This machine gets the extra line, and the same press on another device does not.
+#[test]
+fn removing_a_device_asks_first_and_warns_about_this_machine() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    offline_net(&mut rt);
+    signed_in(
+        &mut rt,
+        vec![
+            a_device("dev-home", "home-server", 1_764_547_200_000, None),
+            Device {
+                id: "dev-laptop".to_owned(),
+                name: "macbook".to_owned(),
+                node_id: "ab".repeat(32),
+                created_at: 1_765_000_000_000,
+                last_seen_at: None,
+            },
+        ],
+        Vec::new(),
+    );
+    // The engine is running with FAKE_NODE, which is what `dev-home` is registered as.
+    rt.update(|s, _| {
+        s.tab = Tab::Devices;
+        s.engine.apply(EngineEvent::Phase(Phase::Running {
+            node_id: meshly_engine::NodeId::new(FAKE_NODE),
+        }));
+    });
+    rt.frame(1.0 / 60.0);
+
+    // No bar before a press.
+    assert!(node(&nodes(&mut rt), "device-0-delete-confirm-bar").is_none());
+
+    // The first press opens the confirmation and deletes nothing.
+    click(&mut rt, "device-0-delete");
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "device-0-delete-confirm-bar").is_some());
+    assert_eq!(rt.state.device_delete_confirm.as_deref(), Some("dev-home"));
+    assert_eq!(
+        rt.state.devices().len(),
+        2,
+        "the row is still there: nothing was sent"
+    );
+    assert!(
+        node(&tree, "device-0-delete-this-host").is_some(),
+        "the device this app is running on says so"
+    );
+    // The prompt names the device and says what goes with it.
+    let labels = tree
+        .iter()
+        .filter_map(|node| node.label.as_deref())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        labels.contains("Remove home-server from this account?"),
+        "{labels}"
+    );
+    assert!(
+        labels.contains("Its group memberships and the services it shares are removed with it."),
+        "{labels}"
+    );
+    assert!(labels.contains("This is this machine."), "{labels}");
+
+    // Cancel closes it, and nothing was sent.
+    click(&mut rt, "device-0-delete-cancel");
+    assert_eq!(rt.state.device_delete_confirm, None);
+    assert_eq!(rt.state.devices().len(), 2);
+    assert!(!rt.state.device_pending);
+
+    // Another device is confirmed the same way, without the this-machine warning.
+    click(&mut rt, "device-1-delete");
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "device-1-delete-confirm-bar").is_some());
+    assert!(
+        node(&tree, "device-1-delete-this-host").is_none(),
+        "another machine gets the ordinary wording"
+    );
+    click(&mut rt, "device-1-delete-confirm");
+    assert_eq!(
+        rt.state.device_delete_confirm, None,
+        "the confirmation is spent"
+    );
+    // The press really sent the delete: this test's endpoint is a closed loopback port, so the
+    // section's line is the attempt's own failure. (The request itself is asserted on the wire in
+    // meshly-net's `a_delete_removes_the_device_and_the_list_follows`.)
+    wait_for(&mut rt, "the delete's answer", |s| {
+        s.device_notice.is_some()
+    });
+    assert!(
+        !rt.state.device_pending,
+        "and the attempt has settled rather than hanging"
+    );
+
+    // The answer takes the row out through the refreshed list, and the section says so.
+    rt.update(|s, _| {
+        s.net.inject(Event::Devices(vec![a_device(
+            "dev-home",
+            "home-server",
+            1_764_547_200_000,
+            None,
+        )]));
+        s.net.inject(Event::DeviceDeleted("dev-laptop".to_owned()));
+        s.sync_net();
+    });
+    assert_eq!(
+        rt.state.device_notice.as_deref(),
+        Some("The device was removed.")
+    );
+    assert!(!rt.state.device_pending);
+}
+
+/// A row that leaves the list takes its open editor and its pending confirmation with it, and so
+/// does a sign-out or a switch to self-hosted: nothing that outlives its row.
+#[test]
+fn device_editing_closes_when_its_row_or_its_session_goes_away() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    offline_net(&mut rt);
+    signed_in(
+        &mut rt,
+        vec![a_device("dev-home", "home-server", 1_764_547_200_000, None)],
+        Vec::new(),
+    );
+    rt.update(|s, _| s.tab = Tab::Devices);
+    rt.frame(1.0 / 60.0);
+
+    // A refresh that no longer carries the row closes the editor and the confirmation.
+    click(&mut rt, "device-0-rename");
+    assert!(rt.state.device_rename.is_some());
+    rt.update(|s, _| {
+        s.net.inject(Event::Devices(Vec::new()));
+        s.sync_net();
+    });
+    assert_eq!(rt.state.device_rename, None);
+
+    rt.update(|s, _| {
+        s.net.inject(Event::Devices(vec![a_device(
+            "dev-home",
+            "home-server",
+            1_764_547_200_000,
+            None,
+        )]));
+        s.sync_net();
+        s.request_delete_device("dev-home");
+    });
+    assert!(rt.state.device_delete_confirm.is_some());
+    rt.update(|s, _| s.sign_out());
+    assert_eq!(rt.state.device_delete_confirm, None);
+    assert_eq!(rt.state.device_rename, None);
+
+    // A switch to self-hosted does the same, and the Devices page stops listing anything at all.
+    rt.update(|s, _| {
+        s.net.inject(Event::Devices(vec![a_device(
+            "dev-home",
+            "home-server",
+            1_764_547_200_000,
+            None,
+        )]));
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Ada".to_owned(),
+            email: "ada@example.com".to_owned(),
+        })));
+        s.sync_net();
+        s.start_rename_device("dev-home", "home-server");
+    });
+    assert!(rt.state.device_rename.is_some());
+    rt.update(|s, _| {
+        s.set_connection_mode(meshly_store::ConnectionMode::SelfHosted);
+    });
+    assert_eq!(rt.state.device_rename, None);
+    assert_eq!(rt.state.device_delete_confirm, None);
+}
+
 /// Registering this Host needs two things the app will not invent: the engine's identity and a
 /// name. Each missing one is a sentence, not a request to meshly.example.
 #[test]
@@ -4233,12 +4521,22 @@ fn a_renewed_token_reaches_the_running_engine() {
         Some("renewed.token.value"),
         "the running engine takes the new token without a restart"
     );
+    // Checked here, before the keychain wait runs frames: a renewal must not stop the engine, and
+    // the engine's own thread is free to report a phase of its own once the frame loop runs on.
+    assert!(
+        rt.state.engine.is_running(),
+        "a token renewal never stops the engine"
+    );
     wait_secret(
         &mut rt,
         &entitlement_reference(),
         Some("renewed.token.value"),
     );
-    assert!(rt.state.engine.is_running());
+    assert_eq!(
+        rt.state.engine.config().auth_token.as_deref(),
+        Some("renewed.token.value"),
+        "and the frames after it did not take the token away"
+    );
 }
 
 /// An expired session is a sentence with one button, not a failure banner: nothing stops, no

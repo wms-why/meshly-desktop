@@ -480,6 +480,202 @@ fn an_expired_session_on_mint_clears_everything_and_says_so() {
     assert!(!client.session_expired());
 }
 
+/// A rename updates the row the server keeps, and the client reports it and then re-reads the
+/// lists: the device name a view draws, and the device name on the services it shares, come from
+/// one answer.
+#[test]
+fn a_rename_reaches_the_server_and_the_lists_follow() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    assert_eq!(client.devices()[0].name, "my-macbook");
+
+    client.rename_device("dev-1", "  lab-box  ");
+    wait_for(
+        &mut client,
+        |client| client.devices()[0].name == "lab-box",
+        "the renamed device in a refreshed list",
+    );
+    assert_eq!(
+        client.take_device_renamed(),
+        Some(("dev-1".to_owned(), "lab-box".to_owned())),
+        "the name that came back is the server's, trimmed"
+    );
+
+    let requests = fake.requests();
+    let patch = requests
+        .iter()
+        .find(|row| row.method == "PATCH")
+        .expect("the rename went out");
+    assert_eq!(patch.path, "/api/devices/dev-1");
+    assert!(patch.body.contains("lab-box"), "{}", patch.body);
+    assert!(
+        patch.cookie.as_deref().is_some_and(|c| c.contains(SESSION)),
+        "the session cookie rode along"
+    );
+}
+
+/// A refused name is the server's reason, not a status code: the row keeps the name it had.
+#[test]
+fn a_refused_rename_reports_the_reason_and_changes_nothing() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+
+    client.rename_device("dev-1", "   ");
+    wait_for(
+        &mut client,
+        |client| client.error().is_some(),
+        "the refusal",
+    );
+    assert_eq!(
+        client.error(),
+        Some(&ApiError::Refused {
+            status: 400,
+            reason: "name".to_owned(),
+        })
+    );
+    assert_eq!(client.devices()[0].name, "my-macbook");
+    assert_eq!(client.take_device_renamed(), None);
+    assert!(!client.session_expired());
+}
+
+/// A device that is not this account's is a 404, and the client says so without inventing a row.
+#[test]
+fn renaming_an_unknown_device_is_not_found() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+
+    client.rename_device("dev-unknown", "whatever");
+    wait_for(
+        &mut client,
+        |client| client.error().is_some(),
+        "the not-found answer",
+    );
+    assert_eq!(
+        client.error(),
+        Some(&ApiError::Refused {
+            status: 404,
+            reason: "not-found".to_owned(),
+        })
+    );
+    assert_eq!(client.take_device_renamed(), None);
+}
+
+/// A 401 on a rename means the session is over: the same teardown a failed mint does.
+#[test]
+fn an_expired_session_on_a_rename_clears_everything() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+
+    client.rename_device("dev-expired", "lab-box");
+    wait_for(
+        &mut client,
+        |client| client.session_expired(),
+        "the expired session",
+    );
+    assert_eq!(take_cookie_event(&mut client), Some(None));
+    assert!(!client.session().signed_in());
+    assert!(client.devices().is_empty());
+    assert!(client.services().is_empty());
+    assert!(client.error().is_none());
+    assert_eq!(client.take_device_renamed(), None);
+}
+
+/// A delete removes the device and everything hanging off it; the refreshed list is what shows it,
+/// and the report carries the id that went.
+#[test]
+fn a_delete_removes_the_device_and_the_list_follows() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    assert_eq!(client.devices().len(), 1);
+
+    client.delete_device("dev-1");
+    wait_for(
+        &mut client,
+        |client| client.devices().is_empty(),
+        "the device to leave the list",
+    );
+    assert_eq!(client.take_device_deleted(), Some("dev-1".to_owned()));
+
+    let requests = fake.requests();
+    let delete = requests
+        .iter()
+        .find(|row| row.method == "DELETE")
+        .expect("the delete went out");
+    assert_eq!(delete.path, "/api/devices/dev-1");
+}
+
+#[test]
+fn deleting_an_unknown_device_is_not_found() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+
+    client.delete_device("dev-unknown");
+    wait_for(
+        &mut client,
+        |client| client.error().is_some(),
+        "the not-found answer",
+    );
+    assert_eq!(
+        client.error(),
+        Some(&ApiError::Refused {
+            status: 404,
+            reason: "not-found".to_owned(),
+        })
+    );
+    assert_eq!(client.devices().len(), 1, "nothing was removed");
+    assert_eq!(client.take_device_deleted(), None);
+}
+
+#[test]
+fn an_expired_session_on_a_delete_clears_everything() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+
+    client.delete_device("dev-expired");
+    wait_for(
+        &mut client,
+        |client| client.session_expired(),
+        "the expired session",
+    );
+    assert!(!client.session().signed_in());
+    assert!(client.devices().is_empty());
+    assert_eq!(client.take_device_deleted(), None);
+}
+
+/// An id that is not one path segment is refused before anything is sent: a value from a
+/// document must not be able to steer a request at another route. (`api::device_path` itself is
+/// unit-tested where it lives; this is the claim that no request leaves the client.)
+#[test]
+fn a_device_id_that_is_not_a_path_segment_never_reaches_the_wire() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+
+    client.rename_device("../admin", "lab-box");
+    client.delete_device("a/b");
+
+    // Give the thread every chance to send a mutation before concluding it sent none. Reads are
+    // not counted: the sign-in flow may still have a list request in flight, and that is not what
+    // this test is about.
+    for _ in 0..50 {
+        client.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mutations: Vec<String> = fake
+        .requests()
+        .iter()
+        .filter(|row| row.method == "PATCH" || row.method == "DELETE")
+        .map(|row| format!("{} {}", row.method, row.path))
+        .collect();
+    assert!(
+        mutations.is_empty(),
+        "a malformed device id reached the wire: {mutations:?}"
+    );
+    // The lists are still what they were: the refusals cost nothing. (That each one is reported as
+    // an error is `api::device_path`'s own unit test — waiting for it here would make this test
+    // depend on when the net thread happens to be scheduled, not on what was sent.)
+    assert_eq!(client.devices()[0].name, "my-macbook");
+}
+
 /// A client that has really signed in through the fake: the handoff, the exchange, the probe and
 /// both lists.
 fn signed_in_client(fake: &Fake, token: &'static str) -> Client {
@@ -628,6 +824,23 @@ struct Recorded {
     body: String,
 }
 
+/// What the fake's one device currently is. A rename and a delete have to change the answer
+/// `/api/me/devices` gives, or a test could not tell a refresh from a stale cache.
+#[derive(Clone, Debug)]
+struct FakeDevice {
+    name: String,
+    deleted: bool,
+}
+
+impl Default for FakeDevice {
+    fn default() -> Self {
+        FakeDevice {
+            name: "my-macbook".to_owned(),
+            deleted: false,
+        }
+    }
+}
+
 /// A real HTTP listener on `127.0.0.1:0`, serving the endpoints this client uses.
 struct Fake {
     base: String,
@@ -646,6 +859,7 @@ impl Fake {
         let base = format!("http://127.0.0.1:{}", addr.port());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
+        let devices = Arc::new(Mutex::new(FakeDevice::default()));
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -659,8 +873,9 @@ impl Fake {
                         return;
                     };
                     let recorded = Arc::clone(&recorded);
+                    let devices = Arc::clone(&devices);
                     tokio::spawn(async move {
-                        let _ = serve(stream, recorded, groups_status).await;
+                        let _ = serve(stream, recorded, groups_status, devices).await;
                     });
                 }
             });
@@ -681,6 +896,7 @@ async fn serve(
     mut stream: AsyncStream,
     recorded: Arc<Mutex<Vec<Recorded>>>,
     groups_status: u16,
+    devices: Arc<Mutex<FakeDevice>>,
 ) -> std::io::Result<()> {
     let mut buffer = Vec::new();
     loop {
@@ -720,7 +936,8 @@ async fn serve(
             .is_some_and(|cookie| cookie.contains(SESSION));
         recorded.lock().unwrap().push(request);
 
-        let (status, extra, reply) = route(&method, &path, signed_in, &body, groups_status);
+        let (status, extra, reply) =
+            route(&method, &path, signed_in, &body, groups_status, &devices);
         let mut response = format!(
             "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             reply.len()
@@ -743,6 +960,7 @@ fn route(
     signed_in: bool,
     body: &str,
     groups_status: u16,
+    devices: &Mutex<FakeDevice>,
 ) -> (u16, Vec<String>, String) {
     match (method, path) {
         ("GET", "/api/auth/get-session") if signed_in => (
@@ -759,13 +977,18 @@ fn route(
                 r#"[{{"service":"web","kind":"tcp","deviceId":"dev-1","deviceName":"macbook","targetNodeId":"{NODE_ID}","grantedByUserId":"user-1","expiresAt":null,"grantedAt":"2026-12-01T00:00:00.000Z"}}]"#
             ),
         ),
-        ("GET", "/api/me/devices") if signed_in => (
-            200,
-            Vec::new(),
-            format!(
-                r#"[{{"id":"dev-1","userId":"user-1","name":"my-macbook","irohNodeId":"{NODE_ID}","createdAt":1765000000000,"lastSeenAt":null}}]"#
-            ),
-        ),
+        ("GET", "/api/me/devices") if signed_in => {
+            let device = devices.lock().unwrap().clone();
+            let rows = if device.deleted {
+                "[]".to_owned()
+            } else {
+                format!(
+                    r#"[{{"id":"dev-1","userId":"user-1","name":"{}","irohNodeId":"{NODE_ID}","createdAt":1765000000000,"lastSeenAt":null}}]"#,
+                    device.name
+                )
+            };
+            (200, Vec::new(), rows)
+        }
         ("POST", "/api/devices/register") if signed_in => {
             if json_field(body, "irohNodeId").as_deref() == Some("dup") {
                 (
@@ -834,6 +1057,44 @@ fn route(
                 )
             }
         }
+        ("PATCH", _) | ("DELETE", _) if path.starts_with("/api/devices/") && signed_in => {
+            let id = path.trim_start_matches("/api/devices/");
+            match id {
+                // A cookie the server no longer honours, on a call that needs it.
+                "dev-expired" => (
+                    401,
+                    Vec::new(),
+                    r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),
+                ),
+                "dev-1" if method == "DELETE" => {
+                    devices.lock().unwrap().deleted = true;
+                    (200, Vec::new(), r#"{"ok":true,"id":"dev-1"}"#.to_owned())
+                }
+                "dev-1" => {
+                    let name = json_field(body, "name").unwrap_or_default();
+                    if name.trim().is_empty() || name.trim().chars().count() > 64 {
+                        (
+                            400,
+                            Vec::new(),
+                            r#"{"ok":false,"reason":"name"}"#.to_owned(),
+                        )
+                    } else {
+                        let name = name.trim().to_owned();
+                        devices.lock().unwrap().name = name.clone();
+                        (
+                            200,
+                            Vec::new(),
+                            format!(r#"{{"ok":true,"id":"dev-1","name":"{name}"}}"#),
+                        )
+                    }
+                }
+                _ => (
+                    404,
+                    Vec::new(),
+                    r#"{"ok":false,"reason":"not-found"}"#.to_owned(),
+                ),
+            }
+        }
         ("POST", "/api/auth/sign-out") => (200, Vec::new(), r#"{"success":true}"#.to_owned()),
         ("GET", "/api/me/services")
         | ("GET", "/api/me/devices")
@@ -848,6 +1109,11 @@ fn route(
             r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),
         ),
         ("POST", "/api/mesh/token") => (
+            401,
+            Vec::new(),
+            r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),
+        ),
+        ("PATCH", _) | ("DELETE", _) => (
             401,
             Vec::new(),
             r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),

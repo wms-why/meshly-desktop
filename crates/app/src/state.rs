@@ -45,7 +45,9 @@ use meshly_engine::{
     ServerTarget, ServiceInviteRow, ServiceShareBundle, ServiceShareRequest, Services,
     ShareGroupCredential, SshForwardRow, SshRow, StaticRow, encode_service_share,
 };
-use meshly_net::{ApiError, Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
+use meshly_net::{
+    ApiError, Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase,
+};
 use meshly_store::{
     ConnectionMode, ConnectionSettings, DirectConnection, ExposeService, GroupSecretKind,
     MemorySecrets, SecretScope, SecretStore, SelfHostedSettings, ServiceKind, SshServer,
@@ -535,6 +537,18 @@ pub struct State {
     /// What the Devices page says about the last registration (the new id, or the server's
     /// refusal). Cleared by the next attempt.
     pub register_notice: Option<String>,
+    /// The device id whose name is being edited in the row itself, if any. One row at a time: two
+    /// open editors would make "Save" ambiguous.
+    pub device_rename: Option<String>,
+    /// What the rename field holds. A single field rather than one per row, for the same reason.
+    pub device_rename_input: TextEdit,
+    /// The device id a Remove press is waiting on. One at a time, and never together with a rename.
+    pub device_delete_confirm: Option<String>,
+    /// What the Devices section's own line says about the last rename or delete.
+    pub device_notice: Option<String>,
+    /// Whether a rename or delete is on the wire, so its answer (either event, or the failure) is
+    /// what the section's line will be about.
+    pub device_pending: bool,
     /// Whether the keychain's stored session cookie has been handed to the net client. It is
     /// handed over once per launch: a later read (after the cloud rows appear) must not restart a
     /// session that is already running.
@@ -725,6 +739,11 @@ impl State {
             forms,
             cloud: Vec::new(),
             register_notice: None,
+            device_rename: None,
+            device_rename_input: TextEdit::new(String::new()),
+            device_delete_confirm: None,
+            device_notice: None,
+            device_pending: false,
             session_restored: false,
             entitlement_key: None,
             entitlement_in_flight: false,
@@ -1995,6 +2014,8 @@ impl State {
     /// `enabled-services` stay, keyed by `serviceKey`, so signing back in restores the same rows.
     pub fn sign_out(&mut self) {
         self.register_notice = None;
+        self.device_notice = None;
+        self.close_device_editing();
         self.reset_entitlement_sync();
         self.clear_entitlement();
         self.telemetry.usage(usage::SIGNOUT);
@@ -2114,6 +2135,131 @@ impl State {
         true
     }
 
+    /// The longest device name the server accepts (`registerDevice`'s rule, mirrored so a rename
+    /// is refused here with a sentence instead of a round trip that answers `name`).
+    pub const DEVICE_NAME_MAX: usize = 64;
+
+    /// Opens the inline rename field for one device.
+    ///
+    /// Opening one closes a pending delete confirmation and the other rows' editors: a name being
+    /// typed and a removal being confirmed for the same account is two answers to one question.
+    pub fn start_rename_device(&mut self, id: &str, current_name: &str) {
+        self.device_notice = None;
+        self.device_delete_confirm = None;
+        self.device_rename = Some(id.to_owned());
+        self.device_rename_input = TextEdit::new(current_name.to_owned());
+    }
+
+    pub fn cancel_rename_device(&mut self) {
+        self.device_rename = None;
+    }
+
+    /// Saves the name in the field. `false` when nothing was sent: a name the server would refuse,
+    /// a name the row already has, or a row that is gone.
+    ///
+    /// The server owns the rule, and this repeats it so an obviously bad name is answered with a
+    /// sentence in the section instead of a round trip that says `name` in JSON.
+    pub fn submit_rename_device(&mut self) -> bool {
+        self.device_notice = None;
+        let Some(id) = self.device_rename.clone() else {
+            return false;
+        };
+        let name = trimmed(&self.device_rename_input);
+        if name.is_empty() || name.chars().count() > Self::DEVICE_NAME_MAX {
+            self.device_notice = Some(t!("devices.rename.invalid").to_owned());
+            return false;
+        }
+        let current = self
+            .devices()
+            .iter()
+            .find(|device| device.id == id)
+            .map(|device| device.name.clone());
+        match current {
+            // The row left the list under the editor (a refresh, a delete elsewhere): close
+            // instead of renaming something that is no longer drawn.
+            None => {
+                self.device_rename = None;
+                false
+            }
+            // The name is what the row already says: nothing to send, and closing is the whole
+            // answer. `false` so a caller can tell this from a rename that went out.
+            Some(current) if current == name => {
+                self.device_rename = None;
+                false
+            }
+            Some(_) => {
+                self.net.rename_device(id, name);
+                self.device_rename = None;
+                self.device_pending = true;
+                true
+            }
+        }
+    }
+
+    /// Asks for a confirmation before a removal. The first press never deletes anything.
+    pub fn request_delete_device(&mut self, id: &str) {
+        self.device_notice = None;
+        self.device_rename = None;
+        self.device_delete_confirm = Some(id.to_owned());
+    }
+
+    pub fn cancel_delete_device(&mut self) {
+        self.device_delete_confirm = None;
+    }
+
+    /// Removes the device the confirmation is about. `false` when there was nothing to confirm.
+    pub fn confirm_delete_device(&mut self) -> bool {
+        self.device_notice = None;
+        let Some(id) = self.device_delete_confirm.take() else {
+            return false;
+        };
+        self.net.delete_device(id);
+        self.device_pending = true;
+        true
+    }
+
+    /// Drops any in-progress rename and any pending deletion, with no notice: used where the whole
+    /// page is going away (a sign-out, a mode switch), not where one action finished.
+    pub fn close_device_editing(&mut self) {
+        self.device_rename = None;
+        self.device_delete_confirm = None;
+        self.device_pending = false;
+    }
+
+    /// Whether this row is the machine the app is running on.
+    ///
+    /// Both sides are the canonical 64-character lowercase hex NodeID — the engine's own identity
+    /// and the one `/api/me/devices` stored — so equality is the whole test. Only a running engine
+    /// knows its NodeID, which is the honest answer: before it starts, the app does not know who
+    /// it is, and nothing is warned about.
+    pub fn is_current_host_device(&self, device: &Device) -> bool {
+        self.engine
+            .node_id()
+            .is_some_and(|node| node.as_str() == device.node_id.as_str())
+    }
+
+    /// Closes the Devices page's editing state when its row is no longer in the list.
+    ///
+    /// One check covers all four ways a row can go: a delete the server accepted, a session that
+    /// expired (the list is emptied in the same batch), a self-hosted switch, and a refresh that
+    /// dropped it. An editor or a confirmation must never outlive the row it is about.
+    fn reconcile_device_editing(&mut self) -> bool {
+        let devices = self.net.devices();
+        let rename_orphaned = self
+            .device_rename
+            .as_ref()
+            .is_some_and(|id| !devices.iter().any(|device| &device.id == id));
+        let confirm_orphaned = self
+            .device_delete_confirm
+            .as_ref()
+            .is_some_and(|id| !devices.iter().any(|device| &device.id == id));
+        if !rename_orphaned && !confirm_orphaned {
+            return false;
+        }
+        self.close_device_editing();
+        true
+    }
+
     /// Moves the net thread's news into this state: the session cookie into the keychain, the cloud
     /// rows into [`State::cloud`], a registration into [`State::register_notice`].
     ///
@@ -2155,6 +2301,24 @@ impl State {
             self.forms.register_name.text.clear();
             changed = true;
         }
+        if let Some((_, name)) = self.net.take_device_renamed() {
+            self.device_pending = false;
+            self.device_notice = Some(tf!("devices.rename.done", "name" => name));
+            changed = true;
+        }
+        if self.net.take_device_deleted().is_some() {
+            self.device_pending = false;
+            self.device_notice = Some(t!("devices.delete.done").to_owned());
+            changed = true;
+        }
+        // A mutation that answered with an error never produces one of the events above, so its
+        // failure is the section's line instead — and the account block keeps its own.
+        if self.device_pending && self.net.error().is_some() {
+            self.device_pending = false;
+            self.device_notice = self.net.error().map(ToString::to_string);
+            changed = true;
+        }
+        changed |= self.reconcile_device_editing();
         if let Some(entitlement) = self.net.take_entitlement_update() {
             let token = match entitlement {
                 Some(token) => {
@@ -2582,6 +2746,8 @@ impl State {
         match mode {
             ConnectionMode::SelfHosted => {
                 self.net.set_enabled(false);
+                self.device_notice = None;
+                self.close_device_editing();
                 self.reset_entitlement_sync();
                 self.session_restored = true;
                 self.cloud.clear();
