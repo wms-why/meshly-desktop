@@ -14,6 +14,7 @@
 //! |---|---|
 //! | [`keys::ENABLED_SERVICES`] | which consumer rows are on, keyed by [`service_key`] |
 //! | [`keys::DIRECT_CONNECTIONS`] | direct-connect rows: NodeID, service, kind, user, local bind |
+//! | [`keys::EXPOSE_SERVICES`] | local-TCP publish rows: address, enabled, public uuid |
 //! | [`keys::SSH_SERVERS`] | SSH publish rows: address, user, keepalive |
 //! | [`keys::STATIC_FOLDERS`] | static-folder publish rows: path, list-directory flag |
 //! | [`keys::LOCALE`] | `en` / `zh`, or absent to follow the OS |
@@ -24,8 +25,9 @@
 //!
 //! Row shapes mirror the Tauri client's own (`id` / `service` / `kind` / `targetNodeId` /
 //! `localBind` / `user` / `keepaliveSecs` / `createdAt` for a direct row, `name` / `root_dir` /
-//! `allow_directory_listing` for a static folder, `name` / `local_addr` / `user` /
-//! `keepalive_secs` / `enabled` for an SSH server) — minus the secrets.
+//! `allow_directory_listing` for a static folder, `name` / `local_addr` / `enabled` for a local TCP
+//! service, `name` / `local_addr` / `user` / `keepalive_secs` / `enabled` for an SSH server) — minus
+//! the secrets.
 //!
 //! # Secrets are **not** in the document
 //!
@@ -60,6 +62,7 @@ use rune::Waker;
 pub mod keys {
     pub const ENABLED_SERVICES: &str = "enabled-services";
     pub const DIRECT_CONNECTIONS: &str = "direct-connections";
+    pub const EXPOSE_SERVICES: &str = "expose-services";
     pub const SSH_SERVERS: &str = "ssh-servers";
     pub const STATIC_FOLDERS: &str = "static-folders";
     pub const LOCALE: &str = "locale";
@@ -92,6 +95,7 @@ pub mod keys {
 pub const ALL_KEYS: &[&str] = &[
     keys::ENABLED_SERVICES,
     keys::DIRECT_CONNECTIONS,
+    keys::EXPOSE_SERVICES,
     keys::SSH_SERVERS,
     keys::STATIC_FOLDERS,
     keys::LOCALE,
@@ -135,6 +139,8 @@ pub fn service_key(id: &str, service: &str) -> String {
 pub enum SecretScope {
     /// A consumed row (`[[consume]]` / `[[ssh_forward]]`).
     Consume,
+    /// A published local TCP service (`[[expose]]`).
+    Expose,
     /// A published static folder (`[[static]]`).
     Static,
     /// A published SSH server (`[[ssh]]`).
@@ -155,6 +161,7 @@ pub enum SecretScope {
 pub fn secret_reference(scope: SecretScope, id: &str, service: &str) -> String {
     match scope {
         SecretScope::Consume => format!("consume/{id}/{service}"),
+        SecretScope::Expose => format!("expose/{service}"),
         SecretScope::Static => format!("static/{service}"),
         SecretScope::Ssh => format!("ssh/{service}"),
         SecretScope::ControlPlane => "control-plane/group-token".to_owned(),
@@ -322,6 +329,35 @@ impl fmt::Debug for StaticFolder {
     }
 }
 
+/// One local TCP service this device publishes (`[[expose]]`): a port on this machine, reachable by
+/// name through the group's HMAC handshake.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExposeService {
+    pub name: String,
+    pub local_addr: String,
+    /// Whether the row is handed to the engine at all. `false` keeps the row (and its secret) in
+    /// the document while nothing is published, which is why an older document without the field
+    /// is `true`: every row written before the switch existed was published.
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Public publishing identifier; `None` = group-only (see [`StaticFolder::uuid`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+}
+
+/// The uuid is redacted here for the same reason it is on [`StaticFolder`]: it is the address a
+/// stranger can reach, and `Debug` is what a log line or a panic message prints.
+impl fmt::Debug for ExposeService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExposeService")
+            .field("name", &self.name)
+            .field("local_addr", &self.local_addr)
+            .field("enabled", &self.enabled)
+            .field("uuid", &self.uuid.as_ref().map(|_| "\u{2026}"))
+            .finish()
+    }
+}
+
 /// One SSH server this device publishes (`[[ssh]]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshServer {
@@ -459,6 +495,9 @@ pub struct Store {
     pub enabled: BTreeMap<String, bool>,
     #[serde(default, rename = "direct-connections")]
     pub direct: Vec<DirectConnection>,
+    /// Local TCP services this device publishes (`[[expose]]`), in the order the user added them.
+    #[serde(default, rename = "expose-services")]
+    pub expose: Vec<ExposeService>,
     #[serde(default, rename = "ssh-servers")]
     pub ssh: Vec<SshServer>,
     #[serde(default, rename = "static-folders")]
@@ -703,6 +742,7 @@ fn legacy_secrets(raw: &serde_json::Value) -> Vec<LegacySecret> {
         }
     }
     for (key, scope) in [
+        (keys::EXPOSE_SERVICES, SecretScope::Expose),
         (keys::STATIC_FOLDERS, SecretScope::Static),
         (keys::SSH_SERVERS, SecretScope::Ssh),
     ] {
@@ -1275,6 +1315,7 @@ mod tests {
     fn keys_match_the_tauri_client_schema() {
         assert!(ALL_KEYS.contains(&"enabled-services"));
         assert!(ALL_KEYS.contains(&"direct-connections"));
+        assert!(ALL_KEYS.contains(&"expose-services"));
         assert!(ALL_KEYS.contains(&"ssh-servers"));
         assert!(ALL_KEYS.contains(&"static-folders"));
         assert!(ALL_KEYS.contains(&"locale"));
@@ -1309,6 +1350,15 @@ mod tests {
             secret_reference(SecretScope::Static, "", "web"),
             secret_reference(SecretScope::Ssh, "", "web"),
             "two published rows that share a name are still two secrets"
+        );
+        assert_eq!(
+            secret_reference(SecretScope::Expose, "", "web"),
+            "expose/web",
+            "the third published kind has its own scope, not the static one"
+        );
+        assert_ne!(
+            secret_reference(SecretScope::Expose, "", "web"),
+            secret_reference(SecretScope::Static, "", "web")
         );
     }
 
@@ -1504,6 +1554,7 @@ mod tests {
                 "createdAt": 1
             }],
             "static-folders": [{ "name": "files", "root_dir": "/tmp", "shared_secret": "cafecafecafecafe" }],
+            "expose-services": [{ "name": "web", "local_addr": "127.0.0.1:8080", "shared_secret": "0badc0de0badc0de" }],
             "ssh-servers": [{ "name": "ssh", "local_addr": "127.0.0.1:22", "shared_secret": "f00df00df00df00d" }]
         });
         std::fs::write(&path, raw.to_string()).expect("write");
@@ -1518,20 +1569,89 @@ mod tests {
         );
         assert_eq!(store.ssh.len(), 1);
         assert_eq!(
+            store.expose.len(),
+            1,
+            "a local TCP row predicts the switch: a document from before it reads as enabled"
+        );
+        assert!(store.expose[0].enabled);
+        assert_eq!(store.expose[0].uuid, None);
+        assert_eq!(
             legacy.len(),
-            3,
+            4,
             "every plaintext secret is offered to the keychain"
         );
         assert!(legacy.iter().any(
             |s| s.reference == "consume/direct-aaaa-ssh/ssh" && s.secret == "deadbeefdeadbeef"
         ));
+        assert!(
+            legacy
+                .iter()
+                .any(|s| s.reference == "expose/web" && s.secret == "0badc0de0badc0de"),
+            "an expose secret is migrated out of the document like any other: {legacy:?}"
+        );
 
         // The next write drops them: this client's rows have no secret field at all.
         store.save_to(&path).expect("save");
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(!text.contains("deadbeefdeadbeef"));
+        assert!(
+            !text.contains("0badc0de0badc0de"),
+            "a migrated expose secret never survives in JSON"
+        );
         assert!(!text.contains("sharedSecret"));
         assert!(!text.contains("shared_secret"));
+    }
+
+    #[test]
+    fn an_expose_row_round_trips_with_its_switch_and_hides_its_uuid_from_debug() {
+        let dir = temp_dir("expose");
+        let path = dir.join("settings.json");
+        const UUID: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let store = Store {
+            expose: vec![
+                ExposeService {
+                    name: "web".to_owned(),
+                    local_addr: "127.0.0.1:8080".to_owned(),
+                    enabled: true,
+                    uuid: Some(UUID.to_owned()),
+                },
+                ExposeService {
+                    name: "spare".to_owned(),
+                    local_addr: "127.0.0.1:8081".to_owned(),
+                    enabled: false,
+                    uuid: None,
+                },
+            ],
+            ..Store::default()
+        };
+        store.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("expose-services"), "{text}");
+        assert!(
+            text.contains(UUID),
+            "the uuid is a document key: the engine cannot publish without it"
+        );
+
+        let (back, legacy) = Store::load_from(&path).expect("load");
+        assert_eq!(back.expose, store.expose);
+        assert!(
+            legacy.is_empty(),
+            "a uuid and a switch are not keychain secrets"
+        );
+
+        // The switch is written; a row with no uuid writes no `uuid` key at all.
+        let text = serde_json::to_string_pretty(&back).expect("serialise");
+        assert_eq!(text.matches("\"enabled\": false").count(), 1, "{text}");
+        assert_eq!(text.matches("\"enabled\": true").count(), 1, "{text}");
+        assert_eq!(text.matches("\"uuid\"").count(), 1, "{text}");
+
+        // `Debug` is what a log line or a panic message would print.
+        let printed = format!("{:?}", back.expose[0]);
+        assert!(
+            !printed.contains(UUID),
+            "a uuid is never debug-printed: {printed}"
+        );
+        assert!(printed.contains("web") && printed.contains("enabled: true"));
     }
 
     #[test]

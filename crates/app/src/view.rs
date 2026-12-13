@@ -893,9 +893,23 @@ fn apply_bar(s: &State, k: &Kit) -> El {
     surface(body, k).key("services-apply-bar")
 }
 
-/// The provider side: the static folders and SSH servers this device publishes.
+/// The provider side: the local TCP services, static folders and SSH servers this device publishes.
 fn publish_body(s: &State, k: &Kit) -> El {
     let mut body: Vec<El> = Vec::new();
+    body.push(
+        text(t!("services.publish.expose.title"))
+            .key("publish-expose-title")
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+    );
+    if s.store.expose.is_empty() {
+        body.push(muted(t!("services.publish.expose.empty"), k).key("publish-expose-empty"));
+    }
+    for (index, row) in s.store.expose.iter().enumerate() {
+        body.push(expose_row(s, index, row, k));
+    }
+    body.push(expose_form(s, k).key("expose-form"));
+    body.push(publish_divider("publish-divider-expose", k));
     body.push(
         text(t!("services.publish.static.title"))
             .key("publish-static-title")
@@ -909,13 +923,7 @@ fn publish_body(s: &State, k: &Kit) -> El {
         body.push(static_row(s, index, row, k));
     }
     body.push(static_form(s, k).key("static-form"));
-    body.push(
-        el().key("publish-divider")
-            .w_full()
-            .h(1.0)
-            .fill(k.c.border_muted)
-            .a11y_hidden(),
-    );
+    body.push(publish_divider("publish-divider-static", k));
     body.push(
         text(t!("services.publish.ssh.title"))
             .key("publish-ssh-title")
@@ -930,6 +938,63 @@ fn publish_body(s: &State, k: &Kit) -> El {
     }
     body.push(ssh_form(s, k).key("ssh-form"));
     surface(body, k).key("publish-body")
+}
+
+/// A hairline between the three published kinds, so the page reads as three blocks rather than one
+/// long list.
+fn publish_divider(key: &str, k: &Kit) -> El {
+    el().key(key)
+        .w_full()
+        .h(1.0)
+        .fill(k.c.border_muted)
+        .a11y_hidden()
+}
+
+fn expose_row(s: &State, index: usize, service: &meshly_store::ExposeService, k: &Kit) -> El {
+    let reference = secret_reference(SecretScope::Expose, "", &service.name);
+    let mut lines = vec![
+        text(service.local_addr.clone())
+            .font(k.ty.mono)
+            .color(k.c.text_muted)
+            .w_full(),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Switch::new(service.enabled)
+                    .label(t!("services.publish.expose.enabled"))
+                    .on_toggle(move |s: &mut State| s.toggle_expose(index))
+                    .build(k)
+                    .key(format!("expose-{index}-enabled")),
+            )
+            .child(el().grow(1.0).a11y_hidden()),
+    ];
+    if service.enabled {
+        lines.push(public_block(
+            s,
+            PublishRow {
+                kind: PublishKind::Expose,
+                index,
+                name: &service.name,
+                uuid: service.uuid.as_deref(),
+            },
+            k,
+        ));
+    } else {
+        // A switched-off row keeps its secret and its uuid in the document but is not handed to
+        // the engine, so a public block here would be a lie: it says why it is not publishing and
+        // leaves the switch as the only control.
+        lines.push(muted(t!("services.publish.expose.off"), k).key(format!("expose-{index}-off")));
+    }
+    row_shell(
+        format!("expose-row-{index}"),
+        service.name.clone(),
+        lines,
+        secret_controls(s, &reference, &format!("expose-{index}"), k),
+        move |s: &mut State| s.remove_expose(index),
+        k,
+    )
 }
 
 fn static_row(s: &State, index: usize, row: &meshly_store::StaticFolder, k: &Kit) -> El {
@@ -950,7 +1015,16 @@ fn static_row(s: &State, index: usize, row: &meshly_store::StaticFolder, k: &Kit
             })
             .font(k.ty.caption())
             .color(k.c.text_faint),
-            public_controls(s, index, row, k),
+            public_block(
+                s,
+                PublishRow {
+                    kind: PublishKind::Static,
+                    index,
+                    name: &row.name,
+                    uuid: row.uuid.as_deref(),
+                },
+                k,
+            ),
         ],
         secret_controls(s, &reference, &format!("static-{index}"), k),
         move |s: &mut State| s.remove_static(index),
@@ -966,13 +1040,66 @@ fn masked_uuid(uuid: &str) -> String {
         .collect()
 }
 
-/// One static row's public-publishing block: the identifier, its reveal and copy controls, what the
-/// engine says about the endpoint, and the two buttons that change it.
+/// Which published table a public block belongs to.
+///
+/// The three published kinds share one capability matrix (`AGENTS.md`), so a local TCP service and a
+/// static folder draw the *same* block — one widget tree, told apart only by the two handlers it
+/// calls and by the a11y key prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublishKind {
+    Expose,
+    Static,
+}
+
+impl PublishKind {
+    /// The a11y key prefix: what a test (or `--tree`) selects a control by.
+    fn prefix(self) -> &'static str {
+        match self {
+            PublishKind::Expose => "expose",
+            PublishKind::Static => "static",
+        }
+    }
+
+    fn publish(self, s: &mut State, index: usize) {
+        match self {
+            PublishKind::Expose => s.publish_expose(index),
+            PublishKind::Static => s.publish_static(index),
+        }
+    }
+
+    fn unpublish(self, s: &mut State, index: usize) {
+        match self {
+            PublishKind::Expose => s.unpublish_expose(index),
+            PublishKind::Static => s.unpublish_static(index),
+        }
+    }
+}
+
+/// One published row as its public block sees it: the table it lives in, its index there (both
+/// handlers take one), the name the reveal state is keyed by — unique across the three kinds — and
+/// its identifier, if it has one.
+struct PublishRow<'a> {
+    kind: PublishKind,
+    index: usize,
+    name: &'a str,
+    uuid: Option<&'a str>,
+}
+
+/// One published row's public-publishing block: the identifier, its reveal and copy controls, what
+/// the engine says about the endpoint, and the two buttons that change it.
 ///
 /// Masked by default. The uuid is not a credential (it is in the document, not the keychain), but it
 /// *is* the address a stranger can reach, so the shell shows it the way it shows a secret and never
 /// on its own.
-fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder, k: &Kit) -> El {
+fn public_block(s: &State, published: PublishRow<'_>, k: &Kit) -> El {
+    let PublishRow {
+        kind,
+        index,
+        name,
+        uuid,
+    } = published;
+    let title = kind.prefix();
+    let key = |suffix: &str| format!("{title}-{index}-{suffix}");
     let shell = |mut children: Vec<El>| {
         // Publishing or un-publishing only takes effect on the next Apply & Start. For a public
         // endpoint that gap is the misleading one — it stays live (or stays dark) while the row
@@ -981,7 +1108,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
         if s.dirty {
             children.push(
                 text(t!("services.apply.dirty"))
-                    .key(format!("static-{index}-public-dirty"))
+                    .key(key("public-dirty"))
                     .font(k.ty.caption())
                     .color(k.c.text_muted)
                     .wrap()
@@ -989,7 +1116,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
             );
         }
         col()
-            .key(format!("static-{index}-public"))
+            .key(key("public"))
             .w_full()
             .gap(6.0)
             .padding(8.0)
@@ -999,7 +1126,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
             .children(children)
     };
 
-    let Some(uuid) = folder.uuid.as_deref() else {
+    let Some(uuid) = uuid else {
         return shell(vec![
             row()
                 .w_full()
@@ -1007,7 +1134,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
                 .center_y()
                 .child(
                     text(t!("services.public.group_only"))
-                        .key(format!("static-{index}-public-group-only"))
+                        .key(key("public-group-only"))
                         .font(k.ty.caption())
                         .color(k.c.text_muted)
                         .grow(1.0),
@@ -1016,20 +1143,21 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
                     Button::new(t!("services.public.publish"))
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| s.publish_static(index))
+                        .on_press(move |s: &mut State| kind.publish(s, index))
                         .build(k)
-                        .key(format!("static-{index}-publish")),
+                        .key(key("publish")),
                 ),
         ]);
     };
 
-    let revealed = s.uuid_revealed(&folder.name);
+    let revealed = s.uuid_revealed(name);
     let shown = if revealed {
         uuid.to_owned()
     } else {
         masked_uuid(uuid)
     };
     let copy_uuid = uuid.to_owned();
+    let reveal_name = name.to_owned();
     let mut children = vec![
         row()
             .w_full()
@@ -1042,7 +1170,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
             )
             .child(
                 text(shown)
-                    .key(format!("static-{index}-uuid"))
+                    .key(key("uuid"))
                     .font(k.ty.mono)
                     .color(k.c.text_base)
                     .truncate_middle()
@@ -1057,9 +1185,9 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .icon(if revealed { &icons::EYE_OFF } else { &icons::EYE })
-                .on_press(move |s: &mut State| s.toggle_uuid_visibility(index))
+                .on_press(move |s: &mut State| s.toggle_uuid_visibility(&reveal_name))
                 .build(k)
-                .key(format!("static-{index}-reveal")),
+                .key(key("reveal")),
             )
             .child(
                 Button::new(t!("services.public.copy"))
@@ -1067,23 +1195,23 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy_uuid.clone()))
                     .build(k)
-                    .key(format!("static-{index}-uuid-copy")),
+                    .key(key("uuid-copy")),
             )
             .child(
                 Button::new(t!("services.public.unpublish"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut State| s.unpublish_static(index))
+                    .on_press(move |s: &mut State| kind.unpublish(s, index))
                     .build(k)
-                    .key(format!("static-{index}-unpublish")),
+                    .key(key("unpublish")),
             ),
     ];
     // What the engine says about this endpoint. No entry yet means the row has not reached a
     // server this run (the row is one Apply & Start away), so the block says nothing extra.
-    if let Some(publisher) = s.engine.status().publishers.get(&folder.name) {
+    if let Some(publisher) = s.engine.status().publishers.get(name) {
         children.push(match publisher.phase {
             meshly_engine::PublisherPhase::Pending => text(t!("services.public.pending"))
-                .key(format!("static-{index}-public-state"))
+                .key(key("public-state"))
                 .font(k.ty.caption())
                 .color(k.c.text_muted),
             meshly_engine::PublisherPhase::Published => {
@@ -1091,7 +1219,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
                 let copy_url = url.clone();
                 let mut line = row().w_full().gap(8.0).center_y().child(
                     text(t!("services.public.published"))
-                        .key(format!("static-{index}-public-state"))
+                        .key(key("public-state"))
                         .font(k.ty.caption())
                         .color(tokens(k.dark).success),
                 );
@@ -1099,7 +1227,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
                     line = line
                         .child(
                             text(url)
-                                .key(format!("static-{index}-public-url"))
+                                .key(key("public-url"))
                                 .font(k.ty.mono)
                                 .color(k.c.text_base)
                                 .truncate_middle()
@@ -1113,7 +1241,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
                                     tx.copy(copy_url.clone())
                                 })
                                 .build(k)
-                                .key(format!("static-{index}-public-url-copy")),
+                                .key(key("public-url-copy")),
                         );
                 }
                 line
@@ -1122,7 +1250,7 @@ fn public_controls(s: &State, index: usize, folder: &meshly_store::StaticFolder,
                 "services.public.failed",
                 "message" => publisher.last_error.clone().unwrap_or_default()
             ))
-            .key(format!("static-{index}-public-state"))
+            .key(key("public-state"))
             .font(k.ty.caption())
             .color(tokens(k.dark).destructive)
             .wrap()
@@ -1160,6 +1288,41 @@ fn ssh_row(s: &State, index: usize, row: &meshly_store::SshServer, k: &Kit) -> E
         move |s: &mut State| s.remove_ssh(index),
         k,
     )
+}
+
+fn expose_form(s: &State, k: &Kit) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.forms.expose_name)
+                .label(t!("services.publish.expose.name"))
+                .placeholder(t!("services.publish.expose.name"))
+                .width(Some(180.0))
+                .on_edit(|s: &mut State| &mut s.forms.expose_name)
+                .build(k)
+                .key("expose-name"),
+        )
+        .child(
+            TextInput::new(&s.forms.expose_addr)
+                .label(t!("services.publish.expose.addr"))
+                .placeholder(t!("services.publish.expose.addr"))
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.forms.expose_addr)
+                .build(k)
+                .key("expose-addr")
+                .grow(1.0),
+        )
+        .child(
+            Button::new(t!("services.publish.expose.add"))
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| {
+                    s.add_expose();
+                })
+                .build(k)
+                .key("expose-add"),
+        )
 }
 
 fn static_form(s: &State, k: &Kit) -> El {

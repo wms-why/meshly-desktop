@@ -674,7 +674,7 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     assert_eq!(
         built.expose,
         Vec::<String>::new(),
-        "M2 publishes static and ssh only"
+        "nothing was published as a local TCP service in this flow"
     );
     assert_eq!(built.static_services, ["files"]);
     assert_eq!(built.ssh, ["box"]);
@@ -900,6 +900,342 @@ fn a_static_rows_public_uuid_is_minted_masked_and_status_drawn() {
         rt.state.dirty,
         "stopping publishing is a table change, like every other: Apply & Start applies it"
     );
+}
+
+/// The local TCP kind, end to end: the form refuses a bad name and a bad address, a published name
+/// is unique across all three kinds, the row gets its own keychain secret, and the tables the
+/// engine builds follow the row's switch.
+#[test]
+fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
+    let _guard = lock_locale();
+    let sink: Arc<Mutex<Vec<BuiltTables>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.engine.spy(Arc::clone(&sink)));
+
+    /// Types into one of the two local-TCP fields, replacing what is there: `fill` pastes at the
+    /// cursor, which appends, and this test reuses both fields.
+    fn retype(rt: &mut Runtime<State>, key: &str, text: &str) {
+        rt.update(|s, _| match key {
+            "expose-name" => s.forms.expose_name.text.clear(),
+            "expose-addr" => s.forms.expose_addr.text.clear(),
+            other => panic!("no field {other}"),
+        });
+        fill(rt, key, text);
+    }
+
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+
+    // A name has to be a service name, and the address host:port — the engine would refuse them
+    // later, and a row the engine rejects is worse than a refusal at the form.
+    retype(&mut rt, "expose-name", "Web");
+    retype(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    assert!(rt.state.store.expose.is_empty());
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(t!("services.error.service"))
+    );
+
+    retype(&mut rt, "expose-name", "console");
+    retype(&mut rt, "expose-addr", "localhost");
+    click(&mut rt, "expose-add");
+    assert!(rt.state.store.expose.is_empty());
+    assert_eq!(rt.state.notice.as_deref(), Some(t!("services.error.addr")));
+
+    // A published name belongs to the engine, not to a table: `EngineStatus::publishers` is keyed
+    // by it, so a static folder called `console` blocks the same name here.
+    fill(&mut rt, "static-name", "console");
+    fill(
+        &mut rt,
+        "static-dir",
+        static_root().to_str().expect("utf-8 path"),
+    );
+    click(&mut rt, "static-add");
+    assert_eq!(rt.state.store.statics.len(), 1, "{:?}", rt.state.notice);
+    retype(&mut rt, "expose-name", "console");
+    retype(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    assert!(
+        rt.state.store.expose.is_empty(),
+        "the static folder already owns that published name"
+    );
+    assert_eq!(
+        rt.state.notice.as_deref(),
+        Some(t!("services.error.duplicate"))
+    );
+    rt.update(|s, _| s.remove_static(0));
+
+    // The same the other way round: an SSH row owns the name next.
+    fill(&mut rt, "ssh-name", "console");
+    fill(&mut rt, "ssh-addr", "127.0.0.1:22");
+    click(&mut rt, "ssh-add");
+    assert_eq!(rt.state.store.ssh.len(), 1, "{:?}", rt.state.notice);
+    click(&mut rt, "expose-add");
+    assert!(rt.state.store.expose.is_empty(), "an SSH row owns it now");
+    rt.update(|s, _| s.remove_ssh(0));
+
+    // With the name free, the row lands — enabled, group-only, with its own secret.
+    click(&mut rt, "expose-add");
+    assert_eq!(rt.state.store.expose.len(), 1, "{:?}", rt.state.notice);
+    assert!(rt.state.notice.is_none(), "a refusal is not left standing");
+    assert!(
+        rt.state.store.expose[0].enabled,
+        "a row is published on add"
+    );
+    assert_eq!(
+        rt.state.store.expose[0].uuid, None,
+        "a new row is group-only"
+    );
+    let reference = secret_reference(SecretScope::Expose, "", &rt.state.store.expose[0].name);
+    let secret = rt
+        .state
+        .secret(&reference)
+        .expect("adding a row generates its secret")
+        .to_owned();
+    assert_eq!(secret.len(), 16, "16 hex characters, like every other row");
+
+    // The table the document describes, before anything is applied.
+    let services = rt.state.services();
+    assert_eq!(services.expose.len(), 1);
+    assert_eq!(services.expose[0].name, "console");
+    assert_eq!(services.expose[0].local_addr, "127.0.0.1:8080");
+    assert_eq!(services.expose[0].shared_secret, secret);
+    assert_eq!(services.expose[0].uuid, None);
+    assert!(
+        services.expose[0].groups.is_empty(),
+        "no group named = the only joined group, like every other published row"
+    );
+
+    // File it in the keychain seam, then let the engine build the config from it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while secrets().read(&reference).expect("keychain seam").is_none() {
+        rt.frame(1.0 / 60.0);
+        assert!(
+            Instant::now() < deadline,
+            "the expose secret never reached the keychain"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    click(&mut rt, "services-apply");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sink.lock().map(|built| built.len()).unwrap_or(0) == 0 {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the engine never built a config");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let built = sink.lock().expect("spy").last().cloned().expect("a config");
+    // The config itself is unvalidated (nothing here typed a control plane, and meshly-core wants
+    // a group token — the login-free flow test covers that); the table is what this test is about.
+    assert_eq!(built.expose, ["console"], "the row is a [[expose]] table");
+
+    // Switching it off keeps the row and its secret, and takes it out of the tables.
+    click(&mut rt, "expose-0-enabled");
+    assert!(!rt.state.store.expose[0].enabled);
+    assert_eq!(rt.state.store.expose.len(), 1, "the row stays, saved");
+    assert_eq!(
+        rt.state.secret(&reference),
+        Some(secret.as_str()),
+        "so does its secret: switching back on must not need a new one"
+    );
+    assert!(
+        rt.state.services().expose.is_empty(),
+        "a disabled row is not handed to the engine"
+    );
+    assert!(rt.state.dirty, "the switch is a table change");
+    click(&mut rt, "services-apply");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sink.lock().map(|built| built.len()).unwrap_or(0) < 2 {
+        rt.frame(1.0 / 60.0);
+        assert!(Instant::now() < deadline, "the second apply never built");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let built = sink.lock().expect("spy").last().cloned().expect("a config");
+    assert_eq!(
+        built.expose,
+        Vec::<String>::new(),
+        "the row is switched off, so no [[expose]] table"
+    );
+
+    // Removing the row takes its secret with it — the keychain is not left holding an orphan.
+    rt.update(|s, _| s.remove_expose(0));
+    assert!(rt.state.store.expose.is_empty());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while secrets().read(&reference).expect("keychain seam").is_some() {
+        rt.frame(1.0 / 60.0);
+        assert!(
+            Instant::now() < deadline,
+            "the orphaned expose secret was never deleted"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Leave nothing running behind this test.
+    rt.update(|s, _| s.engine.stop());
+}
+
+/// The Services tab draws a local TCP row with the same controls the other published kinds have:
+/// the switch, the secret line with generate and copy, the public block, and Remove.
+#[test]
+fn the_services_tab_draws_a_local_tcp_row_with_its_controls() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        node(&nodes(&mut rt), "publish-expose-empty").is_some(),
+        "the empty local-TCP block says so"
+    );
+
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    let tree = nodes(&mut rt);
+    for key in [
+        "expose-row-0",
+        "expose-0-enabled",
+        "expose-0-value",
+        "expose-0-secret",
+        "expose-0-copy",
+        "expose-0-public",
+        "expose-0-public-group-only",
+        "expose-0-publish",
+        "expose-0-public-dirty",
+    ] {
+        assert!(node(&tree, key).is_some(), "{key} is drawn");
+    }
+    assert!(
+        has_label(&tree, t!("services.remove")),
+        "the row can be removed: {:?}",
+        labels(&tree)
+    );
+    assert_eq!(
+        node(&tree, "expose-0-enabled").and_then(|n| n.label.as_deref()),
+        Some("Published to the group"),
+        "the switch is the row's `enabled` field, named"
+    );
+    assert!(
+        node(&tree, "expose-0-value")
+            .and_then(|n| n.label.clone())
+            .is_some_and(|label| label.len() == 16),
+        "the generated secret is on the row"
+    );
+
+    // Switched off, the row stays — with its secret — and says why it is not publishing instead of
+    // offering a publish button that would go nowhere.
+    click(&mut rt, "expose-0-enabled");
+    let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "expose-row-0").is_some(),
+        "the row is still here"
+    );
+    assert_eq!(
+        node(&tree, "expose-0-off").and_then(|n| n.label.as_deref()),
+        Some("Off: this service stays saved here, but it is not published until you switch it on.")
+    );
+    assert!(node(&tree, "expose-0-publish").is_none());
+    assert!(node(&tree, "expose-0-public").is_none());
+    assert!(
+        node(&tree, "expose-0-value").is_some(),
+        "its secret is kept, so switching back on needs no new one"
+    );
+
+    // And back on: the public block returns.
+    click(&mut rt, "expose-0-enabled");
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "expose-0-off").is_none());
+    assert!(node(&tree, "expose-0-public-group-only").is_some());
+}
+
+/// A local TCP row publishes publicly the way a static folder does: one press mints meshly-core's
+/// own uuid, the identifier is masked until asked for, the engine gets it, and `Debug` never does.
+#[test]
+fn an_expose_rows_public_uuid_is_minted_masked_and_reaches_the_engine() {
+    let _guard = lock_locale();
+    let board = rune::clipboard::memory();
+    let mut rt = app_runtime_sized(TALL);
+    rt.use_clipboard(&board);
+
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    assert_eq!(rt.state.store.expose.len(), 1, "{:?}", rt.state.notice);
+
+    click(&mut rt, "expose-0-publish");
+    let uuid = rt.state.store.expose[0]
+        .uuid
+        .clone()
+        .expect("publishing mints a uuid");
+    assert_eq!(uuid.len(), 36, "canonical hyphenated form: {uuid}");
+    assert_eq!(uuid, uuid.to_lowercase(), "lowercase only: {uuid}");
+    assert!(
+        rt.state.dirty,
+        "the endpoint appears on the next Apply & Start"
+    );
+
+    // The document hands it to the engine, and the row's `Debug` still does not print it.
+    let services = rt.state.services();
+    assert_eq!(services.expose[0].uuid.as_deref(), Some(uuid.as_str()));
+    let printed = format!("{:?}", rt.state.store.expose[0]);
+    assert!(!printed.contains(&uuid), "never debug-printed: {printed}");
+    assert_eq!(
+        node(&nodes(&mut rt), "expose-0-uuid").and_then(|n| n.label.as_deref()),
+        Some(uuid.as_str()),
+        "a uuid the user just minted is shown at once"
+    );
+
+    // The eye masks it again; copy still hands over the real value.
+    click(&mut rt, "expose-0-reveal");
+    let tree = nodes(&mut rt);
+    let masked = node(&tree, "expose-0-uuid")
+        .and_then(|n| n.label.clone())
+        .expect("the masked identifier");
+    assert_ne!(masked, uuid);
+    assert_eq!(masked.chars().count(), uuid.chars().count());
+    assert!(!masked.chars().any(|c| c.is_ascii_hexdigit()), "{masked}");
+    click(&mut rt, "expose-0-uuid-copy");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        board.text().map(|text| text.to_string()),
+        Some(uuid.clone())
+    );
+
+    // The engine's phases are keyed by the published name, exactly as a static folder's are.
+    rt.update(|s, _| {
+        s.engine.apply(EngineEvent::status(EngineStatus {
+            publishers: std::collections::BTreeMap::from([(
+                "console".to_owned(),
+                meshly_engine::PublisherRow {
+                    phase: meshly_engine::PublisherPhase::Published,
+                    public_url: Some(
+                        "https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example".to_owned(),
+                    ),
+                    last_error: None,
+                },
+            )]),
+            ..EngineStatus::default()
+        }))
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "expose-0-public-state").and_then(|n| n.label.as_deref()),
+        Some("Live")
+    );
+    assert_eq!(
+        node(&tree, "expose-0-public-url").and_then(|n| n.label.as_deref()),
+        Some("https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example"),
+        "the URL is the server's own, never assembled here"
+    );
+
+    // Stop publishing: the uuid goes, and the row is group-only again.
+    click(&mut rt, "expose-0-unpublish");
+    assert_eq!(rt.state.store.expose[0].uuid, None);
+    assert!(rt.state.services().expose[0].uuid.is_none());
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "expose-0-public-group-only").is_some());
+    assert!(node(&tree, "expose-0-uuid").is_none());
 }
 
 /// Secrets: generated in the GUI, filed in the keychain seam, never in the JSON document, and

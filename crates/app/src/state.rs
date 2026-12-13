@@ -38,16 +38,16 @@ use rune::{ColorScheme, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
 use meshly_engine::{
-    Command, ConsumeRow, ConsumerPhase, ConnectionStatus, ControlPhase, Engine, EngineConfig,
-    GroupCredential, ImportOutcome, ImportedInvite, JoinedGroup, LogLevel, Phase,
+    Command, ConnectionStatus, ConsumeRow, ConsumerPhase, ControlPhase, Engine, EngineConfig,
+    ExposeRow, GroupCredential, ImportOutcome, ImportedInvite, JoinedGroup, LogLevel, Phase,
     ServerTarget, ServiceInviteRow, Services, SshForwardRow, SshRow, StaticRow,
 };
 use meshly_net::{ApiError, Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
 use meshly_store::{
-    ConnectionMode, ConnectionSettings, DirectConnection, GroupSecretKind, MemorySecrets,
-    SecretScope, SecretStore, SelfHostedSettings, ServiceKind, SshServer, StaticFolder, Store,
-    StoreEvent, StoreIo, StoredGroup, Theme, generate_secret, is_valid_addr, is_valid_group_name,
-    is_valid_node_id, is_valid_service_name, secret_reference, service_key,
+    ConnectionMode, ConnectionSettings, DirectConnection, ExposeService, GroupSecretKind,
+    MemorySecrets, SecretScope, SecretStore, SelfHostedSettings, ServiceKind, SshServer,
+    StaticFolder, Store, StoreEvent, StoreIo, StoredGroup, Theme, generate_secret, is_valid_addr,
+    is_valid_group_name, is_valid_node_id, is_valid_service_name, secret_reference, service_key,
 };
 use meshly_telemetry::kinds::{ErrorCode, ErrorSrc, Timing, Via, usage};
 use meshly_telemetry::{Event as TelemetryEvent, Options as TelemetryOptions, Telemetry};
@@ -127,6 +127,8 @@ pub struct Forms {
     pub static_name: TextEdit,
     pub static_dir: TextEdit,
     pub static_listing: bool,
+    pub expose_name: TextEdit,
+    pub expose_addr: TextEdit,
     pub ssh_name: TextEdit,
     pub ssh_addr: TextEdit,
     pub ssh_user: TextEdit,
@@ -737,6 +739,12 @@ impl State {
             .collect();
         out.extend(
             self.store
+                .expose
+                .iter()
+                .map(|row| secret_reference(SecretScope::Expose, "", &row.name)),
+        );
+        out.extend(
+            self.store
                 .statics
                 .iter()
                 .map(|row| secret_reference(SecretScope::Static, "", &row.name)),
@@ -880,6 +888,75 @@ impl State {
         self.touch();
     }
 
+    /// Adds a local TCP service from the form: a port on this machine, published by name.
+    ///
+    /// Like every published row it gets its own HMAC secret at once — generated here, filed in the
+    /// keychain, never in the document — and starts enabled, because adding a row is the user
+    /// asking for it to be published.
+    pub fn add_expose(&mut self) -> bool {
+        let name = trimmed(&self.forms.expose_name);
+        let addr = trimmed(&self.forms.expose_addr);
+        if !is_valid_service_name(&name) {
+            self.notice = Some(t!("services.error.service").to_owned());
+            return false;
+        }
+        if !is_valid_addr(&addr) {
+            self.notice = Some(t!("services.error.addr").to_owned());
+            return false;
+        }
+        if self.has_published_service(&name) {
+            self.notice = Some(t!("services.error.duplicate").to_owned());
+            return false;
+        }
+        self.store.expose.push(ExposeService {
+            name: name.clone(),
+            local_addr: addr,
+            enabled: true,
+            uuid: None,
+        });
+        self.generate_secret(&secret_reference(SecretScope::Expose, "", &name));
+        self.forms.expose_name.text.clear();
+        self.forms.expose_addr.text.clear();
+        self.telemetry.usage(usage::SERVICE_ADD);
+        self.notice = None;
+        true
+    }
+
+    /// Removes a local TCP service and its secret.
+    pub fn remove_expose(&mut self, index: usize) {
+        if index >= self.store.expose.len() {
+            return;
+        }
+        let row = self.store.expose.remove(index);
+        self.public_revealed.remove(&row.name);
+        self.telemetry.usage(usage::SERVICE_REMOVE);
+        let reference = secret_reference(SecretScope::Expose, "", &row.name);
+        self.secrets.remove(&reference);
+        self.io.delete_secret(&reference);
+        self.touch();
+    }
+
+    /// Switches one local TCP service on or off. The row, its secret and its uuid stay in the
+    /// document: off means "do not hand this table to the engine", not "forget it".
+    pub fn toggle_expose(&mut self, index: usize) {
+        let Some(row) = self.store.expose.get_mut(index) else {
+            return;
+        };
+        row.enabled = !row.enabled;
+        self.touch();
+    }
+
+    /// Whether `name` is already published by *any* of the three kinds.
+    ///
+    /// meshly-core registers a published service by name, and `EngineStatus::publishers` — what a
+    /// row's public block reads — is keyed by it, so two rows called `web` would share one status
+    /// line and one public endpoint. The check is therefore across all three tables, not per table.
+    pub fn has_published_service(&self, name: &str) -> bool {
+        self.store.expose.iter().any(|row| row.name == name)
+            || self.store.statics.iter().any(|row| row.name == name)
+            || self.store.ssh.iter().any(|row| row.name == name)
+    }
+
     /// Adds a static folder from the form.
     pub fn add_static(&mut self) -> bool {
         let name = trimmed(&self.forms.static_name);
@@ -892,7 +969,7 @@ impl State {
             self.notice = Some(t!("services.error.dir").to_owned());
             return false;
         }
-        if self.store.statics.iter().any(|row| row.name == name) {
+        if self.has_published_service(&name) {
             self.notice = Some(t!("services.error.duplicate").to_owned());
             return false;
         }
@@ -958,15 +1035,38 @@ impl State {
         self.touch();
     }
 
-    /// Shows or hides one row's uuid. Display state only: neither the document nor the engine
-    /// knows about it, so it never marks the config dirty.
-    pub fn toggle_uuid_visibility(&mut self, index: usize) {
-        let Some(row) = self.store.statics.get(index) else {
+    /// [`State::publish_static`], for a local TCP service: the same mint, the same idempotence, the
+    /// same "shows at once" reveal.
+    pub fn publish_expose(&mut self, index: usize) {
+        let Some(row) = self.store.expose.get_mut(index) else {
             return;
         };
-        let name = row.name.clone();
-        if !self.public_revealed.remove(&name) {
-            self.public_revealed.insert(name);
+        if row.uuid.is_none() {
+            row.uuid = Some(meshly_engine::new_public_uuid());
+        }
+        self.public_revealed.insert(row.name.clone());
+        self.touch();
+    }
+
+    /// [`State::unpublish_static`], for a local TCP service.
+    pub fn unpublish_expose(&mut self, index: usize) {
+        let Some(row) = self.store.expose.get_mut(index) else {
+            return;
+        };
+        row.uuid = None;
+        self.public_revealed.remove(&row.name);
+        self.touch();
+    }
+
+    /// Shows or hides one published row's uuid. Display state only: neither the document nor the
+    /// engine knows about it, so it never marks the config dirty.
+    ///
+    /// Keyed by the row **name** rather than by a table and an index, because a published service
+    /// name is unique across the three kinds ([`State::has_published_service`]) and one map then
+    /// serves a static folder and a local TCP service alike.
+    pub fn toggle_uuid_visibility(&mut self, name: &str) {
+        if !self.public_revealed.remove(name) {
+            self.public_revealed.insert(name.to_owned());
         }
     }
 
@@ -987,7 +1087,7 @@ impl State {
             self.notice = Some(t!("services.error.addr").to_owned());
             return false;
         }
-        if self.store.ssh.iter().any(|row| row.name == name) {
+        if self.has_published_service(&name) {
             self.notice = Some(t!("services.error.duplicate").to_owned());
             return false;
         }
@@ -2085,6 +2185,21 @@ impl State {
     /// `[[consume]]` and `[[ssh_forward]]` — the table is the encoding of a row's kind.
     pub fn services(&self) -> Services {
         let mut services = Services::default();
+        for row in &self.store.expose {
+            if !row.enabled {
+                continue;
+            }
+            services.expose.push(ExposeRow {
+                name: row.name.clone(),
+                local_addr: row.local_addr.clone(),
+                shared_secret: self
+                    .secret(&secret_reference(SecretScope::Expose, "", &row.name))
+                    .unwrap_or_default()
+                    .to_owned(),
+                groups: Vec::new(),
+                uuid: row.uuid.clone(),
+            });
+        }
         for row in &self.store.statics {
             services.statics.push(StaticRow {
                 name: row.name.clone(),
@@ -2606,6 +2721,28 @@ fn services_preview(s: &mut State) {
             created_at: 0,
         });
     }
+    s.secrets.insert(
+        secret_reference(SecretScope::Expose, "", "console"),
+        "0123456789abcdef".to_owned(),
+    );
+    s.store.expose.push(ExposeService {
+        name: "console".to_owned(),
+        local_addr: "127.0.0.1:8080".to_owned(),
+        enabled: true,
+        uuid: None,
+    });
+    // A second row switched off, with its secret still filed under it: the preview shows the state
+    // a disabled row draws (a row, a secret, no public block) next to one that publishes.
+    s.secrets.insert(
+        secret_reference(SecretScope::Expose, "", "spare"),
+        "fedcba9876543210".to_owned(),
+    );
+    s.store.expose.push(ExposeService {
+        name: "spare".to_owned(),
+        local_addr: "127.0.0.1:8081".to_owned(),
+        enabled: false,
+        uuid: None,
+    });
     s.secrets.insert(
         secret_reference(SecretScope::Static, "", "files"),
         "0123456789abcdef".to_owned(),
