@@ -37,7 +37,7 @@
   "overview.engine.control.registering": "registering",
   "overview.engine.control.registered": "registered",
   "overview.engine.control.reconnecting": "reconnecting",
-  "overview.engine.help": "Starting the engine loads this device's identity. Sign-in (M4) is what supplies a server NodeID and group token; until then nothing dials.",
+  "overview.engine.help": "Starting the engine loads this device's identity. Official mode discovers the control plane and adds your account's devices and entitlements once you sign in; self-hosted mode dials the server you configured. The identity loads either way.",
   "overview.direct.title": "Direct connections",
   "overview.direct.body": "Reach another device by NodeID and service name, with a shared secret and a local port.",
   "overview.publish.title": "Publish",

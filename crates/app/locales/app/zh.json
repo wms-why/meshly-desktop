@@ -37,7 +37,7 @@
   "overview.engine.control.registering": "正在注册",
   "overview.engine.control.registered": "已注册",
   "overview.engine.control.reconnecting": "正在重连",
-  "overview.engine.help": "启动引擎会加载本机身份。服务器 NodeID 与组令牌由登录（M4）提供；在那之前引擎不发起任何连接。",
+  "overview.engine.help": "启动引擎会加载本机身份。官方模式自动发现控制面，登录后再一并带入账号名下的设备与授权；自建模式连接你配置的服务器。无论哪种模式，身份都照常加载。",
   "overview.direct.title": "直连",
   "overview.direct.body": "用 NodeID 和服务名连到另一台设备，需要共享密钥和一个本地端口。",
   "overview.publish.title": "发布",

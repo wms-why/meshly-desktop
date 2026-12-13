@@ -69,6 +69,13 @@ Bumping:
   `tracing` line may format. Mint it only with `meshly_engine::new_public_uuid` (meshly-core's own
   canonical-v4 generator) and check it only in `client_config`, which is also what refuses a duplicate
   across `[[expose]]` + `[[static]]`.
+- **The three published service kinds share one capability matrix.** A field on one kind is a
+  deliberate answer for the other two, never a per-kind invention. `[[expose]]` (a local TCP/HTTP
+  port): `enabled`, an HMAC `shared_secret` (keychain, generate + copy), a public `uuid` (document
+  field, `Debug`-redacted, open + copy the URL) and a service share (`meshly2.` invite + QR).
+  `[[static]]` (a folder): `allow_directory_listing` where `expose` has `enabled`, then the same
+  secret, `uuid` and share. `[[ssh]]` (an SSH server): `enabled`, `user`, `keepalive_secs`, the
+  same secret and share, and **never** a public `uuid` — v1 public ingress serves HTTP only.
 - **The web session is the cookie jar**, and the jar's cookie is a keychain secret
   (`session/meshly-link` — the key keeps its old name), not a document field. No token file, no
   refresh-token logic, no password field: sign-in happens in the system browser, through the
@@ -176,6 +183,12 @@ frame thread (where `Tx` and `bring_to_front` belong).
 - Icons are hand-drawn `rune::Icon` statics in `crates/theme/src/icons.rs`; there is no icon
   pipeline yet. Keep them `currentColor` strokes so they take the token colour of whatever they sit
   on.
+- **No development milestone or phase tag in user copy.** No string in
+  `crates/app/locales/app/{en,zh}.json` names one — `M0`–`M9` or `P0`–`P9` — because a user reads
+  what the app does, not when it was planned; the roadmap lives in `docs/`. The
+  `no_milestone_or_phase_tags_in_user_copy` test fails on any tag it finds (both catalogs are
+  scanned, plural strings included) — the desktop counterpart of `meshly-core`'s rule R2. `HTTP2`,
+  `MP3` and `P2P` are words, not tags, and the detector knows the difference.
 
 ## Tests
 

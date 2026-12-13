@@ -152,6 +152,120 @@ pub(crate) fn lock_locale() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
+    /// The development milestone or phase tag in `message` (`M4`, `P6`), if it carries one.
+    ///
+    /// A tag is `M` or `P` plus a single digit standing on its own: whatever sits immediately
+    /// before or after it is not an ASCII letter or digit. That one rule is what separates a tag a
+    /// user would read — `Sign-in (M4)`, `登录（M4）`, `P6 token`, a bare `M0` — from Latin text that
+    /// merely contains the same letters and digits: `HTTP2`, `MP3`, `Direct P2P`, `127.0.0.1`,
+    /// `Ed25519`. CJK brackets and spaces are not ASCII alphanumerics, so a tag wrapped in them is
+    /// caught; the tags are also caught at the very start or end of a message.
+    fn milestone_tag(message: &str) -> Option<&str> {
+        let positions: Vec<(usize, char)> = message.char_indices().collect();
+        for (i, &(start, letter)) in positions.iter().enumerate() {
+            if !matches!(letter, 'M' | 'P') {
+                continue;
+            }
+            let Some(&(_, digit)) = positions.get(i + 1) else {
+                continue;
+            };
+            if !digit.is_ascii_digit() {
+                continue;
+            }
+            let before = i.checked_sub(1).map(|j| positions[j].1);
+            let after = positions.get(i + 2).map(|&(_, c)| c);
+            let standalone = before.is_none_or(|c| !c.is_ascii_alphanumeric())
+                && after.is_none_or(|c| !c.is_ascii_alphanumeric());
+            if standalone {
+                // The digit is one byte, so the next character's offset is also the tag's end.
+                let end = positions.get(i + 2).map_or(message.len(), |&(at, _)| at);
+                return Some(&message[start..end]);
+            }
+        }
+        None
+    }
+
+    /// One layer's catalog, read the way `build.rs` reads it (a flat `{ key: message }` object).
+    fn locale_json(id: &str) -> serde_json::Map<String, serde_json::Value> {
+        let raw = match id {
+            "en" => include_str!("../locales/app/en.json"),
+            "zh" => include_str!("../locales/app/zh.json"),
+            other => panic!("no JSON fixture for locale {other}"),
+        };
+        serde_json::from_str(raw).expect("a locale is a JSON object of key: message")
+    }
+
+    #[test]
+    fn no_milestone_or_phase_tags_in_user_copy() {
+        let _guard = lock_locale();
+        let mut found = Vec::new();
+
+        // Every message in the compiled catalog, in every locale. Plural instances (`.one`,
+        // `.other`) are keys of their own in `KEYS`, so they are scanned here like any other — the
+        // assertion below proves that is still true rather than assuming it.
+        for locale in I18N.locales() {
+            let index = index_of(locale.id()).expect("catalog locale");
+            for key in KEYS {
+                let message = I18N.text_in(index, Key::named(KEYS, key));
+                if let Some(tag) = milestone_tag(message) {
+                    found.push(format!("{}: {key} = {message} ({tag})", locale.id()));
+                }
+            }
+        }
+        for base in PLURALS {
+            for category in ["one", "other"] {
+                let key = format!("{base}.{category}");
+                assert!(
+                    rune_i18n::find(KEYS, &key).is_some(),
+                    "plural instance {key} is a key of its own"
+                );
+            }
+        }
+
+        // Every message in both layers, whether or not the codegen carried it into `KEYS` (a
+        // `zh`-only key never is, and it is user copy all the same). Only top-level string values
+        // count: that is the only shape `build.rs` reads, so nothing else ever reaches the UI.
+        for id in ["en", "zh"] {
+            for (key, value) in locale_json(id) {
+                let Some(message) = value.as_str() else {
+                    continue;
+                };
+                if let Some(tag) = milestone_tag(message) {
+                    found.push(format!("{id}: {key} = {message} ({tag})"));
+                }
+            }
+        }
+
+        assert!(
+            found.is_empty(),
+            "user-facing copy names a development milestone or phase:\n{}",
+            found.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_milestone_detector_catches_tags_and_ignores_words() {
+        // Caught: the tag stands alone, whatever brackets or punctuation wrap it, CJK included.
+        assert_eq!(milestone_tag("Sign-in (M4) is what supplies"), Some("M4"));
+        assert_eq!(milestone_tag("登录（M4）提供"), Some("M4"));
+        assert_eq!(milestone_tag("P6 token"), Some("P6"));
+        assert_eq!(milestone_tag("M0"), Some("M0"));
+        assert_eq!(milestone_tag("shipped in M2."), Some("M2"));
+
+        // Not caught: Latin text that only contains those letters and digits.
+        for word in [
+            "HTTP2",
+            "MP3",
+            "Direct P2P",
+            "127.0.0.1",
+            "NodeID",
+            "Ed25519",
+            "meshly2. invite",
+        ] {
+            assert_eq!(milestone_tag(word), None, "{word} carries no tag");
+        }
+    }
+
     #[test]
     fn the_catalog_has_both_locales_and_the_keys_the_shell_uses() {
         let _guard = lock_locale();
