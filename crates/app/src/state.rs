@@ -262,6 +262,38 @@ struct ShareResolution {
     outcome: Result<ShareReady, ShareUnavailable>,
 }
 
+/// The first-run checklist's three steps, derived — never stored.
+///
+/// Each step is something the app already knows: the engine's phase, whether the control plane it
+/// uses is actually reached (an account session in official mode, a registered group in
+/// self-hosted), and whether any service row exists at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OnboardingStatus {
+    pub engine_running: bool,
+    pub control_connected: bool,
+    pub has_service: bool,
+}
+
+impl OnboardingStatus {
+    /// How many steps there are — the denominator the card's progress line uses.
+    pub const STEPS: usize = 3;
+
+    pub fn is_complete(&self) -> bool {
+        self.engine_running && self.control_connected && self.has_service
+    }
+
+    pub fn completed_count(&self) -> usize {
+        [
+            self.engine_running,
+            self.control_connected,
+            self.has_service,
+        ]
+        .into_iter()
+        .filter(|done| *done)
+        .count()
+    }
+}
+
 /// What the last connection change did, so the Connection card's own line can say so.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WorkerUrlState {
@@ -2864,6 +2896,40 @@ impl State {
             && (self.store.connection.uses_cloud() || !self.store.connection.self_hosted.is_empty())
     }
 
+    /// The first-run checklist as it stands right now.
+    pub fn onboarding_status(&self) -> OnboardingStatus {
+        OnboardingStatus {
+            engine_running: self.engine.is_running(),
+            // Official mode's "connected" is the account: the control plane is discovered, and the
+            // session is what makes it useful. Self-hosted has no account, so the engine's own
+            // group registration is the proof instead.
+            control_connected: if self.store.connection.uses_cloud() {
+                self.net.session().signed_in()
+            } else {
+                self.engine.status().control.phase == ControlPhase::Registered
+            },
+            has_service: !self.store.expose.is_empty()
+                || !self.store.statics.is_empty()
+                || !self.store.ssh.is_empty()
+                || !self.store.direct.is_empty()
+                || !self.cloud.is_empty(),
+        }
+    }
+
+    /// Whether Overview should draw the checklist: not dismissed, and not already finished.
+    pub fn show_onboarding(&self) -> bool {
+        !self.store.onboarding_dismissed && !self.onboarding_status().is_complete()
+    }
+
+    /// "Don't show again": the document remembers it, so the card is gone from the next launch too.
+    pub fn dismiss_onboarding(&mut self) {
+        if self.store.onboarding_dismissed {
+            return;
+        }
+        self.store.onboarding_dismissed = true;
+        self.persist();
+    }
+
     /// Starts the engine at launch, once, when the keychain has handed over everything it needs.
     ///
     /// Returns whether it started one. Never writes the document and never marks the config dirty:
@@ -3025,6 +3091,98 @@ fn same_origin(a: &str, b: &str) -> bool {
 
 fn trimmed(edit: &TextEdit) -> String {
     edit.text.trim().to_owned()
+}
+
+/// Whether a link is one this app hands to the system browser.
+///
+/// `https` and `http` only: the address comes from the control plane or from a row, and a `file:`
+/// or `javascript:` URL either could invent is not a link a desktop shell should follow.
+pub fn is_web_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// The address a live consumer row is reachable at in a browser, or `None` when there is nothing
+/// to open.
+///
+/// `local_bind` is what the row asked for and `live_port` is what the engine actually bound: a bind
+/// of `:0` is the common case (the OS picks), so only a live, non-zero port is worth an Open
+/// button. An SSH forward is not a browser target at all — it gets [`consumer_ssh_command`] instead.
+pub fn consumer_open_url(
+    kind: ServiceKind,
+    local_bind: &str,
+    live_port: Option<u16>,
+) -> Option<String> {
+    if kind == ServiceKind::Ssh {
+        return None;
+    }
+    let port = live_port.filter(|port| *port != 0)?;
+    let host = browser_host(local_bind);
+    // A browser needs an IPv6 literal in brackets; a plain `http://::1:8080` is not a URL.
+    Some(if host.contains(':') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    })
+}
+
+/// The `ssh` line that reaches a live SSH forward, or `None` when the row is not one.
+///
+/// A login hint is only a hint: a value with whitespace or control characters would turn one shell
+/// word into several, so an unsafe one is dropped rather than quoted (`ssh` prompts for the user
+/// anyway, and a wrong `user@` is worse than none).
+pub fn consumer_ssh_command(
+    kind: ServiceKind,
+    local_bind: &str,
+    live_port: Option<u16>,
+    user: Option<&str>,
+) -> Option<String> {
+    if kind != ServiceKind::Ssh {
+        return None;
+    }
+    let port = live_port.filter(|port| *port > 0)?;
+    let host = browser_host(local_bind);
+    match user.map(str::trim).filter(|user| is_safe_ssh_user(user)) {
+        Some(user) => Some(format!("ssh {user}@{host} -p {port}")),
+        None => Some(format!("ssh {host} -p {port}")),
+    }
+}
+
+/// Whether a login hint can sit unquoted in a shell word.
+fn is_safe_ssh_user(user: &str) -> bool {
+    !user.is_empty() && !user.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// The host part of a bind address, made reachable from this machine.
+///
+/// A wildcard bind means "every interface", which is not somewhere a browser or a client on this
+/// machine can go; `127.0.0.1` is the address such a row is reached at from here. Everything else —
+/// a hostname, a loopback v4, a bracketed or bare v6 — comes back as written.
+fn browser_host(local_bind: &str) -> String {
+    let trimmed = local_bind.trim();
+    let host = if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        ip.to_string()
+    } else if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        addr.ip().to_string()
+    } else if let Some(rest) = trimmed.strip_prefix('[') {
+        // `[::1]:8080` and a bare `[::]` keep their brackets and the port follows the closing one.
+        rest.split_once(']')
+            .map_or(rest, |(host, _port)| host)
+            .to_owned()
+    } else {
+        match trimmed.rsplit_once(':') {
+            // `localhost:8080`, or anything else with a port: the host is what precedes it.
+            Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                host.to_owned()
+            }
+            _ => trimmed.to_owned(),
+        }
+    };
+    let host = host.trim();
+    if host.is_empty() || host == "0.0.0.0" || host == "::" {
+        "127.0.0.1".to_owned()
+    } else {
+        host.to_owned()
+    }
 }
 
 /// Whether an `ip:port` or `host:port` address stays on this machine.

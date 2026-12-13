@@ -48,7 +48,8 @@ use meshly_net::{EndpointError, Session, SignInPhase};
 use crate::i18n::{self, t, tf, tn};
 use crate::state::{
     Candidate, ImportKind, LOG_CAPACITY, PairImage, PairState, PublishKind, RowSource, SharePanel,
-    ShareUnavailable, State, Tab, WorkerUrlState, format_day, level_label,
+    ShareUnavailable, State, Tab, WorkerUrlState, consumer_open_url, consumer_ssh_command,
+    format_day, is_web_url, level_label,
 };
 
 /// How long a copied secret stays on the clipboard before Rune clears it.
@@ -314,6 +315,9 @@ fn overview(s: &State, k: &Kit) -> El {
     let identity = surface(body, k).key("overview-identity");
 
     let mut sections = vec![page_intro(t!("overview.subtitle"), k)];
+    if s.show_onboarding() {
+        sections.push(onboarding_card(s, k));
+    }
     if let Some(info) = s.updater.available() {
         sections.push(
             surface(
@@ -379,6 +383,159 @@ fn overview(s: &State, k: &Kit) -> El {
     );
 
     page(Tab::Overview, sections)
+}
+
+/// The first-run checklist: three steps, each one something the app can see for itself, and each
+/// one actionable where it is drawn.
+///
+/// It is derived, never stored (`State::onboarding_status`), and it draws only while something is
+/// left to do — a working install never sees it again after the third step, and the dismiss button
+/// ends it for good for one that does not want it.
+fn onboarding_card(s: &State, k: &Kit) -> El {
+    let status = s.onboarding_status();
+    let self_hosted = !s.store.connection.uses_cloud();
+    let mut body = vec![
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(t!("overview.onboarding.title"))
+                    .font(meshly_theme::SECTION_TITLE)
+                    .color(k.c.text_base),
+            )
+            .child(el().grow(1.0).a11y_hidden())
+            .child(
+                text(tf!(
+                    "overview.onboarding.progress",
+                    "done" => status.completed_count()
+                ))
+                .key("onboarding-progress")
+                .font(k.ty.caption())
+                .color(k.c.text_muted),
+            )
+            .child(
+                Button::new(t!("overview.onboarding.dismiss"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.dismiss_onboarding())
+                    .build(k)
+                    .key("onboarding-dismiss"),
+            ),
+    ];
+    body.push(onboarding_step(
+        "onboarding-step-engine",
+        status.engine_running,
+        t!("overview.onboarding.step.engine"),
+        t!("overview.onboarding.step.engine.help"),
+        (!status.engine_running).then(|| {
+            Button::new(t!("overview.onboarding.action.engine"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.start_engine())
+                .build(k)
+                .key("onboarding-action-engine")
+        }),
+        k,
+    ));
+    body.push(onboarding_step(
+        "onboarding-step-control",
+        status.control_connected,
+        if self_hosted {
+            t!("overview.onboarding.step.control.self_hosted")
+        } else {
+            t!("overview.onboarding.step.control.official")
+        },
+        t!("overview.onboarding.step.control.help"),
+        (!status.control_connected).then(|| {
+            // The two modes have different next steps: an account is obtained in the browser, a
+            // self-hosted server is typed into Preferences.
+            if self_hosted {
+                Button::new(t!("overview.onboarding.action.control.self_hosted"))
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.tab = Tab::Preferences)
+                    .build(k)
+                    .key("onboarding-action-control")
+            } else {
+                Button::new(t!("overview.onboarding.action.control.official"))
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.start_sign_in())
+                    .build(k)
+                    .key("onboarding-action-control")
+            }
+        }),
+        k,
+    ));
+    body.push(onboarding_step(
+        "onboarding-step-service",
+        status.has_service,
+        t!("overview.onboarding.step.service"),
+        t!("overview.onboarding.step.service.help"),
+        (!status.has_service).then(|| {
+            Button::new(t!("overview.onboarding.action.service"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.tab = Tab::Services)
+                .build(k)
+                .key("onboarding-action-service")
+        }),
+        k,
+    ));
+    surface(body, k).key("overview-onboarding")
+}
+
+/// One checklist step: what it is, what it means, and — while it is not done — the button that
+/// does it. The badge is the state, so the row reads the same whether or not the button is there.
+fn onboarding_step(
+    key: &str,
+    done: bool,
+    title: &str,
+    help: &str,
+    action: Option<El>,
+    k: &Kit,
+) -> El {
+    let mut line = row()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(
+            Badge::new(if done {
+                t!("overview.onboarding.done")
+            } else {
+                t!("overview.onboarding.pending")
+            })
+            .variant(if done {
+                BadgeVariant::Success
+            } else {
+                BadgeVariant::Subtle
+            })
+            .build(k),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title.to_owned())
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(help.to_owned())
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    if let Some(action) = action {
+        line = line.child(action);
+    }
+    line
 }
 
 /// Overview: live groups, their control phase and the peers discovery found.
@@ -1233,7 +1390,7 @@ fn public_block(s: &State, published: PublishRow<'_>, k: &Kit) -> El {
                 if !url.is_empty() {
                     line = line
                         .child(
-                            text(url)
+                            text(url.clone())
                                 .key(key("public-url"))
                                 .font(k.ty.mono)
                                 .color(k.c.text_base)
@@ -1250,6 +1407,16 @@ fn public_block(s: &State, published: PublishRow<'_>, k: &Kit) -> El {
                                 .build(k)
                                 .key(key("public-url-copy")),
                         );
+                    // Only a web address is offered to the system browser: a server that answered
+                    // with something else gets a URL a user can copy, and nothing else.
+                    if is_web_url(&url) {
+                        line = line.child(open_url_button(
+                            t!("services.public.open_url"),
+                            key("public-url-open"),
+                            url,
+                            k,
+                        ));
+                    }
                 }
                 line
             }
@@ -2021,6 +2188,46 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
                 .w_full(),
         );
     }
+    // A row that is live has an address on this machine worth handing to something else. Nothing
+    // before the engine reports a bound port is worth offering: the row would point at a port that
+    // is not there.
+    if status.is_some_and(|status| status.phase == ConsumerPhase::Live) {
+        let live_port = status.and_then(|status| status.local_port);
+        let mut actions = row().w_full().gap(8.0).center_y();
+        let mut offered = false;
+        if let Some(url) = consumer_open_url(candidate.kind, &candidate.local_bind, live_port) {
+            actions = actions.child(open_url_button(
+                t!("services.consume.open"),
+                format!("consume-open-{index}"),
+                url,
+                k,
+            ));
+            offered = true;
+        }
+        if let Some(command) = consumer_ssh_command(
+            candidate.kind,
+            &candidate.local_bind,
+            live_port,
+            candidate.user.as_deref(),
+        ) {
+            actions = actions.child(
+                Button::new(t!("services.consume.copy_ssh"))
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                        // A host, a port and a login hint: not a credential, so an ordinary copy
+                        // (no 30-second clipboard clear) is what a user expects.
+                        tx.copy(command.clone())
+                    })
+                    .build(k)
+                    .key(format!("consume-copy-ssh-{index}")),
+            );
+            offered = true;
+        }
+        if offered {
+            children.push(actions);
+        }
+    }
     // A cloud row has no form of its own, so this is where its secret can be set and copied. A
     // typed row already shows the same control in its own section.
     if candidate.source == RowSource::Cloud {
@@ -2095,14 +2302,7 @@ fn runtime_line(
 /// The ssh command the Tauri client showed for a forwarded SSH row once the engine reported the
 /// port it actually bound.
 fn ssh_hint(row: &Candidate, port: Option<u16>) -> Option<String> {
-    if row.kind != ServiceKind::Ssh {
-        return None;
-    }
-    let port = port?;
-    Some(match row.user.as_deref() {
-        Some(user) => format!("ssh -p {port} {user}@127.0.0.1"),
-        None => format!("ssh -p {port} 127.0.0.1"),
-    })
+    consumer_ssh_command(row.kind, &row.local_bind, port, row.user.as_deref())
 }
 
 fn kind_label(kind: ServiceKind) -> &'static str {
@@ -2517,6 +2717,27 @@ fn devices(s: &State, k: &Kit) -> El {
         );
     }
     page(Tab::Devices, body)
+}
+
+/// A button that opens `url` in the browser. The URL is checked again when pressed — the check that
+/// decided to draw the button is not a promise about what a later snapshot delivered.
+fn open_url_button(label: &str, key: String, url: String, k: &Kit) -> El {
+    Button::new(label.to_owned())
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            if !is_web_url(&url) {
+                s.notice = Some(t!("services.open.refused").to_owned());
+                return;
+            }
+            // A refused or failed open is the app's sentence plus the platform's reason: a panic
+            // here would take the window down over a browser that is not installed.
+            if let Err(error) = tx.open_url(&url) {
+                s.notice = Some(tf!("services.open.failed", "error" => error.to_string()));
+            }
+        })
+        .build(k)
+        .key(key)
 }
 
 /// The inline "your session expired" banner: Overview and Devices both draw it, and neither opens

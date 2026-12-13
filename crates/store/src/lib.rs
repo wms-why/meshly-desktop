@@ -22,6 +22,7 @@
 //! | [`keys::CONTROL_PLANE`] | the self-hosted control plane's server NodeID (M2) |
 //! | [`keys::INSTALL_ID`] | the random per-install id diagnostics telemetry dedupes by (never derived) |
 //! | [`keys::DIAGNOSTICS`] | `true` / `false`: whether diagnostics may be sent (`None` = yes) |
+//! | [`keys::ONBOARDING_DISMISSED`] | `true` when the first-run checklist was dismissed |
 //!
 //! Row shapes mirror the Tauri client's own (`id` / `service` / `kind` / `targetNodeId` /
 //! `localBind` / `user` / `keepaliveSecs` / `createdAt` for a direct row, `name` / `root_dir` /
@@ -89,6 +90,9 @@ pub mod keys {
     pub const INSTALL_ID: &str = "install-id";
     /// Added by diagnostics telemetry: whether crash and error reports may be sent (`None` = yes).
     pub const DIAGNOSTICS: &str = "diagnostics";
+    /// Whether the person closed the first-run checklist on Overview. Only ever written when it is
+    /// `true`, so an install that never dismissed it carries no trace of the feature.
+    pub const ONBOARDING_DISMISSED: &str = "onboarding-dismissed";
 }
 
 /// Every key this client knows, for the migration test and for a future "reset" action.
@@ -107,6 +111,7 @@ pub const ALL_KEYS: &[&str] = &[
     keys::CHECK_UPDATES,
     keys::INSTALL_ID,
     keys::DIAGNOSTICS,
+    keys::ONBOARDING_DISMISSED,
 ];
 
 /// The keychain service-name prefix every secret is filed under.
@@ -556,6 +561,20 @@ pub struct Store {
     /// `MESHLY_DIAGNOSTICS=0` environment variable is checked separately at startup.
     #[serde(default, rename = "diagnostics", skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<bool>,
+    /// Whether the first-run checklist on Overview was dismissed. Written only when it is `true`:
+    /// a document that never dismissed it does not mention the key at all.
+    #[serde(
+        default,
+        rename = "onboarding-dismissed",
+        skip_serializing_if = "is_false"
+    )]
+    pub onboarding_dismissed: bool,
+}
+
+/// `skip_serializing_if` for the flags whose absence means "no": a document should carry them only
+/// once something is true of it.
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 impl Store {
@@ -1645,6 +1664,35 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(text.contains("install-id"));
         assert!(text.contains("diagnostics"));
+    }
+
+    /// The first-run checklist's dismissal: absent from a document that never used it, and written
+    /// once when it was.
+    #[test]
+    fn the_onboarding_dismissal_is_off_until_it_is_written() {
+        assert!(ALL_KEYS.contains(&"onboarding-dismissed"));
+        let path = temp_dir("onboarding").join("settings.json");
+        assert!(!Store::default().onboarding_dismissed);
+
+        Store::default().save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            !text.contains("onboarding-dismissed"),
+            "an untouched document mentions nothing: {text}"
+        );
+        let (back, _) = Store::load_from(&path).expect("load");
+        assert!(!back.onboarding_dismissed);
+
+        Store {
+            onboarding_dismissed: true,
+            ..Store::default()
+        }
+        .save_to(&path)
+        .expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("\"onboarding-dismissed\": true"), "{text}");
+        let (back, _) = Store::load_from(&path).expect("load");
+        assert!(back.onboarding_dismissed);
     }
 
     #[test]

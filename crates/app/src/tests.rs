@@ -33,9 +33,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use meshly_engine::{
-    AuthStatus, BuiltTables, ConnectionStatus, ConsumerPhase, ConsumerStatus, DiscoveredPeer,
-    DiscoveredService, EngineConfig, EngineEvent, EngineStatus, GroupStatus, ImportOutcome,
-    ImportedInvite, InvitedServer, LogLevel, Phase, ServiceInviteRow, Transport,
+    AuthStatus, BuiltTables, ConnectionStatus, ConsumerPhase, ConsumerStatus, ControlStatus,
+    DiscoveredPeer, DiscoveredService, EngineConfig, EngineEvent, EngineStatus, GroupStatus,
+    ImportOutcome, ImportedInvite, InvitedServer, LogLevel, Phase, ServiceInviteRow, Transport,
 };
 use meshly_net::{Account, Device, Entitlement, Event, GroupRow, ServiceRow, Session, SignInPhase};
 use meshly_store::{
@@ -823,6 +823,7 @@ fn a_static_rows_public_uuid_is_minted_masked_and_status_drawn() {
     );
 
     // The engine's three phases, each in its own line.
+    const URL: &str = "https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example";
     let publish = |rt: &mut Runtime<State>, row: meshly_engine::PublisherRow| {
         let name = rt.state.store.statics[0].name.clone();
         rt.update(|s, _| {
@@ -854,7 +855,7 @@ fn a_static_rows_public_uuid_is_minted_masked_and_status_drawn() {
         &mut rt,
         meshly_engine::PublisherRow {
             phase: meshly_engine::PublisherPhase::Published,
-            public_url: Some("https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example".to_owned()),
+            public_url: Some(URL.to_owned()),
             last_error: None,
         },
     );
@@ -865,8 +866,40 @@ fn a_static_rows_public_uuid_is_minted_masked_and_status_drawn() {
     );
     assert_eq!(
         node(&tree, "static-0-public-url").and_then(|n| n.label.as_deref()),
-        Some("https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example"),
+        Some(URL),
         "the URL is the server's own, never assembled here"
+    );
+    assert!(
+        node(&tree, "static-0-public-url-copy").is_some(),
+        "the address can be copied"
+    );
+    assert!(
+        node(&tree, "static-0-public-url-open").is_some(),
+        "and a web address can be opened, so the button is offered beside the copy"
+    );
+    // A published endpoint whose address is not a web address gets the copy and nothing else: the
+    // app does not hand an arbitrary scheme to the desktop shell.
+    publish(
+        &mut rt,
+        meshly_engine::PublisherRow {
+            phase: meshly_engine::PublisherPhase::Published,
+            public_url: Some("ftp://3f2a1c9e.meshly.example/pub".to_owned()),
+            last_error: None,
+        },
+    );
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "static-0-public-url-copy").is_some());
+    assert!(
+        node(&tree, "static-0-public-url-open").is_none(),
+        "only http(s) is a link this app opens"
+    );
+    publish(
+        &mut rt,
+        meshly_engine::PublisherRow {
+            phase: meshly_engine::PublisherPhase::Published,
+            public_url: Some(URL.to_owned()),
+            last_error: None,
+        },
     );
 
     publish(
@@ -1226,6 +1259,10 @@ fn an_expose_rows_public_uuid_is_minted_masked_and_reaches_the_engine() {
         node(&tree, "expose-0-public-url").and_then(|n| n.label.as_deref()),
         Some("https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example"),
         "the URL is the server's own, never assembled here"
+    );
+    assert!(
+        node(&tree, "expose-0-public-url-open").is_some(),
+        "a published expose service opens in the browser as well as copying"
     );
 
     // Stop publishing: the uuid goes, and the row is group-only again.
@@ -1898,6 +1935,164 @@ fn a_generated_secret_reaches_the_keychain_and_the_clipboard_but_never_the_docum
     );
 }
 
+/// The two address helpers behind the Open buttons. Pure functions, so every shape a saved bind
+/// address can arrive in is covered without a runtime or a live tunnel.
+#[test]
+fn a_local_address_is_derived_from_the_bind_the_row_was_saved_with() {
+    use crate::state::{consumer_open_url, consumer_ssh_command, is_web_url};
+    use meshly_store::ServiceKind;
+
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "127.0.0.1:8080", Some(42871)).as_deref(),
+        Some("http://127.0.0.1:42871"),
+        "the port is the one the engine bound, not the one the row asked for"
+    );
+    assert_eq!(
+        consumer_open_url(ServiceKind::Static, "localhost:19090", Some(19090)).as_deref(),
+        Some("http://localhost:19090")
+    );
+    // A wildcard bind is not an address a browser can open: from here it is loopback.
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "0.0.0.0:8080", Some(8080)).as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "[::]:8080", Some(8080)).as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "::", Some(8080)).as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    // A v6 literal is bracketed in a URL and bare in an ssh command.
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "[::1]:8080", Some(8080)).as_deref(),
+        Some("http://[::1]:8080")
+    );
+    // Nothing is open until there is a port to open.
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "127.0.0.1:8080", None),
+        None
+    );
+    assert_eq!(
+        consumer_open_url(ServiceKind::Tcp, "127.0.0.1:8080", Some(0)),
+        None
+    );
+    assert_eq!(
+        consumer_open_url(ServiceKind::Ssh, "127.0.0.1:0", Some(2222)),
+        None,
+        "an ssh forward is not a browser target"
+    );
+
+    assert_eq!(
+        consumer_ssh_command(ServiceKind::Ssh, "127.0.0.1:0", Some(42871), Some("ubuntu"))
+            .as_deref(),
+        Some("ssh ubuntu@127.0.0.1 -p 42871")
+    );
+    assert_eq!(
+        consumer_ssh_command(ServiceKind::Ssh, "0.0.0.0:0", Some(2222), None).as_deref(),
+        Some("ssh 127.0.0.1 -p 2222"),
+        "no login hint, still a command"
+    );
+    assert_eq!(
+        consumer_ssh_command(ServiceKind::Ssh, "[::1]:0", Some(2222), Some("root")).as_deref(),
+        Some("ssh root@::1 -p 2222"),
+        "ssh takes a bare v6 literal"
+    );
+    // A hint that would split into two shell words is dropped, not quoted.
+    assert_eq!(
+        consumer_ssh_command(ServiceKind::Ssh, "127.0.0.1:0", Some(2222), Some("a b")).as_deref(),
+        Some("ssh 127.0.0.1 -p 2222")
+    );
+    assert_eq!(
+        consumer_ssh_command(ServiceKind::Ssh, "127.0.0.1:0", Some(2222), Some("  ")).as_deref(),
+        Some("ssh 127.0.0.1 -p 2222")
+    );
+    assert_eq!(
+        consumer_ssh_command(
+            ServiceKind::Tcp,
+            "127.0.0.1:8080",
+            Some(8080),
+            Some("ubuntu")
+        ),
+        None,
+        "a tcp forward gets a browser address instead"
+    );
+    assert_eq!(
+        consumer_ssh_command(ServiceKind::Ssh, "127.0.0.1:0", Some(0), Some("ubuntu")),
+        None
+    );
+    assert_eq!(
+        consumer_ssh_command(ServiceKind::Ssh, "127.0.0.1:0", None, Some("ubuntu")),
+        None
+    );
+
+    // Only a web scheme is ever handed to the system browser.
+    assert!(is_web_url("https://abc.meshly.example"));
+    assert!(is_web_url("http://127.0.0.1:8080"));
+    assert!(!is_web_url("file:///etc/passwd"));
+    assert!(!is_web_url("javascript:alert(1)"));
+    assert!(!is_web_url(""));
+}
+
+/// A live tcp row opens in the browser; the row that is not live offers nothing, because the port
+/// it would open is not bound yet.
+#[test]
+fn a_live_tcp_row_offers_the_browser_and_nothing_does_while_idle() {
+    let _guard = lock_locale();
+    // The button sits at the bottom of the row, below the fold of the default display.
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.update(|s, _| {
+        s.store.direct.push(meshly_store::DirectConnection {
+            id: "direct-bbbbbbbb-web:web".to_owned(),
+            service: "web".to_owned(),
+            kind: meshly_store::ServiceKind::Tcp,
+            target_node_id: "b".repeat(64),
+            local_bind: "127.0.0.1:0".to_owned(),
+            user: None,
+            keepalive_secs: None,
+            created_at: 0,
+        });
+        s.store
+            .enabled
+            .insert("direct-bbbbbbbb-web:web".to_owned(), true);
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "consume-open-0").is_none());
+    assert!(node(&tree, "consume-copy-ssh-0").is_none());
+
+    rt.update(|s, _| {
+        s.engine.apply(EngineEvent::status(EngineStatus {
+            consumers: std::collections::BTreeMap::from([(
+                "web".to_owned(),
+                ConsumerStatus {
+                    phase: ConsumerPhase::Live,
+                    transport: Some(Transport::Direct),
+                    local_addr: Some("127.0.0.1:19090".to_owned()),
+                    local_port: Some(19090),
+                    kind: Some("tcp".to_owned()),
+                    ..ConsumerStatus::default()
+                },
+            )]),
+            ..EngineStatus::default()
+        }));
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "consume-open-0").is_some(),
+        "a live tcp row opens at the port the engine bound"
+    );
+    assert!(node(&tree, "consume-copy-ssh-0").is_none());
+
+    // Pressing it hands the address to the shell and reports nothing: the runtime records the open
+    // and answers `Ok`, so a healthy link must leave the notice slot empty.
+    click(&mut rt, "consume-open-0");
+    assert!(rt.state.notice.is_none());
+}
+
 /// The Services rows draw the status the engine already produces: phase, transport, the port it
 /// actually bound, and the ssh command for a forwarded SSH row. No polling anywhere.
 #[test]
@@ -1924,7 +2119,7 @@ fn a_live_consumer_status_is_drawn_from_the_engine_snapshot() {
     });
     rt.frame(1.0 / 60.0);
 
-    // Idle before anything is known.
+    // Idle before anything is known: no address is offered, because there is nothing to reach.
     let tree = nodes(&mut rt);
     assert_eq!(
         node(&tree, "consume-phase-0").and_then(|n| n.label.as_deref()),
@@ -1934,6 +2129,9 @@ fn a_live_consumer_status_is_drawn_from_the_engine_snapshot() {
         node(&tree, "consume-port-0").and_then(|n| n.label.as_deref()),
         Some("no port bound")
     );
+    assert!(node(&tree, "consume-hint-0").is_none());
+    assert!(node(&tree, "consume-open-0").is_none());
+    assert!(node(&tree, "consume-copy-ssh-0").is_none());
 
     // One status event from the engine is all it takes.
     rt.update(|s, _| {
@@ -1971,8 +2169,16 @@ fn a_live_consumer_status_is_drawn_from_the_engine_snapshot() {
     );
     assert_eq!(
         node(&tree, "consume-hint-0").and_then(|n| n.label.as_deref()),
-        Some("ssh -p 42871 ubuntu@127.0.0.1"),
+        Some("ssh ubuntu@127.0.0.1 -p 42871"),
         "the ssh connection hint uses the port the engine actually bound"
+    );
+    assert!(
+        node(&tree, "consume-copy-ssh-0").is_some(),
+        "and the line can be taken to a terminal in one click"
+    );
+    assert!(
+        node(&tree, "consume-open-0").is_none(),
+        "an ssh forward is not a browser target"
     );
 }
 
@@ -3342,6 +3548,195 @@ fn overview_renders_groups_peers_services_and_the_entitlement() {
             "the overview shows {expected:?}: {labels}"
         );
     }
+}
+
+/// The checklist is derived from three things the app already knows, so each mode has its own
+/// notion of "connected": an account in official mode, a registered control plane in self-hosted.
+#[test]
+fn the_first_run_checklist_is_derived_from_the_engine_and_the_store() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Overview);
+    rt.frame(1.0 / 60.0);
+
+    // A fresh document: nothing is running, signed in, or published.
+    let status = rt.state.onboarding_status();
+    assert_eq!(
+        status,
+        crate::state::OnboardingStatus {
+            engine_running: false,
+            control_connected: false,
+            has_service: false,
+        }
+    );
+    assert_eq!(status.completed_count(), 0);
+    assert!(!status.is_complete());
+    assert!(rt.state.show_onboarding());
+
+    // Official mode: a session is the connection, and only a session.
+    rt.update(|s, _| {
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Ada".to_owned(),
+            email: "ada@example.com".to_owned(),
+        })));
+    });
+    assert!(rt.state.onboarding_status().control_connected);
+    assert_eq!(rt.state.onboarding_status().completed_count(), 1);
+
+    // A registered control plane means nothing in official mode — the account is what is missing.
+    rt.update(|s, _| {
+        s.net.inject(Event::Session(Session::SignedOut));
+        s.engine.apply(EngineEvent::status(EngineStatus {
+            control: ControlStatus {
+                phase: meshly_engine::ControlPhase::Registered,
+                ..ControlStatus::default()
+            },
+            ..EngineStatus::default()
+        }));
+    });
+    assert!(
+        !rt.state.onboarding_status().control_connected,
+        "official mode's connected step is the account, not the plane"
+    );
+
+    // Self-hosted mode has no account: the engine's registration is the proof, and the same
+    // engine status now counts.
+    rt.update(|s, _| s.store.connection.mode = meshly_store::ConnectionMode::SelfHosted);
+    assert!(
+        rt.state.onboarding_status().control_connected,
+        "a self-hosted install is connected once its control plane accepted it"
+    );
+
+    // A running engine, and any one service row, finish the list.
+    rt.update(|s, _| {
+        s.engine.apply(EngineEvent::Phase(Phase::Running {
+            node_id: meshly_engine::NodeId::new(FAKE_NODE),
+        }));
+    });
+    let status = rt.state.onboarding_status();
+    assert_eq!(status.completed_count(), 2);
+    assert!(rt.state.show_onboarding(), "a step is still open");
+
+    rt.update(|s, _| {
+        s.store.expose.push(meshly_store::ExposeService {
+            name: "console".to_owned(),
+            local_addr: "127.0.0.1:8080".to_owned(),
+            enabled: true,
+            uuid: None,
+        })
+    });
+    let status = rt.state.onboarding_status();
+    assert!(status.is_complete());
+    assert_eq!(
+        status.completed_count(),
+        crate::state::OnboardingStatus::STEPS
+    );
+    assert!(
+        !rt.state.show_onboarding(),
+        "a finished install does not need a checklist"
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(
+        node(&nodes(&mut rt), "overview-onboarding").is_none(),
+        "and the card is not drawn"
+    );
+}
+
+/// The card itself: a progress line, three steps with their own state, and one action per open
+/// step — the two modes' control steps go to different places.
+#[test]
+fn the_first_run_checklist_is_drawn_and_its_actions_work() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Overview);
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "overview-onboarding").is_some());
+    assert_eq!(
+        node(&tree, "onboarding-progress").and_then(|n| n.label.as_deref()),
+        Some("0 of 3 done")
+    );
+    for key in [
+        "onboarding-step-engine",
+        "onboarding-step-control",
+        "onboarding-step-service",
+        "onboarding-action-engine",
+        "onboarding-action-control",
+        "onboarding-action-service",
+    ] {
+        assert!(node(&tree, key).is_some(), "{key} is drawn");
+    }
+    let labels: String = tree
+        .into_iter()
+        .filter_map(|node| node.label)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    for expected in [
+        "Getting started",
+        "Start the engine",
+        "Sign in to your meshly account",
+        "Publish or add a service",
+        "Sign in…",
+    ] {
+        assert!(
+            labels.contains(expected),
+            "{expected} is in the card: {labels}"
+        );
+    }
+
+    // Services is one press away.
+    click(&mut rt, "onboarding-action-service");
+    assert_eq!(rt.state.tab, Tab::Services);
+
+    // The control step of a self-hosted install is the server block, not a sign-in.
+    rt.update(|s, _| {
+        s.tab = Tab::Overview;
+        s.store.connection.mode = meshly_store::ConnectionMode::SelfHosted;
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "onboarding-action-control");
+    assert_eq!(
+        rt.state.tab,
+        Tab::Preferences,
+        "a self-hosted install configures its server instead of signing in"
+    );
+}
+
+/// Dismissing the card is a document write, so the next launch does not show it again — and it
+/// stays dismissed even while steps remain open.
+#[test]
+fn dismissing_the_first_run_checklist_survives_a_restart() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Overview);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.show_onboarding());
+
+    click(&mut rt, "onboarding-dismiss");
+    assert!(rt.state.store.onboarding_dismissed);
+    assert!(!rt.state.show_onboarding());
+    rt.frame(1.0 / 60.0);
+    assert!(node(&nodes(&mut rt), "overview-onboarding").is_none());
+
+    // The document on disk carries it, and a reload reads it back.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let document = std::fs::read_to_string(store_path()).unwrap_or_default();
+        if document.contains("onboarding-dismissed") {
+            break;
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(
+            Instant::now() < deadline,
+            "the dismissal was never written: {document}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let document = store_path();
+    let (reloaded, _) =
+        meshly_store::Store::load_from(std::path::Path::new(&document)).expect("the document");
+    assert!(reloaded.onboarding_dismissed);
 }
 
 #[test]
