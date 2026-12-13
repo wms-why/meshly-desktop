@@ -29,7 +29,9 @@
 //! `Send` handles whose worker threads live in `rune::task::serve`; the values they hand back
 //! arrive through [`poll`], on this thread, between frames.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,7 +42,8 @@ use rune_kit::shell::PaneState;
 use meshly_engine::{
     Command, ConnectionStatus, ConsumeRow, ConsumerPhase, ControlPhase, Engine, EngineConfig,
     ExposeRow, GroupCredential, ImportOutcome, ImportedInvite, JoinedGroup, LogLevel, Phase,
-    ServerTarget, ServiceInviteRow, Services, SshForwardRow, SshRow, StaticRow,
+    ServerTarget, ServiceInviteRow, ServiceShareBundle, ServiceShareRequest, Services,
+    ShareGroupCredential, SshForwardRow, SshRow, StaticRow, encode_service_share,
 };
 use meshly_net::{ApiError, Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase};
 use meshly_store::{
@@ -155,6 +158,95 @@ pub struct Forms {
     pub group_secret: TextEdit,
     /// Index into `GroupSecretKind`: 0 password, 1 legacy token.
     pub group_kind: usize,
+}
+
+/// Which published table a row belongs to: one name for the three kinds, shared by the shell (the
+/// row's a11y key prefix, its public block) and the share panel (which secret, which rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PublishKind {
+    /// `[[expose]]`: a local TCP service.
+    Expose,
+    /// `[[static]]`: a static folder served over HTTP.
+    Static,
+    /// `[[ssh]]`: a local sshd.
+    Ssh,
+}
+
+impl PublishKind {
+    /// The a11y key prefix a row's controls are selected by (`expose-0-share`).
+    pub fn prefix(self) -> &'static str {
+        match self {
+            PublishKind::Expose => "expose",
+            PublishKind::Static => "static",
+            PublishKind::Ssh => "ssh",
+        }
+    }
+
+    /// The keychain scope the row's `shared_secret` is filed under.
+    pub fn scope(self) -> SecretScope {
+        match self {
+            PublishKind::Expose => SecretScope::Expose,
+            PublishKind::Static => SecretScope::Static,
+            PublishKind::Ssh => SecretScope::Ssh,
+        }
+    }
+}
+
+/// Why a service share cannot be produced right now. Each is a *next step the user can take*, not
+/// a failure: the panel stays open and says which one is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShareUnavailable {
+    /// No control-plane NodeID yet: nothing has resolved the server this install talks to.
+    MissingServer,
+    /// No group credential: no joined group with a loaded secret, and no legacy group token.
+    MissingGroup,
+    /// The codec refused the invite. Its own sentence, because that is what has to be fixed.
+    Error(String),
+}
+
+/// A ready share: meshly-core's code and CLI line, plus the QR as pixels so the view draws the same
+/// texture every frame instead of re-uploading one.
+pub struct ShareReady {
+    pub bundle: ServiceShareBundle,
+    pub pixels: rune::Pixels,
+}
+
+/// One published service's share panel, open until it is closed or its row goes away.
+///
+/// It holds labels, never credentials: the password or token is looked up again from the keychain
+/// map each time the code is rebuilt, and it lives in the bundle for exactly as long as it takes to
+/// encode.
+pub struct SharePanel {
+    /// Which published table the row is in.
+    pub kind: PublishKind,
+    /// The row's published name.
+    pub service: String,
+    /// The group credentials the invite could carry, by the words the selector shows.
+    pub groups: Vec<String>,
+    /// Which of them is selected.
+    pub selected: usize,
+    /// The code, when everything needed is there.
+    pub ready: Option<ShareReady>,
+    /// Why there is no code, when there is none.
+    pub unavailable: Option<ShareUnavailable>,
+    /// What the last save did, in the shell's own words.
+    pub save_notice: Option<String>,
+    /// A hash of everything the bundle was built from. Re-encoding a QR every frame would be
+    /// wasted work and a new texture per frame; the panel rebuilds only when this changes.
+    stamp: u64,
+}
+
+/// One group credential the invite could carry, with the word the selector shows for it.
+struct ShareCandidate {
+    label: String,
+    credential: ShareGroupCredential,
+}
+
+/// What [`State::resolve_share`] decided, before it becomes panel state.
+struct ShareResolution {
+    labels: Vec<String>,
+    selected: usize,
+    outcome: Result<ShareReady, ShareUnavailable>,
 }
 
 /// What the last connection change did, so the Connection card's own line can say so.
@@ -376,6 +468,8 @@ pub struct State {
     /// not a document key: a fresh launch starts masked, which is the safe default for an address
     /// a stranger can reach.
     pub public_revealed: BTreeSet<String>,
+    /// One published service's share panel, while it is open. At most one: a code names one service.
+    pub share: Option<SharePanel>,
     /// The config the engine is running no longer matches the store: Apply & Start says so.
     pub dirty: bool,
     /// The last thing a form refused to do, in the engine's or this crate's own words.
@@ -562,6 +656,7 @@ impl State {
             store,
             secrets: BTreeMap::new(),
             public_revealed: BTreeSet::new(),
+            share: None,
             dirty: false,
             notice: None,
             pair: PairState::Quiet,
@@ -929,6 +1024,7 @@ impl State {
         }
         let row = self.store.expose.remove(index);
         self.public_revealed.remove(&row.name);
+        self.close_share_for(PublishKind::Expose, &row.name);
         self.telemetry.usage(usage::SERVICE_REMOVE);
         let reference = secret_reference(SecretScope::Expose, "", &row.name);
         self.secrets.remove(&reference);
@@ -943,6 +1039,12 @@ impl State {
             return;
         };
         row.enabled = !row.enabled;
+        let (name, enabled) = (row.name.clone(), row.enabled);
+        // A switched-off row is not published, so a code for it would name something the server
+        // does not know: the panel goes with it.
+        if !enabled {
+            self.close_share_for(PublishKind::Expose, &name);
+        }
         self.touch();
     }
 
@@ -996,6 +1098,7 @@ impl State {
         }
         let row = self.store.statics.remove(index);
         self.public_revealed.remove(&row.name);
+        self.close_share_for(PublishKind::Static, &row.name);
         self.telemetry.usage(usage::SERVICE_REMOVE);
         let reference = secret_reference(SecretScope::Static, "", &row.name);
         self.secrets.remove(&reference);
@@ -1075,6 +1178,316 @@ impl State {
         self.public_revealed.contains(name)
     }
 
+    // --- Share codes --------------------------------------------------------------------------
+
+    /// Opens the share panel for one published row and builds its code at once.
+    ///
+    /// One panel at a time: a code names exactly one service, and two open panels would be two
+    /// codes the user cannot tell apart.
+    pub fn open_share(&mut self, kind: PublishKind, name: &str) {
+        self.share = Some(SharePanel {
+            kind,
+            service: name.to_owned(),
+            groups: Vec::new(),
+            selected: 0,
+            ready: None,
+            unavailable: None,
+            save_notice: None,
+            stamp: 0,
+        });
+        self.refresh_share();
+    }
+
+    /// Closes the share panel. Nothing secret survives it: the panel owns no credential.
+    pub fn close_share(&mut self) {
+        self.share = None;
+    }
+
+    /// Picks which joined group's credential the invite carries.
+    pub fn select_share_group(&mut self, index: usize) {
+        if let Some(panel) = self.share.as_mut()
+            && index < panel.groups.len()
+        {
+            panel.selected = index;
+            panel.save_notice = None;
+        }
+        self.refresh_share();
+    }
+
+    /// Rebuilds the open panel's code when one of its inputs changed. Returns whether it did.
+    ///
+    /// Called from [`poll`] every frame while a panel is open, so the check itself has to be cheap:
+    /// it hashes the *inputs* (the resolved NodeID and URL, the group credentials, the row's
+    /// secret) and re-encodes only when that hash moves.
+    pub fn refresh_share(&mut self) -> bool {
+        let Some(panel) = self.share.as_ref() else {
+            return false;
+        };
+        let kind = panel.kind;
+        let service = panel.service.clone();
+        let candidates = self.share_candidates();
+        // Clamp before hashing: when a group goes away, the old index would be hashed into a
+        // stamp the rebuilt panel no longer stores, and the next frame would encode a second time.
+        let selected = panel.selected.min(candidates.len().saturating_sub(1));
+        let stamp = self.share_stamp(kind, &service, selected, &candidates);
+        if stamp == panel.stamp && panel.ready.is_some() == panel.unavailable.is_none() {
+            return false;
+        }
+        let resolution = self.resolve_share(kind, &service, selected, candidates);
+        if let Some(panel) = self.share.as_mut() {
+            panel.groups = resolution.labels;
+            panel.selected = resolution.selected;
+            panel.stamp = stamp;
+            // The code below is a different one, so a "Saved to …" from the previous code would
+            // now be pointing at the wrong file.
+            panel.save_notice = None;
+            match resolution.outcome {
+                Ok(ready) => {
+                    panel.ready = Some(ready);
+                    panel.unavailable = None;
+                }
+                Err(reason) => {
+                    panel.ready = None;
+                    panel.unavailable = Some(reason);
+                }
+            }
+        }
+        true
+    }
+
+    /// Writes the open panel's QR PNG to `path`, off the frame thread.
+    ///
+    /// The dialog has already asked where and the person has already said yes; the write itself is
+    /// file I/O, so it goes to a task and answers through the same inbox the login item uses.
+    pub fn save_share_png(&mut self, path: PathBuf) {
+        let Some(png) = self
+            .share
+            .as_ref()
+            .and_then(|panel| panel.ready.as_ref())
+            .map(|ready| ready.bundle.qr_png.clone())
+        else {
+            return;
+        };
+        if let Some(panel) = self.share.as_mut() {
+            panel.save_notice = None;
+        }
+        self.system.write_file(path, png);
+    }
+
+    /// The write's answer, on the frame thread. `false` when the panel closed while it ran.
+    pub fn apply_share_saved(&mut self, result: Result<PathBuf, String>) -> bool {
+        let Some(panel) = self.share.as_mut() else {
+            return false;
+        };
+        panel.save_notice = Some(match result {
+            Ok(path) => tf!("services.share.saved", "path" => path.display().to_string()),
+            Err(error) => tf!("services.share.save_failed", "error" => error),
+        });
+        true
+    }
+
+    /// Closes the panel when its row is removed or stops being published.
+    fn close_share_for(&mut self, kind: PublishKind, name: &str) {
+        if self
+            .share
+            .as_ref()
+            .is_some_and(|panel| panel.kind == kind && panel.service == name)
+        {
+            self.share = None;
+        }
+    }
+
+    /// Whether the engine's cached connection is about the target this install is configured for.
+    ///
+    /// Two leftovers make this check necessary, and both would put the wrong server in a code.
+    /// The document keeps `connection.self_hosted` after a switch back to official, so reading it
+    /// directly names a server this install no longer dials. And the engine's last status survives
+    /// a mode switch, a new URL or a new pin until the next Apply & Start, so an official
+    /// resolution is still sitting there when the target has become self-hosted. A status is only
+    /// evidence about the current target when the mode, the URL and the pinned identity all agree
+    /// with it.
+    fn engine_connection_matches_target(&self, target: &ServerTarget) -> bool {
+        let connection = &self.engine.status().connection;
+        connection.mode == target.mode()
+            && target
+                .url()
+                .is_none_or(|url| connection.url.as_deref() == Some(url))
+            && target
+                .node_id()
+                .is_none_or(|node| connection.node_id.as_deref() == Some(node))
+    }
+
+    /// The control-plane NodeID the invite must name: the target's own pin, or what the engine
+    /// resolved *for this target*. Never a literal, and never another mode's server — a code
+    /// naming somebody else's control plane is worse than no code at all.
+    fn share_server_node(&self) -> Option<String> {
+        let target = self.server_target();
+        let pinned = target.node_id().map(str::to_owned);
+        let resolved = if self.engine_connection_matches_target(&target) {
+            self.engine.status().connection.node_id.clone()
+        } else {
+            None
+        };
+        pinned
+            .or(resolved)
+            .map(|node| node.trim().to_owned())
+            .filter(|node| !node.is_empty())
+    }
+
+    /// The discovery URL the invite should carry: the target's own, or the engine's resolution of
+    /// it (the same rule as [`State::share_server_node`]).
+    fn share_server_url(&self) -> Option<String> {
+        let target = self.server_target();
+        let configured = target.url().map(str::to_owned);
+        let resolved = if self.engine_connection_matches_target(&target) {
+            self.engine.status().connection.url.clone()
+        } else {
+            None
+        };
+        configured
+            .or(resolved)
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+    }
+
+    /// Every group credential the invite could carry, in the order Preferences lists them.
+    ///
+    /// A joined group whose secret is not in the keychain yet cannot be offered — an invite with an
+    /// empty password is one the codec refuses. With no joined group at all, the legacy group token
+    /// is the only credential there is, and it is what a self-hosted server without `[[join]]`
+    /// hands out.
+    fn share_candidates(&self) -> Vec<ShareCandidate> {
+        let mut candidates: Vec<ShareCandidate> = Vec::new();
+        for group in &self.store.groups {
+            let reference = secret_reference(SecretScope::Group, "", &group.name);
+            let Some(secret) = self.secret(&reference) else {
+                continue;
+            };
+            if secret.trim().is_empty() {
+                continue;
+            }
+            let credential = match group.kind {
+                GroupSecretKind::Password => ShareGroupCredential::Password {
+                    group: group.name.clone(),
+                    password: secret.to_owned(),
+                },
+                GroupSecretKind::Token => ShareGroupCredential::LegacyToken(secret.to_owned()),
+            };
+            candidates.push(ShareCandidate {
+                label: group.name.clone(),
+                credential,
+            });
+        }
+        if candidates.is_empty()
+            && let Some(token) = self.legacy_group_token()
+        {
+            candidates.push(ShareCandidate {
+                label: t!("services.share.group_token").to_owned(),
+                credential: ShareGroupCredential::LegacyToken(token),
+            });
+        }
+        candidates
+    }
+
+    /// A hash of everything the code is built from. Cheap enough for a frame, and deliberately not
+    /// the values themselves: nothing here is printed or stored.
+    fn share_stamp(
+        &self,
+        kind: PublishKind,
+        service: &str,
+        selected: usize,
+        candidates: &[ShareCandidate],
+    ) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        kind.prefix().hash(&mut hasher);
+        service.hash(&mut hasher);
+        selected.hash(&mut hasher);
+        self.share_server_node().hash(&mut hasher);
+        self.share_server_url().hash(&mut hasher);
+        for candidate in candidates {
+            candidate.label.hash(&mut hasher);
+            match &candidate.credential {
+                ShareGroupCredential::Password { group, password } => {
+                    group.hash(&mut hasher);
+                    password.hash(&mut hasher);
+                }
+                ShareGroupCredential::LegacyToken(token) => token.hash(&mut hasher),
+            }
+        }
+        self.secret(&secret_reference(kind.scope(), "", service))
+            .hash(&mut hasher);
+        self.share_bind(kind, service).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// The consumer's suggested local port: a loopback address is a useful hint, anything else is
+    /// refused by the codec, so it is not sent.
+    fn share_bind(&self, kind: PublishKind, service: &str) -> Option<String> {
+        match kind {
+            PublishKind::Expose => self
+                .store
+                .expose
+                .iter()
+                .find(|row| row.name == service)
+                .map(|row| row.local_addr.clone())
+                .filter(|addr| is_loopback_addr(addr)),
+            PublishKind::Static | PublishKind::Ssh => None,
+        }
+    }
+
+    /// The request the panel's row describes, or the reason there is none yet.
+    fn resolve_share(
+        &self,
+        kind: PublishKind,
+        service: &str,
+        selected: usize,
+        candidates: Vec<ShareCandidate>,
+    ) -> ShareResolution {
+        let labels: Vec<String> = candidates.iter().map(|c| c.label.clone()).collect();
+        let selected = selected.min(labels.len().saturating_sub(1));
+        let Some(node) = self.share_server_node() else {
+            return ShareResolution {
+                labels,
+                selected,
+                outcome: Err(ShareUnavailable::MissingServer),
+            };
+        };
+        let Some(candidate) = candidates.into_iter().nth(selected) else {
+            return ShareResolution {
+                labels,
+                selected,
+                outcome: Err(ShareUnavailable::MissingGroup),
+            };
+        };
+        let request = ServiceShareRequest {
+            server_node_id: node,
+            server_url: self.share_server_url(),
+            group: candidate.credential,
+            service: service.to_owned(),
+            shared_secret: self
+                .secret(&secret_reference(kind.scope(), "", service))
+                .map(str::to_owned),
+            bind: self.share_bind(kind, service),
+            label: Some(service.to_owned()),
+        };
+        let outcome = match encode_service_share(&request) {
+            Ok(bundle) => {
+                let pixels = rune::Pixels::from_rgba(
+                    bundle.qr_width,
+                    bundle.qr_height,
+                    bundle.qr_rgba.clone(),
+                );
+                Ok(ShareReady { bundle, pixels })
+            }
+            Err(error) => Err(ShareUnavailable::Error(error)),
+        };
+        ShareResolution {
+            labels,
+            selected,
+            outcome,
+        }
+    }
+
     /// Adds a published SSH server from the form.
     pub fn add_ssh(&mut self) -> bool {
         let name = trimmed(&self.forms.ssh_name);
@@ -1118,6 +1531,7 @@ impl State {
             return;
         }
         let row = self.store.ssh.remove(index);
+        self.close_share_for(PublishKind::Ssh, &row.name);
         self.telemetry.usage(usage::SERVICE_REMOVE);
         let reference = secret_reference(SecretScope::Ssh, "", &row.name);
         self.secrets.remove(&reference);
@@ -2431,6 +2845,16 @@ fn trimmed(edit: &TextEdit) -> String {
     edit.text.trim().to_owned()
 }
 
+/// Whether an `ip:port` or `host:port` address stays on this machine.
+///
+/// Only useful for a hint: an invite may suggest a consumer's `local_bind`, and meshly-core refuses
+/// one that is not loopback — a code that told a stranger to listen on `0.0.0.0` would be handing
+/// out their own machine.
+fn is_loopback_addr(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _port)| host);
+    host == "localhost" || host == "[::1]" || host.starts_with("127.")
+}
+
 /// The Tauri client's `defaultLocalPort`: an SSH forward asks the OS for a port (the engine
 /// reports the one it actually bound), a named service gets a friendly fixed one.
 pub fn default_local_bind(service: &str, kind: ServiceKind) -> String {
@@ -2566,6 +2990,13 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= state.system.poll();
+    if let Some(result) = state.system.take_saved() {
+        changed |= state.apply_share_saved(result);
+    }
+    // An open share panel follows its inputs: the engine resolving the control plane, a group
+    // import landing, a secret regenerated. Cheap when nothing moved (a hash), and it never
+    // re-encodes a QR unless something did.
+    changed |= state.refresh_share();
     changed |= state.updater.poll();
     if let Some(version) = state.updater.take_newly_available() {
         state.system.notify(
@@ -2721,6 +3152,16 @@ fn services_preview(s: &mut State) {
             created_at: 0,
         });
     }
+    // One joined group with its password: the share panel's code carries a credential, and a
+    // preview with no group would only ever draw the "join a group first" sentence.
+    s.secrets.insert(
+        secret_reference(SecretScope::Group, "", "homelab"),
+        "correct horse battery staple".to_owned(),
+    );
+    s.store.groups.push(StoredGroup {
+        name: "homelab".to_owned(),
+        kind: GroupSecretKind::Password,
+    });
     s.secrets.insert(
         secret_reference(SecretScope::Expose, "", "console"),
         "0123456789abcdef".to_owned(),
@@ -2789,6 +3230,15 @@ fn services_preview(s: &mut State) {
     );
     s.engine.apply(meshly_engine::EngineEvent::status(meshly_engine::EngineStatus {
             consumers,
+            // A control plane resolved by discovery: the share panel needs a NodeID to name, and
+            // the preview must not invent one.
+            connection: meshly_engine::ConnectionStatus {
+                mode: "official".to_owned(),
+                source: "live".to_owned(),
+                trust: "tofu_first_use".to_owned(),
+                url: Some("https://meshly.example".to_owned()),
+                node_id: Some(node.to_owned()),
+            },
             publishers: std::collections::BTreeMap::from([(
                 "files".to_owned(),
                 meshly_engine::PublisherRow {
@@ -2829,6 +3279,9 @@ fn services_preview(s: &mut State) {
         dsh: false,
     });
     s.dirty = true;
+    // The share panel, open on the local TCP row: `--snap` and `--tree` show the code, the QR and
+    // every way to take it to another device.
+    s.open_share(PublishKind::Expose, "console");
 }
 
 fn devices(s: &mut State) {

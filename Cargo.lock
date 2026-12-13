@@ -3226,6 +3226,7 @@ dependencies = [
  "image",
  "meshly-core-client",
  "meshly-core-common",
+ "qrcode",
  "rune",
  "tokio",
  "tracing",

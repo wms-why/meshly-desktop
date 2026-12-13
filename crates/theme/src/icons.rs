@@ -57,11 +57,18 @@ pub static EYE_OFF: Icon = Icon {
     body: r#"<path d="M3.4 4.6C2.7 5.3 2.2 6.1 1.9 8C3.4 11.1 5.5 12.6 8 12.6C9.1 12.6 10.1 12.3 11 11.7M12.9 10.6C13.4 9.8 13.8 9 14.1 8C12.6 4.9 10.5 3.4 8 3.4C7.4 3.4 6.8 3.5 6.3 3.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M2.6 2.6L13.4 13.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M6.6 6.8C6.4 7.2 6.3 7.6 6.3 8C6.3 8.9 7.1 9.7 8 9.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
 };
 
+/// Share: a node with two connections out of it, the shape of a service handed to another device.
+pub static SHARE: Icon = Icon {
+    name: "meshly-share",
+    view: 16.0,
+    body: r#"<circle cx="4.2" cy="4.4" r="1.9" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="4.2" cy="11.6" r="1.9" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="12.4" cy="8" r="1.9" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M6.1 5.4L10.5 7.2M6.1 10.6L10.5 8.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
 /// Every app glyph, for the test that keeps them square and tintable.
 pub static NAV: [&Icon; 5] = [&OVERVIEW, &SERVICES, &DEVICES, &PREFERENCES, &KEY];
 
 /// Every glyph this file declares, navigation and controls alike.
-pub static ALL: [&Icon; 7] = [
+pub static ALL: [&Icon; 8] = [
     &OVERVIEW,
     &SERVICES,
     &DEVICES,
@@ -69,4 +76,5 @@ pub static ALL: [&Icon; 7] = [
     &KEY,
     &EYE,
     &EYE_OFF,
+    &SHARE,
 ];

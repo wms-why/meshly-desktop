@@ -33,10 +33,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use meshly_engine::{
-    AuthStatus, BuiltTables, ConsumerPhase, ConsumerStatus, DiscoveredPeer, DiscoveredService,
-    EngineConfig, EngineEvent, EngineStatus, GroupStatus, ImportOutcome, ImportedInvite,
-    InvitedServer, LogLevel, ServiceInviteRow,
-    Phase, Transport,
+    AuthStatus, BuiltTables, ConnectionStatus, ConsumerPhase, ConsumerStatus, DiscoveredPeer,
+    DiscoveredService, EngineConfig, EngineEvent, EngineStatus, GroupStatus, ImportOutcome,
+    ImportedInvite, InvitedServer, LogLevel, Phase, ServiceInviteRow, Transport,
 };
 use meshly_net::{Account, Device, Entitlement, Event, GroupRow, ServiceRow, Session, SignInPhase};
 use meshly_store::{
@@ -46,8 +45,8 @@ use meshly_store::{
 
 use crate::i18n::{self, lock_locale, t};
 use crate::state::{
-    ImportKind, PairState, RowSource, State, Tab, WorkerUrlState, entitlement_reference,
-    session_reference,
+    ImportKind, PairState, PublishKind, RowSource, ShareUnavailable, State, Tab, WorkerUrlState,
+    entitlement_reference, session_reference,
 };
 use crate::view;
 
@@ -1236,6 +1235,588 @@ fn an_expose_rows_public_uuid_is_minted_masked_and_reaches_the_engine() {
     let tree = nodes(&mut rt);
     assert!(node(&tree, "expose-0-public-group-only").is_some());
     assert!(node(&tree, "expose-0-uuid").is_none());
+}
+
+// --- Service share codes ----------------------------------------------------------------------
+
+/// A control plane the engine has resolved: what a share code has to name, and what arrives
+/// asynchronously a moment after the window opens.
+fn resolve_control_plane(rt: &mut Runtime<State>) {
+    rt.update(|s, _| {
+        s.engine.apply(EngineEvent::status(EngineStatus {
+            connection: ConnectionStatus {
+                mode: "official".to_owned(),
+                source: "live".to_owned(),
+                trust: "tofu_first_use".to_owned(),
+                url: Some("https://mesh.example.com".to_owned()),
+                node_id: Some(absent_server_node_id().to_owned()),
+            },
+            ..EngineStatus::default()
+        }))
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+/// A joined group and its secret in the keychain seam, exactly where an import would put them.
+fn join_group(rt: &mut Runtime<State>, name: &str, secret: &str, kind: GroupSecretKind) {
+    rt.update(|s, _| {
+        s.store.groups.push(StoredGroup {
+            name: name.to_owned(),
+            kind,
+        });
+        s.secrets.insert(
+            secret_reference(SecretScope::Group, "", name),
+            secret.to_owned(),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+/// The panel says which half of an invite is missing — the server or the credential — and fills
+/// itself in when that half arrives, without a second click.
+#[test]
+fn the_share_panel_says_what_is_missing_and_fills_in() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    assert_eq!(rt.state.store.expose.len(), 1, "{:?}", rt.state.notice);
+
+    // Nothing resolved yet: an invite has to name a control plane, and this install has not heard
+    // of one. The panel says so and draws no QR.
+    click(&mut rt, "expose-0-share");
+    let panel = rt.state.share.as_ref().expect("the panel opened");
+    assert_eq!(panel.unavailable, Some(ShareUnavailable::MissingServer));
+    assert!(panel.ready.is_none());
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "share-panel").is_some());
+    assert!(node(&tree, "share-unavailable").is_some());
+    assert!(node(&tree, "share-qr").is_none(), "nothing to draw yet");
+
+    // The engine resolves the control plane; the next frame refills the panel, and the missing half
+    // is now the credential. The keychain seam is process-wide, so another test may have left a
+    // legacy group token in it: drop it, and "no credential at all" is what this test means.
+    rt.update(|s, _| {
+        s.secrets
+            .remove(&secret_reference(SecretScope::ControlPlane, "", ""));
+    });
+    resolve_control_plane(&mut rt);
+    assert_eq!(
+        rt.state
+            .share
+            .as_ref()
+            .and_then(|panel| panel.unavailable.clone()),
+        Some(ShareUnavailable::MissingGroup),
+        "a code with no group credential is one the codec refuses"
+    );
+
+    // A joined group with its password: the code appears with no further click.
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    let panel = rt.state.share.as_ref().expect("still open");
+    let ready = panel.ready.as_ref().expect("the code is ready");
+    assert!(ready.bundle.code.starts_with("meshly2."));
+    assert!(ready.bundle.carries_secret);
+    assert_eq!(panel.groups, ["homelab"]);
+    assert_eq!(ready.bundle.qr_width, ready.bundle.qr_height);
+    assert!(ready.bundle.qr_width >= 256);
+    assert_eq!(
+        (ready.pixels.size()),
+        (ready.bundle.qr_width, ready.bundle.qr_height),
+        "the cached pixels are the QR the bundle rendered"
+    );
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "share-qr").is_some());
+    assert_eq!(
+        node(&tree, "share-group-only").and_then(|n| n.label.as_deref()),
+        Some("The code carries the credential for homelab.")
+    );
+}
+
+/// All three published kinds share one panel: the same code, and only a local TCP row carries a
+/// loopback bind hint (a folder and an sshd have no consumer port to suggest).
+#[test]
+fn every_published_kind_can_be_shared() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    fill(&mut rt, "static-name", "files");
+    fill(
+        &mut rt,
+        "static-dir",
+        static_root().to_str().expect("utf-8 path"),
+    );
+    click(&mut rt, "static-add");
+    fill(&mut rt, "ssh-name", "box");
+    fill(&mut rt, "ssh-addr", "127.0.0.1:22");
+    click(&mut rt, "ssh-add");
+    assert_eq!(rt.state.store.expose.len(), 1, "{:?}", rt.state.notice);
+    assert_eq!(rt.state.store.statics.len(), 1, "{:?}", rt.state.notice);
+    assert_eq!(rt.state.store.ssh.len(), 1, "{:?}", rt.state.notice);
+
+    for (kind, name, index) in [
+        (PublishKind::Expose, "console", 0),
+        (PublishKind::Static, "files", 0),
+        (PublishKind::Ssh, "box", 0),
+    ] {
+        rt.update(|s, _| s.open_share(kind, name));
+        let panel = rt.state.share.as_ref().expect("open");
+        assert_eq!(panel.kind, kind);
+        assert_eq!(panel.service, name);
+        let ready = panel
+            .ready
+            .as_ref()
+            .unwrap_or_else(|| panic!("{kind:?} is shareable: {:?}", panel.unavailable));
+        assert!(ready.bundle.code.starts_with("meshly2."));
+        let tree = nodes(&mut rt);
+        assert!(
+            node(&tree, format!("{}-{index}-share", kind.prefix()).as_str()).is_some(),
+            "the row has its Share button"
+        );
+        rt.update(|s, _| s.close_share());
+        assert!(rt.state.share.is_none());
+    }
+
+    // The bind hint: loopback only, and only where a consumer would need one.
+    rt.update(|s, _| s.open_share(PublishKind::Expose, "console"));
+    let expose = rt
+        .state
+        .share
+        .as_ref()
+        .and_then(|panel| panel.ready.as_ref())
+        .expect("ready")
+        .bundle
+        .clone();
+    assert!(!expose.cli_command.is_empty());
+    assert_eq!(
+        expose.cli_command,
+        format!("meshly-core-client import '{}'", expose.code)
+    );
+}
+
+/// With more than one joined group the panel offers a selector, and switching it rebuilds the code
+/// with the other group's credential.
+#[test]
+fn the_share_panel_switches_between_joined_groups() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    join_group(
+        &mut rt,
+        "lab2",
+        "another password",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    click(&mut rt, "expose-0-share");
+
+    let panel = rt.state.share.as_ref().expect("open");
+    assert_eq!(panel.groups, ["homelab", "lab2"]);
+    assert_eq!(panel.selected, 0);
+    let first = panel.ready.as_ref().expect("ready").bundle.code.clone();
+    assert!(
+        node(&nodes(&mut rt), "share-group").is_some(),
+        "a choice is offered"
+    );
+
+    // Through the control the user has, not the method behind it.
+    click(&mut rt, "share-group/segment1");
+    let panel = rt.state.share.as_ref().expect("open");
+    assert_eq!(panel.selected, 1);
+    let second = panel.ready.as_ref().expect("ready").bundle.code.clone();
+    assert_ne!(first, second, "a different group is a different credential");
+    assert!(second.starts_with("meshly2."));
+    assert!(
+        !node(&nodes(&mut rt), "share-group-only").is_some(),
+        "the sentence about one group gives way to the selector"
+    );
+
+    // A legacy group token is the other shape, and still a share.
+    rt.update(|s, _| s.select_share_group(0));
+    assert_eq!(rt.state.share.as_ref().map(|panel| panel.selected), Some(0));
+}
+
+/// The panel follows its row: a removed service, or one switched off, takes the code with it.
+#[test]
+fn the_share_panel_closes_when_its_row_goes() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    fill(&mut rt, "static-name", "files");
+    fill(
+        &mut rt,
+        "static-dir",
+        static_root().to_str().expect("utf-8 path"),
+    );
+    click(&mut rt, "static-add");
+    fill(&mut rt, "ssh-name", "box");
+    fill(&mut rt, "ssh-addr", "127.0.0.1:22");
+    click(&mut rt, "ssh-add");
+
+    // Switching the row off closes the panel: a code for a service that is not published names
+    // something the server does not know.
+    click(&mut rt, "expose-0-share");
+    assert!(rt.state.share.is_some());
+    click(&mut rt, "expose-0-enabled");
+    assert!(rt.state.share.is_none(), "a disabled row is not shareable");
+    assert!(
+        node(&nodes(&mut rt), "expose-0-share").is_none(),
+        "and it offers no Share button while it is off"
+    );
+    // Back on, the button returns; leave it on for the removals below.
+    click(&mut rt, "expose-0-enabled");
+    assert!(node(&nodes(&mut rt), "expose-0-share").is_some());
+
+    // Removing the row does too, for every kind.
+    for (kind, open) in [
+        (PublishKind::Expose, "expose-0-share"),
+        (PublishKind::Static, "static-0-share"),
+        (PublishKind::Ssh, "ssh-0-share"),
+    ] {
+        click(&mut rt, open);
+        assert!(rt.state.share.is_some(), "{kind:?} opens");
+        match kind {
+            PublishKind::Expose => rt.update(|s, _| s.remove_expose(0)),
+            PublishKind::Static => rt.update(|s, _| s.remove_static(0)),
+            PublishKind::Ssh => rt.update(|s, _| s.remove_ssh(0)),
+        }
+        assert!(rt.state.share.is_none(), "{kind:?} closes with its row");
+    }
+}
+
+/// A regenerated secret is a different code: the panel rebuilds without being reopened, because
+/// the secret is what the consumer authenticates with.
+#[test]
+fn a_regenerated_secret_rebuilds_the_code() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    click(&mut rt, "expose-0-share");
+    let before = rt
+        .state
+        .share
+        .as_ref()
+        .and_then(|panel| panel.ready.as_ref())
+        .expect("ready")
+        .bundle
+        .code
+        .clone();
+
+    let reference = secret_reference(SecretScope::Expose, "", "console");
+    rt.update(|s, _| s.generate_secret(&reference));
+    rt.frame(1.0 / 60.0);
+    let after = rt
+        .state
+        .share
+        .as_ref()
+        .and_then(|panel| panel.ready.as_ref())
+        .expect("ready")
+        .bundle
+        .code
+        .clone();
+    assert_ne!(before, after, "the new secret is in the code");
+}
+
+/// The panel on screen: the QR, the warning, every way out of the card, and a PNG save that lands
+/// on disk without the frame thread blocking on it.
+#[test]
+fn the_share_panel_is_drawn_with_every_control() {
+    let _guard = lock_locale();
+    let board = rune::clipboard::memory();
+    let mut rt = app_runtime_sized(TALL);
+    rt.use_clipboard(&board);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    click(&mut rt, "expose-0-share");
+
+    let tree = nodes(&mut rt);
+    for key in [
+        "share-panel",
+        "share-qr-frame",
+        "share-qr",
+        "share-caption",
+        "share-copy-code",
+        "share-copy-cli",
+        "share-copy-image",
+        "share-save",
+        "share-close",
+        "share-group-only",
+    ] {
+        assert!(node(&tree, key).is_some(), "{key} is drawn");
+    }
+    let qr = node(&tree, "share-qr").expect("the QR");
+    assert_eq!(qr.role, "image");
+    assert_eq!(
+        qr.label.as_deref(),
+        Some("Invite QR code for console"),
+        "the image is named for a screen reader"
+    );
+
+    // Copy the image: the clipboard seam gets a real PNG.
+    click(&mut rt, "share-copy-image");
+    rt.frame(1.0 / 60.0);
+    let png = board
+        .read_format("image/png")
+        .expect("the QR is on the clipboard");
+    assert!(
+        png.starts_with(&[0x89, b'P', b'N', b'G']),
+        "a PNG, not the code's text"
+    );
+
+    // Save it: the write is a task, and the card says where the file went.
+    let path = std::env::temp_dir().join(format!("meshly-share-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    rt.update(|s, _| s.save_share_png(path.clone()));
+    wait_for(&mut rt, "the QR PNG to land", |s| {
+        s.share
+            .as_ref()
+            .and_then(|panel| panel.save_notice.clone())
+            .is_some()
+    });
+    let notice = rt
+        .state
+        .share
+        .as_ref()
+        .and_then(|panel| panel.save_notice.clone())
+        .expect("a notice");
+    assert!(
+        notice.contains(&path.display().to_string()),
+        "the card names the file: {notice}"
+    );
+    let written = std::fs::read(&path).expect("the saved PNG");
+    assert!(written.starts_with(&[0x89, b'P', b'N', b'G']));
+    let _ = std::fs::remove_file(&path);
+
+    // Close: the card, its QR and its buttons go.
+    click(&mut rt, "share-close");
+    assert!(rt.state.share.is_none());
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "share-panel").is_none());
+    assert!(
+        node(&tree, "expose-0-share").is_some(),
+        "the row keeps its button"
+    );
+}
+
+/// An official install keeps its old self-hosted settings in the document. An invite must never
+/// name that server: a code pointing at the wrong control plane is worse than no code at all.
+#[test]
+fn an_official_share_never_borrows_the_stale_self_hosted_node() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+
+    // Official mode — the default — with a self-hosted pin and URL left over from an earlier
+    // switch, and nothing officially resolved yet.
+    rt.update(|s, _| {
+        assert_eq!(s.connection_mode(), meshly_store::ConnectionMode::Official);
+        s.store.connection.self_hosted.node_id = Some("c".repeat(64));
+        s.store.connection.self_hosted.url = Some("https://old.example.com".to_owned());
+    });
+    click(&mut rt, "expose-0-share");
+    let panel = rt.state.share.as_ref().expect("the panel opened");
+    assert!(
+        panel.ready.is_none(),
+        "the leftover self-hosted identity must not become an official invite"
+    );
+    assert_eq!(panel.unavailable, Some(ShareUnavailable::MissingServer));
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "share-qr").is_none(), "and no code is drawn");
+}
+
+/// A status from the previous mode is not evidence about the new one: switching to self-hosted
+/// before Apply & Start must not put the official NodeID into a self-hosted invite.
+#[test]
+fn a_mode_switch_does_not_reuse_the_previous_servers_identity() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+
+    // In official mode the panel works, and its code names what the engine resolved.
+    click(&mut rt, "expose-0-share");
+    let official = rt
+        .state
+        .share
+        .as_ref()
+        .and_then(|panel| panel.ready.as_ref())
+        .expect("the official control plane is resolved")
+        .bundle
+        .code
+        .clone();
+
+    // Switch the document to self-hosted — URL only — without applying. The engine still holds the
+    // official status, and reusing it would hand out the official identity under a self-hosted
+    // invite.
+    rt.update(|s, _| {
+        s.store.connection.mode = meshly_store::ConnectionMode::SelfHosted;
+        s.store.connection.self_hosted.url = Some("https://self.example.com".to_owned());
+        s.store.connection.self_hosted.node_id = None;
+    });
+    rt.frame(1.0 / 60.0);
+    let panel = rt.state.share.as_ref().expect("still open");
+    assert!(
+        panel.ready.is_none(),
+        "the official NodeID is not this target's"
+    );
+    assert_eq!(panel.unavailable, Some(ShareUnavailable::MissingServer));
+
+    // Once the target pins its own server, the invite comes back — and it is a different code.
+    rt.update(|s, _| {
+        s.store.connection.self_hosted.node_id = Some("b".repeat(64));
+    });
+    rt.frame(1.0 / 60.0);
+    let self_hosted = rt
+        .state
+        .share
+        .as_ref()
+        .and_then(|panel| panel.ready.as_ref())
+        .expect("the self-hosted pin is enough")
+        .bundle
+        .code
+        .clone();
+    assert_ne!(
+        official, self_hosted,
+        "a different control plane is a different invite"
+    );
+}
+
+/// A "Saved to …" line belongs to the code that was saved. It survives an idle frame, and it goes
+/// when the code is rebuilt from anything else.
+#[test]
+fn a_rebuilt_code_drops_the_previous_save_notice() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
+    fill(&mut rt, "expose-name", "console");
+    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
+    click(&mut rt, "expose-add");
+    click(&mut rt, "expose-0-share");
+
+    let path =
+        std::env::temp_dir().join(format!("meshly-share-rebuild-{}.png", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    rt.update(|s, _| s.save_share_png(path.clone()));
+    wait_for(&mut rt, "the QR PNG to land", |s| {
+        s.share
+            .as_ref()
+            .and_then(|panel| panel.save_notice.clone())
+            .is_some()
+    });
+    let _ = std::fs::remove_file(&path);
+
+    // An idle frame does not rebuild the code, so the line stays.
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .share
+            .as_ref()
+            .and_then(|panel| panel.save_notice.clone())
+            .is_some(),
+        "a notice about this code is not cleared by drawing another frame"
+    );
+
+    // A new secret is a new code, so the old path is no longer what the panel is showing.
+    let reference = secret_reference(SecretScope::Expose, "", "console");
+    rt.update(|s, _| s.generate_secret(&reference));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .share
+            .as_ref()
+            .and_then(|panel| panel.save_notice.clone())
+            .is_none(),
+        "the rebuilt code drops the previous save notice"
+    );
 }
 
 /// Secrets: generated in the GUI, filed in the keychain seam, never in the JSON document, and

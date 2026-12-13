@@ -32,9 +32,9 @@ anyhow = "1"
 # meshly-core's own binaries, so the graph gains no second copy.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std", "registry"] }
-
-[dev-dependencies]
-# The pairing test has to hand the engine a real QR photograph, not a hand-written PNG: a clipboard
-# paste is exactly these bytes. Same version and features as meshly-core's own `image`, so this adds
-# a dev-only dependency and no second copy of the crate to the graph.
+# The service share panel's QR: `qrcode` draws the modules (the same crate and version
+# `meshly-core-client`'s `pair-image` feature uses, so the graph gains no second copy), and `image`
+# encodes the PNG the user saves or pastes. `image` was a dev-dependency while the pairing test was
+# its only user; the share PNG is shipped code, so it moves up with the same version and features.
+qrcode = { version = "0.14.1", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png"] }

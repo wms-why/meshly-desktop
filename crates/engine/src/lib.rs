@@ -69,6 +69,11 @@ use rune::Waker;
 use meshly_core_client as core_client;
 
 mod logs;
+mod share;
+
+pub use share::{
+    ServiceShareBundle, ServiceShareRequest, ShareGroupCredential, encode_service_share,
+};
 
 /// How many `ClientEvent`s the engine thread may queue for the UI before `meshly-core` drops
 /// them. Upstream asks embedders for a generous buffer: a dropped `Status` is recoverable (the

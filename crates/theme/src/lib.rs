@@ -79,6 +79,12 @@ pub struct Tokens {
     pub destructive: Color,
     /// The focus ring (`--ring`), translucent in the web app.
     pub ring: Color,
+    /// The plate a QR code is drawn on: pure white in both appearances.
+    ///
+    /// Not a palette colour — the web app has no counterpart yet, because it draws no QR — but a
+    /// scannability requirement: the modules are black on white, and a camera reads contrast, not
+    /// taste. A dark-theme QR is a QR a phone may refuse.
+    pub qr_surface: Color,
 }
 
 /// `#rrggbb` to a linear [`Color`]; a typo in the token table is a programming error.
@@ -116,6 +122,7 @@ fn light_tokens() -> Tokens {
         success: hex("#15a05a"),
         destructive: hex("#e5484d"),
         ring: hex("#e2531c").alpha(0.4),
+        qr_surface: hex("#ffffff"),
     }
 }
 
@@ -140,6 +147,7 @@ fn dark_tokens() -> Tokens {
         success: hex("#34d399"),
         destructive: hex("#ff6166"),
         ring: hex("#f2661e").alpha(0.5),
+        qr_surface: hex("#ffffff"),
     }
 }
 
@@ -302,6 +310,19 @@ mod tests {
                 assert!(layers.is_empty(), "a flat theme paints no elevation");
             }
         }
+    }
+
+    /// A QR code is read by a camera, not by a person: its plate stays white whatever the theme
+    /// is, in both appearances, and it is not the page's own background in dark mode.
+    #[test]
+    fn the_qr_plate_is_white_in_both_appearances() {
+        assert_eq!(tokens(false).qr_surface, hex("#ffffff"));
+        assert_eq!(tokens(true).qr_surface, hex("#ffffff"));
+        assert_ne!(
+            tokens(true).qr_surface,
+            tokens(true).background,
+            "a dark theme's page would paint black modules on near-black"
+        );
     }
 
     #[test]

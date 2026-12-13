@@ -21,6 +21,7 @@
 //! items only when one of those changed — and, for the same reason, the labels follow the catalog
 //! when the language is switched.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rune::login_item::{self, LoginItemStatus};
@@ -95,6 +96,9 @@ impl LoginItem {
 /// What a task thread reports back.
 enum Message {
     Login(Result<LoginItemStatus, String>),
+    /// A file a task wrote for the user (the share panel's QR PNG): the path it landed on, or why
+    /// it did not.
+    Saved(Result<PathBuf, String>),
 }
 
 /// The app's handle to everything outside the window.
@@ -118,6 +122,8 @@ pub struct System {
     /// many frames have been spent on it.
     tray_due: bool,
     frame_tries: u8,
+    /// The last file a task wrote, waiting for `take_saved`.
+    saved: Option<Result<PathBuf, String>>,
 }
 
 impl Default for System {
@@ -140,6 +146,7 @@ impl System {
             framed: false,
             tray_due: false,
             frame_tries: 0,
+            saved: None,
         }
     }
 
@@ -251,9 +258,35 @@ impl System {
         for message in answers {
             match message {
                 Message::Login(result) => self.finish_login(result),
+                Message::Saved(result) => self.saved = Some(result),
             }
         }
         had_answers
+    }
+
+    /// Writes `bytes` to `path` on a task thread: a file write is I/O, and the frame thread runs
+    /// one frame at a time and never blocks (`AGENTS.md`).
+    ///
+    /// The answer — the path, or the OS's own error — arrives through the inbox and is read by
+    /// [`System::take_saved`] on a later frame, exactly like the login item's.
+    pub fn write_file(&mut self, path: PathBuf, bytes: Vec<u8>) {
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker);
+        let spawned = rune::task::spawn("meshly-save-file", move || {
+            let result = std::fs::write(&path, &bytes)
+                .map(|()| path.clone())
+                .map_err(|error| format!("{}: {error}", path.display()));
+            report(&inbox, &waker, Message::Saved(result));
+        });
+        if let Err(error) = spawned {
+            self.saved = Some(Err(error.to_string()));
+        }
+    }
+
+    /// The last file write's answer, oldest first (there is at most one queued: the panel's save
+    /// button replaces its own notice).
+    pub fn take_saved(&mut self) -> Option<Result<PathBuf, String>> {
+        self.saved.take()
     }
 
     /// Queues an action as if the tray had picked it. A seam for tests and previews: the tray's

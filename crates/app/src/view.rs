@@ -27,8 +27,8 @@
 use std::time::Duration;
 
 use rune::{
-    Align, Color, Cx, El, FileDialogOptions, Icon, ScrollSpec, TextEdit, Tx, col, el, icon, row,
-    text,
+    Align, ClipboardImage, ClipboardOffer, Color, Cx, El, FileDialogOptions, Icon, ImageFilter,
+    ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{
@@ -47,8 +47,8 @@ use meshly_net::{EndpointError, Session, SignInPhase};
 
 use crate::i18n::{self, t, tf, tn};
 use crate::state::{
-    Candidate, ImportKind, LOG_CAPACITY, PairImage, PairState, RowSource, State, Tab,
-    WorkerUrlState, format_day, level_label,
+    Candidate, ImportKind, LOG_CAPACITY, PairImage, PairState, PublishKind, RowSource, SharePanel,
+    ShareUnavailable, State, Tab, WorkerUrlState, format_day, level_label,
 };
 
 /// How long a copied secret stays on the clipboard before Rune clears it.
@@ -978,6 +978,8 @@ fn expose_row(s: &State, index: usize, service: &meshly_store::ExposeService, k:
                 index,
                 name: &service.name,
                 uuid: service.uuid.as_deref(),
+                publish: State::publish_expose,
+                unpublish: State::unpublish_expose,
             },
             k,
         ));
@@ -987,19 +989,28 @@ fn expose_row(s: &State, index: usize, service: &meshly_store::ExposeService, k:
         // leaves the switch as the only control.
         lines.push(muted(t!("services.publish.expose.off"), k).key(format!("expose-{index}-off")));
     }
-    row_shell(
+    let row = row_shell(
         format!("expose-row-{index}"),
         service.name.clone(),
         lines,
         secret_controls(s, &reference, &format!("expose-{index}"), k),
+        share_actions(
+            s,
+            PublishKind::Expose,
+            index,
+            &service.name,
+            service.enabled,
+            k,
+        ),
         move |s: &mut State| s.remove_expose(index),
         k,
-    )
+    );
+    with_share_panel(row, s, PublishKind::Expose, &service.name, k)
 }
 
 fn static_row(s: &State, index: usize, row: &meshly_store::StaticFolder, k: &Kit) -> El {
     let reference = secret_reference(SecretScope::Static, "", &row.name);
-    row_shell(
+    let shell = row_shell(
         format!("static-row-{index}"),
         row.name.clone(),
         vec![
@@ -1022,14 +1033,18 @@ fn static_row(s: &State, index: usize, row: &meshly_store::StaticFolder, k: &Kit
                     index,
                     name: &row.name,
                     uuid: row.uuid.as_deref(),
+                    publish: State::publish_static,
+                    unpublish: State::unpublish_static,
                 },
                 k,
             ),
         ],
         secret_controls(s, &reference, &format!("static-{index}"), k),
+        share_actions(s, PublishKind::Static, index, &row.name, true, k),
         move |s: &mut State| s.remove_static(index),
         k,
-    )
+    );
+    with_share_panel(shell, s, PublishKind::Static, &row.name, k)
 }
 
 /// The uuid of a row with its characters hidden: the shape of the identifier, and nothing a
@@ -1043,46 +1058,21 @@ fn masked_uuid(uuid: &str) -> String {
 /// Which published table a public block belongs to.
 ///
 /// The three published kinds share one capability matrix (`AGENTS.md`), so a local TCP service and a
-/// static folder draw the *same* block — one widget tree, told apart only by the two handlers it
-/// calls and by the a11y key prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PublishKind {
-    Expose,
-    Static,
-}
-
-impl PublishKind {
-    /// The a11y key prefix: what a test (or `--tree`) selects a control by.
-    fn prefix(self) -> &'static str {
-        match self {
-            PublishKind::Expose => "expose",
-            PublishKind::Static => "static",
-        }
-    }
-
-    fn publish(self, s: &mut State, index: usize) {
-        match self {
-            PublishKind::Expose => s.publish_expose(index),
-            PublishKind::Static => s.publish_static(index),
-        }
-    }
-
-    fn unpublish(self, s: &mut State, index: usize) {
-        match self {
-            PublishKind::Expose => s.unpublish_expose(index),
-            PublishKind::Static => s.unpublish_static(index),
-        }
-    }
-}
-
-/// One published row as its public block sees it: the table it lives in, its index there (both
-/// handlers take one), the name the reveal state is keyed by — unique across the three kinds — and
-/// its identifier, if it has one.
+/// static folder draw the *same* block — one widget tree, told apart only by the two handlers the
+/// caller hands it and by the a11y key prefix.
 struct PublishRow<'a> {
+    /// The table the row lives in: its a11y key prefix, and which kind the panel names.
     kind: PublishKind,
+    /// The row's index in that table; both handlers take one.
     index: usize,
+    /// The name the reveal state is keyed by — unique across the three kinds.
     name: &'a str,
+    /// The public identifier, when the row has one.
     uuid: Option<&'a str>,
+    /// What "Publish publicly" does for this table.
+    publish: fn(&mut State, usize),
+    /// What "Stop publishing" does for it.
+    unpublish: fn(&mut State, usize),
 }
 
 /// One published row's public-publishing block: the identifier, its reveal and copy controls, what
@@ -1097,6 +1087,8 @@ fn public_block(s: &State, published: PublishRow<'_>, k: &Kit) -> El {
         index,
         name,
         uuid,
+        publish,
+        unpublish,
     } = published;
     let title = kind.prefix();
     let key = |suffix: &str| format!("{title}-{index}-{suffix}");
@@ -1143,7 +1135,7 @@ fn public_block(s: &State, published: PublishRow<'_>, k: &Kit) -> El {
                     Button::new(t!("services.public.publish"))
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| kind.publish(s, index))
+                        .on_press(move |s: &mut State| publish(s, index))
                         .build(k)
                         .key(key("publish")),
                 ),
@@ -1201,7 +1193,7 @@ fn public_block(s: &State, published: PublishRow<'_>, k: &Kit) -> El {
                 Button::new(t!("services.public.unpublish"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut State| kind.unpublish(s, index))
+                    .on_press(move |s: &mut State| unpublish(s, index))
                     .build(k)
                     .key(key("unpublish")),
             ),
@@ -1280,14 +1272,16 @@ fn ssh_row(s: &State, index: usize, row: &meshly_store::SshServer, k: &Kit) -> E
             k,
         ));
     }
-    row_shell(
+    let shell = row_shell(
         format!("ssh-row-{index}"),
         row.name.clone(),
         lines,
         secret_controls(s, &reference, &format!("ssh-{index}"), k),
+        share_actions(s, PublishKind::Ssh, index, &row.name, true, k),
         move |s: &mut State| s.remove_ssh(index),
         k,
-    )
+    );
+    with_share_panel(shell, s, PublishKind::Ssh, &row.name, k)
 }
 
 fn expose_form(s: &State, k: &Kit) -> El {
@@ -1499,6 +1493,7 @@ fn direct_body(s: &State, k: &Kit) -> El {
             row.service.clone(),
             lines,
             secret_controls(s, &reference, &format!("direct-{index}"), k),
+            Vec::new(),
             move |s: &mut State| s.remove_direct(index),
             k,
         ));
@@ -2103,30 +2098,35 @@ fn kind_label(kind: ServiceKind) -> &'static str {
     }
 }
 
-/// One row's shell: its name, its detail lines, its secret controls and a Remove button.
+/// One row's shell: its name, its detail lines, its secret controls, its own actions and a Remove
+/// button.
+///
+/// `actions` is what only some rows have — a published row's Share button — and it sits between the
+/// spacer and Remove, so the destructive control stays last and in the same place on every row.
 fn row_shell(
     key: String,
     name: String,
     lines: Vec<El>,
     controls: El,
+    actions: Vec<El>,
     remove: impl Fn(&mut State) + 'static,
     k: &Kit,
 ) -> El {
-    let mut children = vec![
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(text(name).font(k.ty.ui_medium).color(k.c.text_base))
-            .child(el().grow(1.0).a11y_hidden())
-            .child(
-                Button::new(t!("services.remove"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(remove)
-                    .build(k),
-            ),
-    ];
+    let mut header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(text(name).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(el().grow(1.0).a11y_hidden())
+        .children(actions);
+    header = header.child(
+        Button::new(t!("services.remove"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(remove)
+            .build(k),
+    );
+    let mut children = vec![header];
     children.extend(lines);
     children.push(controls);
     col()
@@ -2194,6 +2194,243 @@ fn secret_controls(s: &State, reference: &str, key: &str, k: &Kit) -> El {
                 .build(k)
                 .key(copy_key),
         )
+}
+
+/// A published row's Share button: what opens (and closes) the panel right below it.
+fn share_actions(
+    s: &State,
+    kind: PublishKind,
+    index: usize,
+    name: &str,
+    enabled: bool,
+    k: &Kit,
+) -> Vec<El> {
+    // A row that is not published has nothing to share: a code for it would name a service the
+    // server does not know. Its switch is the only control it needs.
+    if !enabled {
+        return Vec::new();
+    }
+    let open = s
+        .share
+        .as_ref()
+        .is_some_and(|panel| panel.kind == kind && panel.service == name);
+    let service = name.to_owned();
+    vec![
+        Button::new(if open {
+            t!("services.share.hide")
+        } else {
+            t!("services.share.button")
+        })
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .icon(&icons::SHARE)
+        .on_press(move |s: &mut State| {
+            if open {
+                s.close_share();
+            } else {
+                s.open_share(kind, &service);
+            }
+        })
+        .build(k)
+        .key(format!("{}-{index}-share", kind.prefix())),
+    ]
+}
+
+/// The row, plus its share panel when the panel is open for it. The panel belongs to the row: a
+/// code names one service, and the row is where the user is looking.
+fn with_share_panel(row: El, s: &State, kind: PublishKind, name: &str, k: &Kit) -> El {
+    let Some(panel) = s
+        .share
+        .as_ref()
+        .filter(|panel| panel.kind == kind && panel.service == name)
+    else {
+        return row;
+    };
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(row)
+        .child(share_panel(panel, k))
+}
+
+/// One published service's share card: the code's QR, the credential it carries, and the ways to
+/// take it to another device (clipboard, CLI line, PNG).
+///
+/// Every way out of this card is a credential: the code is a way into the service, and the caption
+/// says so. Nothing here is drawn from a literal — the copy and save controls go through `Tx`
+/// (30-second clipboard clear for text), and the PNG write runs off the frame thread.
+fn share_panel(panel: &SharePanel, k: &Kit) -> El {
+    let mut body = vec![
+        text(tf!(
+            "services.share.title",
+            "service" => panel.service.clone()
+        ))
+        .font(meshly_theme::SECTION_TITLE)
+        .color(k.c.text_base),
+    ];
+
+    if let Some(reason) = &panel.unavailable {
+        body.push(
+            text(match reason {
+                ShareUnavailable::MissingServer => t!("services.share.missing_server").to_owned(),
+                ShareUnavailable::MissingGroup => t!("services.share.missing_group").to_owned(),
+                ShareUnavailable::Error(message) => {
+                    tf!("services.share.error", "message" => message.clone())
+                }
+            })
+            .key("share-unavailable")
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+        );
+        body.push(share_close(k));
+        return surface(body, k).key("share-panel");
+    }
+
+    let Some(ready) = &panel.ready else {
+        return surface(body, k).key("share-panel");
+    };
+
+    // Which group's credential the code carries. One group needs no control, only a sentence: the
+    // user should still know what is inside the code.
+    if panel.groups.len() > 1 {
+        let labels: Vec<&str> = panel.groups.iter().map(String::as_str).collect();
+        body.push(
+            SegmentedControl::new(&labels, Some(panel.selected))
+                .label(t!("services.share.group.label"))
+                .width(Some(260.0))
+                .on_pick(|s: &mut State, index: usize, _: &mut Tx| s.select_share_group(index))
+                .build(k)
+                .key("share-group"),
+        );
+    } else if let Some(only) = panel.groups.first() {
+        body.push(
+            muted(
+                &tf!("services.share.group.only", "group" => only.clone()),
+                k,
+            )
+            .key("share-group-only"),
+        );
+    }
+
+    // The QR sits on its own white plate whatever the theme: the modules are drawn black on white,
+    // and a camera reads contrast, not taste.
+    body.push(
+        col()
+            .key("share-qr-frame")
+            .padding(12.0)
+            .fill(tokens(k.dark).qr_surface)
+            .radius(k.radius.sm)
+            .child(
+                el().key("share-qr")
+                    // Half the rendered pixel size: the engine renders at an even module
+                    // scale, so this is an exact 2:1 at 1× and 1:1 at 2× (`share::MIN_SIDE`).
+                    .size(
+                        ready.bundle.qr_width as f32 / 2.0,
+                        ready.bundle.qr_height as f32 / 2.0,
+                    )
+                    .pixels(&ready.pixels)
+                    .image_filter(ImageFilter::Nearest)
+                    .role("image")
+                    .label(tf!(
+                        "services.share.qr.label",
+                        "service" => panel.service.clone()
+                    )),
+            ),
+    );
+
+    body.push(
+        text(t!("services.share.caption"))
+            .key("share-caption")
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+    );
+
+    let code = ready.bundle.code.clone();
+    let command = ready.bundle.cli_command.clone();
+    let png = ready.bundle.qr_png.clone();
+    let file_name = format!("{}-invite.png", panel.service);
+    let mut actions = vec![
+        Button::new(t!("services.share.copy_code"))
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                tx.copy_secret(code.clone(), SECRET_CLIPBOARD_TTL);
+            })
+            .build(k)
+            .key("share-copy-code"),
+        Button::new(t!("services.share.copy_cli"))
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                tx.copy_secret(command.clone(), SECRET_CLIPBOARD_TTL);
+            })
+            .build(k)
+            .key("share-copy-cli"),
+        Button::new(t!("services.share.copy_image"))
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                if let Some(image) = ClipboardImage::from_png(png.clone()) {
+                    tx.copy_formats(ClipboardOffer::new().image(&image));
+                }
+            })
+            .build(k)
+            .key("share-copy-image"),
+        Button::new(t!("services.share.save"))
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                tx.save_file(
+                    FileDialogOptions {
+                        title: t!("services.share.save_title").to_owned(),
+                        file_name: Some(file_name.clone()),
+                        ..FileDialogOptions::default()
+                    },
+                    |s: &mut State, answer, _| {
+                        // The dialog only chose the place; the write is a task, and its answer
+                        // comes back through `poll` as the card's own line.
+                        match answer {
+                            Ok(Some(path)) => s.save_share_png(path),
+                            Ok(None) => {}
+                            Err(error) => {
+                                s.apply_share_saved(Err(error.to_string()));
+                            }
+                        }
+                    },
+                );
+            })
+            .build(k)
+            .key("share-save"),
+    ];
+    actions.push(share_close(k));
+    body.push(row().w_full().gap(8.0).wrap().center_y().children(actions));
+
+    if let Some(notice) = &panel.save_notice {
+        body.push(
+            text(notice.clone())
+                .key("share-save-notice")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+
+    surface(body, k).key("share-panel")
+}
+
+/// The card's Close button: the same handler however the panel is doing.
+fn share_close(k: &Kit) -> El {
+    Button::new(t!("label.close"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| s.close_share())
+        .build(k)
+        .key("share-close")
 }
 
 fn muted(body: &str, k: &Kit) -> El {
