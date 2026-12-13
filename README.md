@@ -235,6 +235,7 @@ A live consumer row also reports `N streams`: the one live figure `meshly-core` 
 counter in the engine, so there is no fabricated one here.
 
 Status of every feature the Tauri client has: [`docs/parity-checklist.md`](docs/parity-checklist.md).
+What is left on the usability side, and in what order: [`docs/usability-roadmap.md`](docs/usability-roadmap.md).
 
 ## Packaging
 
@@ -306,11 +307,22 @@ cargo run -- --scene light --theme light      # light appearance
 cargo run -- --list-scenes                    # every named scene
 ```
 
-Named scenes: `overview`, `services`, `services-preview`, `devices`, `preferences`, `light`, `dark`,
-`en`, `zh`. `services-preview` seeds the Services rows **in memory only** (no file write, no
-engine thread, no secret leaves the process) so a reviewer can look at a populated page.
-(`en`/`zh` matter on a machine whose language is the other one: the app follows the OS on first
-launch.)
+Named scenes: `overview`, `services`, `services-preview`, `share-preview`, `devices`,
+`devices-account`, `devices-preview`, `preferences`, `preferences-waiting`, `preferences-log`,
+`preferences-update`, `light`, `dark`, `en`, `zh`. (`en`/`zh` matter on a machine whose language is
+the other one: the app follows the OS on first launch.)
+
+The `-preview` scenes seed their rows **in memory only** — no file write, no engine thread, no
+network, no secret leaves the process — so a reviewer can look at a populated page without the app
+touching their own settings:
+
+- `services-preview` — every Services form filled in, one published endpoint, a live SSH row and a
+  live HTTP row (so Open and its `ssh` counterpart are both in the picture), and the share panel.
+- `share-preview` — one published endpoint with its share panel open and ready: the invite code, the
+  QR at the size it really draws, and every way to take it to another device.
+- `devices-account` — the Devices page signed in, with the account's devices and one cloud service.
+- `devices-preview` — the Devices page with the removal confirmation open on **this** machine, which
+  is the row that earns the extra "unbinds this host" sentence.
 
 The `overview` scene starts the engine and waits for its identity, so a snapshot of it shows this
 machine's real NodeID instead of "not connected yet"; every other scene leaves the engine stopped.
@@ -368,7 +380,8 @@ crates/
   net/                 meshly-web client: reqwest + cookie jar, browser handoff (M4: real)
   store/               local persistence + keychain secrets                 (M2: real)
 docs/ARCHITECTURE.md   crate layout, state model, threading
-docs/parity-checklist.md
+docs/parity-checklist.md   what is real, row by row
+docs/usability-roadmap.md  what is not built yet, in priority order
 ```
 
 ## Not in this repo

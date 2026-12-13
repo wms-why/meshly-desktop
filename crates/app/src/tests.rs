@@ -432,10 +432,75 @@ fn every_named_scene_builds_its_page() {
             rt.find(rt.state.tab.page_key()).is_some(),
             "scene {name:?} renders its tab's page"
         );
+        let tree = nodes(&mut rt);
         assert!(
-            !nodes(&mut rt).is_empty(),
+            !tree.is_empty(),
             "scene {name:?} produces an accessibility tree"
         );
+        // A scene exists to be looked at, so the tree must contain the piece it was added for: a
+        // snapshot that lost its subject is worse than no snapshot at all. `share-preview` and
+        // `devices-preview` are the two whose whole point is one widget, so they are checked here
+        // rather than only in a per-feature test.
+        let keyed = |key: &str| tree.iter().any(|node| node.key.as_deref() == Some(key));
+        let prefixed = |prefix: &str| {
+            tree.iter().any(|node| {
+                node.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with(prefix))
+            })
+        };
+        // The one key a row prefixes with its own identity: `static-0-public-url-open` and
+        // `expose-0-public-url-open` are the same control on two kinds of row.
+        let suffixed = |suffix: &str| {
+            tree.iter()
+                .any(|node| node.key.as_deref().is_some_and(|key| key.ends_with(suffix)))
+        };
+        match *name {
+            "services-preview" => {
+                assert!(
+                    suffixed("public-url-open"),
+                    "the published URL offers Open: {:?}",
+                    labels(&tree)
+                );
+                assert!(
+                    prefixed("consume-open-"),
+                    "a live tcp row offers Open: {:?}",
+                    labels(&tree)
+                );
+                assert!(
+                    prefixed("consume-copy-ssh-"),
+                    "and a live ssh row offers its command"
+                );
+            }
+            "share-preview" => {
+                for key in [
+                    "share-panel",
+                    "share-qr",
+                    "share-copy-code",
+                    "share-copy-cli",
+                    "share-copy-image",
+                    "share-save",
+                ] {
+                    assert!(keyed(key), "scene {name:?} lost {key}");
+                }
+                // The panel is ready, not unavailable: a preview of the "join a group first"
+                // sentence would not show the QR at all.
+                assert!(
+                    !keyed("share-unavailable"),
+                    "the panel has every input it needs"
+                );
+            }
+            "devices-preview" => {
+                for key in ["devices-list", "device-0-rename", "device-0-delete"] {
+                    assert!(keyed(key), "scene {name:?} lost {key}");
+                }
+                // The confirmation is open on this machine, which is the row that earns the extra
+                // sentence: it is the state a reviewer needs to read.
+                assert!(keyed("device-0-delete-confirm-bar"));
+                assert!(keyed("device-0-delete-this-host"));
+            }
+            _ => {}
+        }
         // A scene that switched the language must not leave the next one asserting English.
         rt.update(|s, _| {
             if let Some(en) = i18n::index_of("en") {

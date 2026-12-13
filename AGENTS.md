@@ -3,7 +3,8 @@
 meshly's Rust-native desktop client. Rune UI, `meshly-core` in process, no WebView.
 Read [`README.md`](README.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before changing
 anything structural; [`docs/parity-checklist.md`](docs/parity-checklist.md) says what is real and
-what is still a stub.
+what is still a stub, and [`docs/usability-roadmap.md`](docs/usability-roadmap.md) is the ordered
+backlog of what is not built yet (a row leaves it when it ships, and lands in the checklist).
 
 ## Commands
 

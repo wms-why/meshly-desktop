@@ -3741,6 +3741,21 @@ fn services_preview(s: &mut State) {
             ..meshly_engine::ConsumerStatus::default()
         },
     );
+    // A live HTTP/tcp row next to the live SSH one: the two Open affordances a live row can carry
+    // are "open it in the browser" (tcp/static) and "copy the ssh command" (ssh), and a preview
+    // that only shows one of them hides half the row.
+    consumers.insert(
+        "web".to_owned(),
+        meshly_engine::ConsumerStatus {
+            phase: meshly_engine::ConsumerPhase::Live,
+            transport: Some(meshly_engine::Transport::Direct),
+            local_addr: Some("127.0.0.1:19090".to_owned()),
+            local_port: Some(19090),
+            kind: Some("tcp".to_owned()),
+            forwarded_streams: 1,
+            ..meshly_engine::ConsumerStatus::default()
+        },
+    );
     s.engine.apply(meshly_engine::EngineEvent::status(meshly_engine::EngineStatus {
             consumers,
             // A control plane resolved by discovery: the share panel needs a NodeID to name, and
@@ -3797,6 +3812,65 @@ fn services_preview(s: &mut State) {
     s.open_share(PublishKind::Expose, "console");
 }
 
+/// A **preview** scene for `--snap` / `--tree`: one published endpoint with its share panel open and
+/// ready — the code, the QR on its own white plate, and every way to take the invite to another
+/// device.
+///
+/// The panel has three inputs (a resolved control-plane NodeID, a group credential, the row's
+/// secret) and the scene seeds exactly those, in memory: no engine thread, no network, nothing
+/// written to the document. `services-preview` is the busy page; this is the focused one, so a
+/// reviewer reading a snapshot sees the QR at the size it really draws.
+fn share_preview(s: &mut State) {
+    s.tab = Tab::Services;
+    let node = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    // The published row itself: `enabled` (only an enabled row reaches the engine), the secret the
+    // invite carries, and the uuid its URL is built from.
+    s.secrets.insert(
+        secret_reference(SecretScope::Expose, "", "console"),
+        "0123456789abcdef".to_owned(),
+    );
+    s.store.expose.push(ExposeService {
+        name: "console".to_owned(),
+        local_addr: "127.0.0.1:8080".to_owned(),
+        enabled: true,
+        uuid: Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".to_owned()),
+    });
+    // The credential the code will carry: one joined group, with its password in the keychain seam.
+    s.secrets.insert(
+        secret_reference(SecretScope::Group, "", "homelab"),
+        "correct horse battery staple".to_owned(),
+    );
+    s.store.groups.push(StoredGroup {
+        name: "homelab".to_owned(),
+        kind: GroupSecretKind::Password,
+    });
+    // What the engine resolved for this install: the server's own NodeID and the published URL,
+    // both read off the status and never assembled here.
+    s.engine.apply(meshly_engine::EngineEvent::status(
+        meshly_engine::EngineStatus {
+            connection: meshly_engine::ConnectionStatus {
+                mode: "official".to_owned(),
+                source: "live".to_owned(),
+                trust: "tofu_first_use".to_owned(),
+                url: Some("https://meshly.example".to_owned()),
+                node_id: Some(node.to_owned()),
+            },
+            publishers: std::collections::BTreeMap::from([(
+                "console".to_owned(),
+                meshly_engine::PublisherRow {
+                    phase: meshly_engine::PublisherPhase::Published,
+                    public_url: Some(
+                        "https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example".to_owned(),
+                    ),
+                    last_error: None,
+                },
+            )]),
+            ..meshly_engine::EngineStatus::default()
+        },
+    ));
+    s.open_share(PublishKind::Expose, "console");
+}
+
 fn devices(s: &mut State) {
     s.tab = Tab::Devices;
 }
@@ -3842,6 +3916,50 @@ fn account_preview(s: &mut State) {
     s.sync_net();
     s.start_engine();
     s.engine.wait_settled(ENGINE_SETTLE);
+}
+
+/// A **preview** scene for `--snap` / `--tree`: the Devices page as a signed-in account with two
+/// devices sees it, and the removal confirmation open on the machine this app is running on.
+///
+/// One row is this host — same NodeID as the running engine's identity — so the confirmation carries
+/// the extra sentence that only this machine earns; the other is a remote host with the ordinary
+/// wording. The row buttons (Rename, Remove) are on both. Nothing is written and no request is made:
+/// the account arrives as the events the net thread would deliver.
+fn devices_preview(s: &mut State) {
+    s.tab = Tab::Devices;
+    let node = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    // The engine's own identity, applied as the one event a running engine reports: it is what
+    // makes `is_current_host_device` true for the first row and false for the second.
+    s.engine
+        .apply(meshly_engine::EngineEvent::Phase(Phase::Running {
+            node_id: meshly_engine::NodeId::new(node),
+        }));
+    s.net.inject(meshly_net::Event::Session(Session::SignedIn(
+        meshly_net::Account {
+            name: "Ada Lovelace".to_owned(),
+            email: "ada@meshly.example".to_owned(),
+        },
+    )));
+    s.net.inject(meshly_net::Event::Devices(vec![
+        Device {
+            id: "dev-this-mac".to_owned(),
+            name: "this-mac".to_owned(),
+            node_id: node.to_owned(),
+            created_at: 1_764_547_200_000,
+            last_seen_at: Some(1_765_000_000_000),
+        },
+        Device {
+            id: "dev-home".to_owned(),
+            name: "home-server".to_owned(),
+            node_id: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned(),
+            created_at: 1_765_000_000_000,
+            last_seen_at: None,
+        },
+    ]));
+    s.sync_net();
+    // Opened after the sync: a confirmation whose row left the list would be closed by the next
+    // reconcile, and the preview would show nothing.
+    s.request_delete_device("dev-this-mac");
 }
 
 /// The handoff mid-flight: the login URL, the buttons that move it along, and nothing else that
@@ -3946,8 +4064,10 @@ pub static SCENES: &[(&str, fn(&mut State))] = &[
     ("overview", overview),
     ("services", services),
     ("services-preview", services_preview),
+    ("share-preview", share_preview),
     ("devices", devices),
     ("devices-account", account_preview),
+    ("devices-preview", devices_preview),
     ("preferences", preferences),
     ("preferences-waiting", account_waiting),
     ("preferences-log", preferences_log),
