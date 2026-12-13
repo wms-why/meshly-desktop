@@ -436,7 +436,7 @@ impl SelfHostedSettings {
 /// It replaces the old `worker-url` key and `control-plane` table, which were two halves of the
 /// same decision and could contradict each other. The overrides are for a build that has to point
 /// somewhere else (staging, a mirror) while staying in official mode; they are not a third mode.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionSettings {
     #[serde(default)]
@@ -449,6 +449,27 @@ pub struct ConnectionSettings {
     pub server_url_override: Option<String>,
     #[serde(default)]
     pub self_hosted: SelfHostedSettings,
+    /// Whether launching the app starts the engine by itself.
+    ///
+    /// Written `autoStart`, and `true` when the key is absent: a document from before this switch
+    /// existed describes an install whose engine was started by hand every launch, and the whole
+    /// point of the default is that it stops being a step the user has to remember.
+    #[serde(default = "yes")]
+    pub auto_start: bool,
+}
+
+// Hand-written rather than derived: `bool::default()` is `false`, and every install that has a
+// control plane wants the engine up at launch.
+impl Default for ConnectionSettings {
+    fn default() -> Self {
+        ConnectionSettings {
+            mode: ConnectionMode::default(),
+            web_url_override: None,
+            server_url_override: None,
+            self_hosted: SelfHostedSettings::default(),
+            auto_start: true,
+        }
+    }
 }
 
 impl ConnectionSettings {
@@ -899,6 +920,12 @@ pub enum StoreEvent {
         reference: String,
         secret: Option<String>,
     },
+    /// Every secret one [`StoreIo::read_secrets`] asked for has been answered.
+    ///
+    /// A batch, not a count: it is the app's signal that the keychain has handed over everything a
+    /// launch needs (the service secrets, the group credentials, the entitlement token, the session
+    /// cookie), so an auto-start cannot race the reads it depends on.
+    SecretsReady,
     /// A file or keychain call failed; the message is the platform's own.
     Failed(String),
 }
@@ -1052,6 +1079,9 @@ impl Worker {
                     };
                     self.emit(StoreEvent::Secret { reference, secret });
                 }
+                // After every answer, even an empty batch: a caller that waits for the batch wants
+                // "the reads are done", not "the reads happened to be non-empty".
+                self.emit(StoreEvent::SecretsReady);
             }
             Job::WriteSecret { reference, secret } => {
                 if let Err(error) = self.secrets.write(&reference, &secret) {
@@ -1186,16 +1216,17 @@ mod tests {
         let path = dir.join("settings.json");
         let store = Store {
             connection: ConnectionSettings {
-            mode: ConnectionMode::SelfHosted,
-            web_url_override: Some("https://staging.meshly.example".into()),
-            server_url_override: Some("https://control.staging.meshly.example".into()),
-            self_hosted: SelfHostedSettings {
-                url: Some("https://mesh.mycorp.com".into()),
-                node_id: Some(SERVER_NODE.into()),
-                addrs: vec!["203.0.113.7:11204".into()],
-                relay_url: Some("https://relay.mycorp.com".into()),
-                label: Some("Company Homelab".into()),
-            },
+                auto_start: true,
+                mode: ConnectionMode::SelfHosted,
+                web_url_override: Some("https://staging.meshly.example".into()),
+                server_url_override: Some("https://control.staging.meshly.example".into()),
+                self_hosted: SelfHostedSettings {
+                    url: Some("https://mesh.mycorp.com".into()),
+                    node_id: Some(SERVER_NODE.into()),
+                    addrs: vec!["203.0.113.7:11204".into()],
+                    relay_url: Some("https://relay.mycorp.com".into()),
+                    label: Some("Company Homelab".into()),
+                },
             },
             ..Store::default()
         };
@@ -1213,6 +1244,108 @@ mod tests {
             loaded.connection.self_hosted.node_id.as_deref(),
             Some(SERVER_NODE)
         );
+    }
+
+    /// A launch that starts the engine is the default, and it stays the default for every document
+    /// written before the switch existed: `bool::default()` is `false`, which is why the field is
+    /// spelled out rather than derived.
+    #[test]
+    fn auto_start_defaults_to_on_and_survives_an_old_document() {
+        assert!(ConnectionSettings::default().auto_start);
+        assert!(Store::default().connection.auto_start);
+
+        // A document from before `autoStart` existed — the whole `connection` block is absent.
+        let path = temp_dir("auto-start-old").join("settings.json");
+        std::fs::write(&path, r#"{"theme":"dark"}"#).expect("write");
+        let (store, _) = Store::load_from(&path).expect("load");
+        assert!(
+            store.connection.auto_start,
+            "an existing install keeps starting its engine"
+        );
+
+        // And one that carries a connection block without the key.
+        std::fs::write(
+            &path,
+            r#"{"connection":{"mode":"self_hosted","selfHosted":{"url":"https://mesh.example.com"}}}"#,
+        )
+        .expect("write");
+        let (store, _) = Store::load_from(&path).expect("load");
+        assert_eq!(store.connection.mode, ConnectionMode::SelfHosted);
+        assert!(store.connection.auto_start);
+    }
+
+    #[test]
+    fn turning_auto_start_off_is_written_and_read_back() {
+        let path = temp_dir("auto-start-off").join("settings.json");
+        let store = Store {
+            connection: ConnectionSettings {
+                auto_start: false,
+                ..ConnectionSettings::default()
+            },
+            ..Store::default()
+        };
+        store.save_to(&path).expect("save");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("\"autoStart\": false"), "{text}");
+
+        let (back, _) = Store::load_from(&path).expect("load");
+        assert!(!back.connection.auto_start);
+    }
+
+    /// The batch signal a launch waits for: every answer first, then one "that was all of them".
+    #[test]
+    fn reading_secrets_ends_with_one_ready_event() {
+        let path = temp_dir("secrets-ready").join("settings.json");
+        let secrets = Arc::new(MemorySecrets::new());
+        secrets.write("expose/web", "abc").expect("write");
+        let mut io = StoreIo::new(path, Arc::clone(&secrets) as Arc<dyn SecretStore>);
+
+        io.read_secrets(vec![
+            "expose/web".to_owned(),
+            "session/meshly-link".to_owned(),
+        ]);
+        let events = drain_until(&mut io, |events| events.contains(&StoreEvent::SecretsReady));
+        assert_eq!(
+            events,
+            vec![
+                StoreEvent::Secret {
+                    reference: "expose/web".to_owned(),
+                    secret: Some("abc".to_owned()),
+                },
+                StoreEvent::Secret {
+                    reference: "session/meshly-link".to_owned(),
+                    secret: None,
+                },
+                StoreEvent::SecretsReady,
+            ],
+            "the answers, in the order asked, then the batch"
+        );
+
+        // An empty request still reports the batch: "nothing to read" is also "the reads are done",
+        // which is what an install with no secrets at all needs to hear before it launches.
+        io.read_secrets(Vec::new());
+        let events = drain_until(&mut io, |events| events.contains(&StoreEvent::SecretsReady));
+        assert_eq!(events, vec![StoreEvent::SecretsReady]);
+    }
+
+    /// Polls `io` the way the app does until `ready` holds over everything drained so far.
+    fn drain_until(
+        io: &mut StoreIo,
+        mut ready: impl FnMut(&[StoreEvent]) -> bool,
+    ) -> Vec<StoreEvent> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut all = Vec::new();
+        loop {
+            all.extend(io.poll());
+            if ready(&all) {
+                return all;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the store worker"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     #[test]

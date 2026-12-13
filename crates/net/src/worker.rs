@@ -332,27 +332,55 @@ impl Worker {
         let outcome =
             match self.block_on(async move { api::mint_token(&http, &endpoint, &node_id).await }) {
                 Ok(outcome) => outcome,
+                // The runtime itself would not come up. Not a session problem unless it says so.
+                Err(ApiError::Unauthorized) => {
+                    self.session_expired();
+                    return;
+                }
                 Err(error) => {
-                    if error == ApiError::Unauthorized {
-                        self.shared.emit(Event::Session(Session::SignedOut));
-                    }
-                    self.shared.emit(Event::Entitlement(None));
-                    self.shared.emit(Event::Failed(error));
+                    self.mint_failed(error);
                     return;
                 }
             };
         match outcome {
             Ok(Some(entitlement)) => self.shared.emit(Event::Entitlement(Some(entitlement))),
-            // 503: no signing key on this deployment. Not a banner-worthy failure.
+            // 503: no signing key on this deployment. No token can be minted, so there is nothing to
+            // keep — and the app treats the answer as a settled attempt (the retry cooldown starts).
             Ok(None) => self.shared.emit(Event::Entitlement(None)),
-            Err(error) => {
-                if error == ApiError::Unauthorized {
-                    self.shared.emit(Event::Session(Session::SignedOut));
-                }
-                self.shared.emit(Event::Entitlement(None));
-                self.shared.emit(Event::Failed(error));
-            }
+            // A 401 on a call that needs the session is not a transient error: the cookie is gone
+            // and everything it stood for goes with it.
+            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(error) => self.mint_failed(error),
         }
+    }
+
+    /// A mint that failed for a reason that is not the session's fault: a 500, a transport error, a
+    /// runtime that would not start.
+    ///
+    /// The token already held stays: it is the one the engine is running with, and a renewal that
+    /// could not be delivered (a laptop that woke before the Wi-Fi did) must not turn a working
+    /// token into no token. The attempt still settles, so the app's retry cooldown starts instead
+    /// of it asking again on the next frame.
+    fn mint_failed(&mut self, error: ApiError) {
+        self.shared.emit(Event::MintSettled);
+        self.shared.emit(Event::Failed(error));
+    }
+
+    /// The session behind the cookie is over (a 401 where it was needed).
+    ///
+    /// Everything the session stood for is dropped in one batch — the jar, the persisted cookie, the
+    /// session, the entitlement, the cloud rows and the devices — and the last word is
+    /// [`Event::SessionExpired`] rather than a generic failure: a banner saying "the server did not
+    /// answer" would be wrong about what happened and about what to do next.
+    fn session_expired(&mut self) {
+        self.forget_jar();
+        self.shared.emit_cookie(None);
+        self.shared.emit(Event::Session(Session::SignedOut));
+        self.shared.emit(Event::Entitlement(None));
+        self.shared.emit(Event::Services(Vec::new()));
+        self.shared.emit(Event::Devices(Vec::new()));
+        self.shared.emit(Event::Groups(Vec::new()));
+        self.shared.emit(Event::SessionExpired);
     }
 
     // --- Plumbing -----------------------------------------------------------------------------

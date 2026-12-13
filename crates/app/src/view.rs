@@ -355,6 +355,9 @@ fn overview(s: &State, k: &Kit) -> El {
     }
     sections.push(identity);
     sections.push(groups_card(s, k));
+    if let Some(banner) = session_expired_banner(s, k) {
+        sections.push(banner);
+    }
     sections.push(capabilities_card(s, k));
     sections.push(
         row()
@@ -552,6 +555,18 @@ fn capabilities_card(s: &State, k: &Kit) -> El {
                     .key("capability-warning")
                     .font(k.ty.caption())
                     .color(k.c.warning.fg)
+                    .wrap()
+                    .w_full(),
+            );
+        }
+        // A silent renewal that is on the wire is the calm case: say it is being refreshed rather
+        // than asking for a sign-in the app is already trying to avoid.
+        if s.entitlement_refreshing() && !s.net.session_expired() {
+            body.push(
+                text(t!("overview.capabilities.refreshing"))
+                    .key("capability-refreshing")
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted)
                     .wrap()
                     .w_full(),
             );
@@ -2470,6 +2485,9 @@ fn devices(s: &State, k: &Kit) -> El {
         body.push(device_list(s, k));
         body.push(cloud_groups(s, k));
     } else {
+        if let Some(banner) = session_expired_banner(s, k) {
+            body.push(banner);
+        }
         body.push(
             surface(
                 std::iter::once(
@@ -2499,6 +2517,45 @@ fn devices(s: &State, k: &Kit) -> El {
         );
     }
     page(Tab::Devices, body)
+}
+
+/// The inline "your session expired" banner: Overview and Devices both draw it, and neither opens
+/// a browser or stops a tunnel to say it.
+///
+/// An expired cookie is not an error the user can debug — it is a fact about the server — so the
+/// banner offers the one action that helps (a fresh sign-in) and nothing else. `None` when there is
+/// nothing to say: a healthy session, a self-hosted install (no account exists there), or a
+/// sign-in that is already on its way.
+fn session_expired_banner(s: &State, k: &Kit) -> Option<El> {
+    if !s.net.session_expired() || !s.store.connection.uses_cloud() {
+        return None;
+    }
+    Some(
+        surface(
+            vec![
+                text(t!("session.expired.title"))
+                    .key("session-expired-title")
+                    .font(meshly_theme::SECTION_TITLE)
+                    .color(k.c.text_base),
+                text(t!("session.expired.body"))
+                    .key("session-expired-body")
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+                row().w_full().gap(8.0).center_y().child(
+                    Button::new(t!("session.expired.sign_in"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.start_sign_in())
+                        .build(k)
+                        .key("session-expired-sign-in"),
+                ),
+            ],
+            k,
+        )
+        .key("session-expired-banner"),
+    )
 }
 
 /// The session line and, while a handoff is in flight, its URL and controls. One implementation for
@@ -2930,21 +2987,49 @@ fn preferences(s: &State, k: &Kit) -> El {
         );
     }
 
-    let system = surface(
-        vec![
-            text(t!("system.title"))
-                .font(meshly_theme::SECTION_TITLE)
-                .color(k.c.text_base),
-            setting_row(
-                t!("system.login.label"),
-                &s.system.login.summary(),
-                login_controls,
-                k,
-            ),
-        ],
-        k,
-    )
-    .key("preferences-system");
+    let auto_start_switch = Switch::new(s.auto_start_enabled())
+        .label(t!("preferences.auto_start.label"))
+        .hide_label()
+        .on_toggle(|s: &mut State| {
+            let on = !s.auto_start_enabled();
+            s.set_auto_start(on);
+        })
+        .build(k)
+        .key("prefs-auto-start");
+
+    let mut startup = vec![
+        text(t!("system.title"))
+            .font(meshly_theme::SECTION_TITLE)
+            .color(k.c.text_base),
+        setting_row(
+            t!("system.login.label"),
+            &s.system.login.summary(),
+            login_controls,
+            k,
+        ),
+        setting_row(
+            t!("preferences.auto_start.label"),
+            t!("preferences.auto_start.help"),
+            auto_start_switch,
+            k,
+        ),
+    ];
+    // Switched on, self-hosted, and nothing to dial yet: say when it will happen rather than
+    // leaving the switch looking broken.
+    if s.auto_start_enabled()
+        && !s.store.connection.uses_cloud()
+        && s.store.connection.self_hosted.is_empty()
+    {
+        startup.push(
+            text(t!("preferences.auto_start.self_hosted"))
+                .key("auto-start-self-hosted")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+    let system = surface(startup, k).key("preferences-system");
 
     let account = surface(
         std::iter::once(

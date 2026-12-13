@@ -363,6 +363,123 @@ fn minting_a_token_uses_the_node_id_and_is_cleared_by_sign_out() {
     );
 }
 
+/// A minted token settles the attempt: the counter the app watches moves, and nothing about the
+/// session changed.
+#[test]
+fn a_minted_token_settles_the_attempt() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    let before = client.mint_settled();
+    client.mint_token(NODE_ID);
+    wait_for(
+        &mut client,
+        |client| client.mint_settled() > before,
+        "the mint to settle",
+    );
+    assert!(client.entitlement().is_some());
+    assert!(!client.session_expired());
+    assert!(client.error().is_none());
+}
+
+/// A deployment with no signing key answers 503 and mints nothing — which is still a settled
+/// attempt (the app starts its retry cooldown), and still not a banner.
+#[test]
+fn an_unconfigured_signing_key_settles_without_a_token_or_a_banner() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    let before = client.mint_settled();
+    client.mint_token("unsigned");
+    wait_for(
+        &mut client,
+        |client| client.mint_settled() > before,
+        "the empty mint to settle",
+    );
+    assert!(client.entitlement().is_none());
+    assert!(client.error().is_none());
+    assert!(!client.session_expired());
+}
+
+/// A renewal that fails in transit leaves the token in hand alone: the engine keeps running with
+/// it, nothing tells the app to wipe it, and the attempt still settles so the retry can back off.
+#[test]
+fn a_transient_mint_failure_keeps_the_token_it_had() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    client.mint_token(NODE_ID);
+    wait_for(
+        &mut client,
+        |client| client.entitlement().is_some(),
+        "the first token",
+    );
+    let held = client.entitlement().expect("the token").token.clone();
+    // The app takes the token to persist it; a later failure must not queue another write.
+    assert_eq!(client.take_entitlement_update(), Some(Some(held.clone())));
+    let before = client.mint_settled();
+
+    client.mint_token("boom");
+    wait_for(
+        &mut client,
+        |client| client.mint_settled() > before,
+        "the failed renewal to settle",
+    );
+    assert_eq!(
+        client.entitlement().map(|row| row.token.as_str()),
+        Some(held.as_str()),
+        "a 500 does not take a working token away"
+    );
+    assert_eq!(
+        client.take_entitlement_update(),
+        None,
+        "and nothing is queued to wipe it from the keychain"
+    );
+    assert!(
+        client.error().is_some(),
+        "the failure is still reported, so the account card can say so"
+    );
+    assert!(!client.session_expired());
+}
+
+/// A 401 on a mint is not a transient failure: the session is over, everything it stood for is
+/// dropped in one batch, and the event says what happened instead of a generic banner.
+#[test]
+fn an_expired_session_on_mint_clears_everything_and_says_so() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    assert!(!client.session_expired());
+    assert!(!client.services().is_empty(), "the session had rows");
+
+    let before = client.mint_settled();
+    client.mint_token("expired");
+    wait_for(
+        &mut client,
+        |client| client.session_expired(),
+        "the expired session",
+    );
+    assert!(client.mint_settled() > before, "and the attempt settled");
+
+    // The cookie is forgotten (the app erases it from the keychain), and nothing the session
+    // carried is left behind.
+    assert_eq!(take_cookie_event(&mut client), Some(None));
+    assert!(!client.session().signed_in());
+    assert!(client.entitlement().is_none());
+    assert!(client.services().is_empty());
+    assert!(client.devices().is_empty());
+    assert!(client.groups().is_empty());
+    assert!(
+        client.error().is_none(),
+        "an expired session is its own event, not an error banner"
+    );
+
+    // A new sign-in is the cure.
+    client.sign_in();
+    wait_for(
+        &mut client,
+        |client| client.session().signed_in(),
+        "a fresh session",
+    );
+    assert!(!client.session_expired());
+}
+
 /// A client that has really signed in through the fake: the handoff, the exchange, the probe and
 /// both lists.
 fn signed_in_client(fake: &Fake, token: &'static str) -> Client {
@@ -692,6 +809,20 @@ fn route(
                     503,
                     Vec::new(),
                     r#"{"error":"token_signing_unconfigured"}"#.to_owned(),
+                )
+            } else if json_field(body, "nodeId").as_deref() == Some("boom") {
+                // A deployment having a bad day: the session is fine, the mint is not.
+                (
+                    500,
+                    Vec::new(),
+                    r#"{"message":"internal error"}"#.to_owned(),
+                )
+            } else if json_field(body, "nodeId").as_deref() == Some("expired") {
+                // The cookie the client still holds is one the server has already revoked.
+                (
+                    401,
+                    Vec::new(),
+                    r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),
                 )
             } else {
                 (

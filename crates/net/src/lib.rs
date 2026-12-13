@@ -356,6 +356,16 @@ pub enum Event {
     Registered(String),
     /// The handoff changed phase.
     SignIn(SignInPhase),
+    /// The session behind the cookie is gone: a call that needs it answered 401. Everything that
+    /// came with the session has been cleared in the same batch, and this is the one line the shell
+    /// needs to offer "sign in again" — never a generic failure banner.
+    SessionExpired,
+    /// A mint attempt ended without a token or an expired session: a 500, a transport failure, a
+    /// runtime that would not come up.
+    ///
+    /// Its own event because [`Event::Failed`] is shared with every other call — a failed refresh
+    /// or registration must not be mistaken for "the mint I was waiting for is done".
+    MintSettled,
     /// A call failed. The next success clears it.
     Failed(ApiError),
 }
@@ -405,6 +415,14 @@ pub struct Client {
     cookie: Option<Option<String>>,
     /// The entitlement token that changed since the last call. `Some(None)` means "clear it".
     entitlement_update: Option<Option<String>>,
+    /// Whether the last call needing the session answered 401. Cleared by any new attempt to have
+    /// a session (a sign-in, a sign-out, official mode coming back on, a signed-in probe).
+    session_expired: bool,
+    /// How many mint attempts have settled. A `Command::MintToken` ends in exactly one of
+    /// `Entitlement`, `MintSettled` or `SessionExpired`, so a caller that recorded this number when
+    /// it asked can tell when its attempt is done — including the `Ok(None)` case, which emits no
+    /// token at all, and a transient failure, which emits no token either.
+    mint_settled: u64,
     link: Option<Link>,
     /// Whether this client may talk to the official deployment at all. `false` is self-hosted
     /// mode, where the whole point is that no request is ever sent.
@@ -445,6 +463,8 @@ impl Client {
             error: None,
             cookie: None,
             entitlement_update: None,
+            session_expired: false,
+            mint_settled: 0,
             link: None,
             enabled: true,
             opener: browser::Opener::default(),
@@ -473,6 +493,16 @@ impl Client {
 
     pub fn groups(&self) -> &[GroupRow] {
         &self.groups
+    }
+
+    /// Whether the session the cookie stands for is gone (401 on a call that needs it).
+    pub fn session_expired(&self) -> bool {
+        self.session_expired
+    }
+
+    /// How many mint attempts have settled (see the field).
+    pub fn mint_settled(&self) -> u64 {
+        self.mint_settled
     }
 
     pub fn entitlement(&self) -> Option<&Entitlement> {
@@ -539,6 +569,8 @@ impl Client {
             self.devices.clear();
             self.groups.clear();
             self.error = None;
+            // Nothing about an account survives into self-hosted mode, including its expiry.
+            self.session_expired = false;
         }
         // A client that never linked has no thread, and therefore no request in flight: there is
         // nothing to tell. Nothing is created here either, so a disabled client stays socket-free.
@@ -591,6 +623,8 @@ impl Client {
 
     /// Opens the browser and waits for the loopback callback (see [`Command::SignIn`]).
     pub fn sign_in(&mut self) {
+        // A new attempt: the old session's expiry is no longer what the shell should talk about.
+        self.session_expired = false;
         self.error = None;
         self.send(Command::SignIn);
     }
@@ -605,6 +639,7 @@ impl Client {
     }
 
     pub fn sign_out(&mut self) {
+        self.session_expired = false;
         self.send(Command::SignOut);
     }
 
@@ -663,6 +698,10 @@ impl Client {
         match event {
             Event::Session(session) => {
                 let changed = self.session != session;
+                if session.signed_in() {
+                    // A real session is the cure for an expired one.
+                    self.session_expired = false;
+                }
                 self.session = session;
                 // A probe that answers "signed out" is not a failure, and it is not something
                 // the account block should keep showing as one.
@@ -698,6 +737,8 @@ impl Client {
                 self.entitlement_update = Some(entitlement.as_ref().map(|row| row.token.clone()));
                 self.entitlement = entitlement;
                 self.error = None;
+                // A mint ends here, in `MintSettled` or in `SessionExpired`: this one delivered.
+                self.mint_settled += 1;
                 changed
             }
             Event::Registered(id) => {
@@ -718,6 +759,9 @@ impl Client {
                 changed
             }
             Event::Failed(error) => {
+                // Deliberately *not* a settled mint: `Failed` is shared with the refresh, the
+                // registration and the sign-in exchange, and any of those landing while a mint is
+                // on the wire must not clear the app's in-flight flag.
                 let changed = self.error.as_ref() != Some(&error);
                 if matches!(self.sign_in, SignInPhase::Exchanging) {
                     // A failed exchange must not leave the card spinning forever.
@@ -725,6 +769,21 @@ impl Client {
                 }
                 self.error = Some(error);
                 changed
+            }
+            Event::SessionExpired => {
+                // The worker has already cleared the session, the cookie, the lists and the token;
+                // this only records that the reason was an expired session, so the shell can say
+                // so instead of showing a banner about a network error.
+                self.mint_settled += 1;
+                let changed = !self.session_expired;
+                self.session_expired = true;
+                self.error = None;
+                changed
+            }
+            Event::MintSettled => {
+                // Nothing a view draws changed; the caller is watching the counter.
+                self.mint_settled += 1;
+                false
             }
         }
     }

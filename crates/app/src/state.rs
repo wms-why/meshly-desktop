@@ -67,6 +67,19 @@ pub const LOG_CAPACITY: usize = 400;
 /// capture frame 0, where the read would still be in flight; a scene is startup code, not a frame.
 const ENGINE_SETTLE: Duration = Duration::from_secs(5);
 
+/// How close to expiry an entitlement token is renewed.
+///
+/// A day, not the last minute: a laptop that sleeps through the night must find a valid token when
+/// it wakes, and a token that lapses while the app is open drops relay and public publishing in the
+/// middle of a session.
+pub const ENTITLEMENT_RENEW_WINDOW_SECS: i64 = 24 * 60 * 60;
+
+/// How long a failed or empty mint rests before it is tried again.
+///
+/// A deployment with no signing key answers 503 to every mint, and an offline network answers
+/// nothing at all; without a backoff the frame loop would ask sixty times a second.
+pub const ENTITLEMENT_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// The shell's four tabs, in sidebar order.
 ///
 /// Devices is the only tab whose *contents* will need a session in M4; it renders (and says so)
@@ -496,9 +509,24 @@ pub struct State {
     pub session_restored: bool,
     /// What the Worker URL field last did.
     pub worker: WorkerUrlState,
-    /// The `(email, node_id)` this session has already asked for an entitlement token, so a
-    /// frame loop does not mint on every poll.
-    pub entitlement_requested_for: Option<(String, String)>,
+    /// The `(email, node_id)` the entitlement sync is about: the token held, or the attempt on the
+    /// wire. A different account or a different device is a different question, and resets the
+    /// retry cooldown with it.
+    pub entitlement_key: Option<(String, String)>,
+    /// A mint is on the wire. Set when the command goes out, cleared when the net thread answers —
+    /// with a token, with an empty answer (503) or with an expired session.
+    pub entitlement_in_flight: bool,
+    /// [`Client::mint_settled`] as it stood when that attempt was sent. The difference is what says
+    /// "the answer to *this* mint arrived", so an unrelated settle cannot end the wait — and it is
+    /// recorded when the mint is queued rather than read in `sync_net`, which is what lets a test
+    /// inject the net events and observe the same transition a real poll makes.
+    pub entitlement_settled_seen: u64,
+    /// When a failed or empty mint may be retried. An `Instant`, because the cooldown is a wait
+    /// this process measured, not a wall-clock deadline.
+    pub entitlement_retry_at: Option<Instant>,
+    /// Whether this launch's engine start has been decided: auto-started once, or taken over by
+    /// the user. A manual start, stop or Apply sets it, so auto-start never overrides a person.
+    pub auto_start_done: bool,
     /// The engine's log lines, oldest first, capped at [`LOG_CAPACITY`].
     pub logs: VecDeque<LogLine>,
     /// Everything outside the window: the launch-at-login registration, the tray, notifications.
@@ -666,7 +694,11 @@ impl State {
             cloud: Vec::new(),
             register_notice: None,
             session_restored: false,
-            entitlement_requested_for: None,
+            entitlement_key: None,
+            entitlement_in_flight: false,
+            entitlement_settled_seen: 0,
+            entitlement_retry_at: None,
+            auto_start_done: false,
             worker: WorkerUrlState::Quiet,
             logs: VecDeque::new(),
             system: System::new(),
@@ -1729,7 +1761,7 @@ impl State {
         // diagnostics are traffic to the same deployment, so they stop with it.
         self.net.set_enabled(false);
         self.apply_diagnostics();
-        self.entitlement_requested_for = None;
+        self.reset_entitlement_sync();
         self.session_restored = true;
         adopted
     }
@@ -1891,6 +1923,9 @@ impl State {
     /// Starts the engine and starts the `engine.start` stopwatch. Every caller (the Apply button,
     /// the tray, the Overview card) goes through these two so the duration is measured once.
     pub fn start_engine(&mut self) {
+        // Whatever starts the engine — this button, the tray, Apply & Start, the launch itself —
+        // the launch-time decision is now made, so a late `SecretsReady` cannot start it again.
+        self.auto_start_done = true;
         self.telemetry.usage(usage::ENGINE_START);
         self.telemetry_timing.engine_start = Some(Instant::now());
         self.engine.start();
@@ -1898,6 +1933,8 @@ impl State {
 
     /// Stops the engine.
     pub fn stop_engine(&mut self) {
+        // Stopping before the secrets landed is a decision too: auto-start must not undo it.
+        self.auto_start_done = true;
         self.telemetry.usage(usage::ENGINE_STOP);
         self.telemetry_timing.engine_start = None;
         self.engine.stop();
@@ -1926,18 +1963,105 @@ impl State {
     /// `enabled-services` stay, keyed by `serviceKey`, so signing back in restores the same rows.
     pub fn sign_out(&mut self) {
         self.register_notice = None;
-        self.entitlement_requested_for = None;
+        self.reset_entitlement_sync();
         self.clear_entitlement();
         self.telemetry.usage(usage::SIGNOUT);
         self.telemetry_timing.signin = None;
         self.net.sign_out();
     }
 
+    /// Whether a silent entitlement renewal is on the wire right now.
+    pub fn entitlement_refreshing(&self) -> bool {
+        self.entitlement_in_flight
+    }
+
+    /// Forgets the current sync: the cooldown, the in-flight flag and the key it was about. Used
+    /// when the session, the account or the device changes — and by a manual Refresh, which is the
+    /// retry affordance a failed mint leaves the user.
+    fn reset_entitlement_sync(&mut self) {
+        self.entitlement_key = None;
+        self.entitlement_in_flight = false;
+        self.entitlement_retry_at = None;
+    }
+
+    /// Keeps one entitlement token in the keychain for the signed-in account and this device.
+    ///
+    /// Returns whether a mint went out. `now_unix` is the wall clock the token's `expires_at` is
+    /// measured against and `now` is the monotonic clock the retry cooldown runs on — passing both
+    /// is what makes the renewal window and the backoff testable without a network or a sleep.
+    ///
+    /// The two clocks answer different questions on purpose: a token expiring is a fact about the
+    /// server's clock, while "may I ask again yet" is a fact about this process's patience.
+    pub fn sync_entitlement_at(&mut self, now_unix: i64, now: Instant) -> bool {
+        // Self-hosted means no official traffic at all, including this one.
+        if !self.store.connection.uses_cloud() {
+            return false;
+        }
+        let Some(account) = self.net.session().account() else {
+            return false;
+        };
+        let Some(node) = self.engine.node_id().map(|id| id.as_str().to_owned()) else {
+            return false;
+        };
+        let key = (account.email.clone(), node.clone());
+        if self.entitlement_key.as_ref() != Some(&key) {
+            // A different account or a different device is a different question: the old cooldown
+            // was about something that no longer applies.
+            self.entitlement_key = Some(key);
+            self.entitlement_in_flight = false;
+            self.entitlement_retry_at = None;
+        }
+        if self.entitlement_in_flight {
+            return false;
+        }
+        if !self.entitlement_needs_mint(now_unix, &node) {
+            return false;
+        }
+        if self.entitlement_retry_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        self.entitlement_retry_at = None;
+        self.entitlement_in_flight = true;
+        self.entitlement_settled_seen = self.net.mint_settled();
+        self.net.mint_token(node);
+        true
+    }
+
+    /// Whether the token held is for this device and far enough from expiry.
+    fn entitlement_needs_mint(&self, now_unix: i64, node: &str) -> bool {
+        match self.net.entitlement() {
+            None => true,
+            Some(row) => {
+                row.node_id != node || row.expires_at <= now_unix + ENTITLEMENT_RENEW_WINDOW_SECS
+            }
+        }
+    }
+
+    /// The mint that was on the wire has answered.
+    ///
+    /// The cooldown clears only when the token in hand now satisfies the renewal check for this
+    /// device — not merely when a token exists. `sync_entitlement_at` mints when the token expires
+    /// within the window, so a still-expiring token (a transient renewal failure that preserved it,
+    /// or a server issuing short-lived tokens) would otherwise be "settled" by a `None` cooldown
+    /// and asked for again on the very next frame, sixty times a second.
+    pub(crate) fn settle_entitlement_mint(&mut self, now_unix: i64, now: Instant) {
+        self.entitlement_in_flight = false;
+        let satisfied = self
+            .engine
+            .node_id()
+            .is_some_and(|id| !self.entitlement_needs_mint(now_unix, id.as_str()));
+        self.entitlement_retry_at = if satisfied {
+            None
+        } else {
+            Some(now + ENTITLEMENT_RETRY_COOLDOWN)
+        };
+    }
+
     /// Asks meshly.example again for the session, the devices and the cloud rows.
     pub fn refresh_account(&mut self) {
         // A manual Refresh is also the retry affordance after a transient mint failure or a plan
         // upgrade, so forget the "already asked" marker and let `sync_net` mint again.
-        self.entitlement_requested_for = None;
+        self.reset_entitlement_sync();
         self.net.refresh();
     }
 
@@ -1965,6 +2089,12 @@ impl State {
     /// out as jobs to the store worker.
     pub fn sync_net(&mut self) -> bool {
         let mut changed = self.net.poll();
+        // A mint that was on the wire has answered: a token, an empty answer, an expired session or
+        // a transient failure each settle exactly one attempt.
+        if self.entitlement_in_flight && self.net.mint_settled() != self.entitlement_settled_seen {
+            self.settle_entitlement_mint(unix_now(), Instant::now());
+            changed = true;
+        }
         if let Some(cookie) = self.net.take_cookie() {
             let reference = session_reference();
             match cookie {
@@ -2022,23 +2152,10 @@ impl State {
             }
             changed = true;
         }
-        // Mint once per `(account, node)`. `inject` in tests never starts the net thread, so the
-        // headless runs stay offline.
-        if !tooling_run()
-            && let Some(account) = self.net.session().account()
-            && let Some(node) = self.engine.node_id()
-        {
-            let key = (account.email.clone(), node.as_str().to_owned());
-            let held = self
-                .net
-                .entitlement()
-                .is_some_and(|row| row.node_id == node.as_str() && row.expires_at > unix_now());
-            if self.entitlement_requested_for.as_ref() != Some(&key) {
-                self.entitlement_requested_for = Some(key);
-                if !held {
-                    self.net.mint_token(node.as_str());
-                }
-            }
+        // Keep the token current in the background. Never in a capture, a script or a test: those
+        // draw and assert, and a mint is a network call to the official deployment.
+        if unattended_network_allowed() {
+            changed |= self.sync_entitlement_at(unix_now(), Instant::now());
         }
         changed
     }
@@ -2433,7 +2550,7 @@ impl State {
         match mode {
             ConnectionMode::SelfHosted => {
                 self.net.set_enabled(false);
-                self.entitlement_requested_for = None;
+                self.reset_entitlement_sync();
                 self.session_restored = true;
                 self.cloud.clear();
                 self.clear_entitlement();
@@ -2552,7 +2669,7 @@ impl State {
         };
         self.telemetry.set_base_url(endpoint.normalized().to_owned());
         self.net.set_endpoint(endpoint);
-        self.entitlement_requested_for = None;
+        self.reset_entitlement_sync();
         self.clear_entitlement();
         self.worker = WorkerUrlState::Saved;
         self.touch();
@@ -2573,7 +2690,7 @@ impl State {
         self.telemetry
             .set_base_url(Endpoint::default().normalized().to_owned());
         self.net.set_endpoint(Endpoint::default());
-        self.entitlement_requested_for = None;
+        self.reset_entitlement_sync();
         self.worker = WorkerUrlState::Reset;
         self.session_restored = false;
         // Back to official: diagnostics follow the Preferences row again.
@@ -2683,8 +2800,24 @@ impl State {
     /// as a message instead of a half-started engine.
     pub fn apply(&mut self) {
         self.notice = None;
+        // Apply & Start is a person deciding what runs: a launch auto-start must not follow it and
+        // replace this config with the document's.
+        self.auto_start_done = true;
+        self.engine.configure(self.engine_config());
+        self.engine.apply_services(self.services());
+        self.dirty = false;
+        self.persist();
+    }
+
+    /// The engine config this document describes: the control plane, the credentials the keychain
+    /// has, and the service tables.
+    ///
+    /// One builder for both callers — Apply & Start and the launch-time auto-start — because a
+    /// second copy is how a launch ends up running a default config that knows nothing about the
+    /// rows on screen.
+    fn engine_config(&self) -> EngineConfig {
         let groups = self.joined_groups();
-        self.engine.configure(EngineConfig {
+        EngineConfig {
             identity_path: self.engine.config().identity_path.clone(),
             server: self.server_target(),
             // `[[join]]` supersedes the legacy single token, and meshly-core refuses to mix them:
@@ -2701,10 +2834,49 @@ impl State {
             // test reaches this from a plain `State` rather than the headless runtime, so the
             // build's own test flag is the second half of the same signal.
             offline: rune::is_headless() || cfg!(test),
-        });
-        self.engine.apply_services(self.services());
-        self.dirty = false;
+        }
+    }
+
+    // --- Launch auto-start --------------------------------------------------------------------
+
+    /// Whether the document asks for the engine to start at launch.
+    pub fn auto_start_enabled(&self) -> bool {
+        self.store.connection.auto_start
+    }
+
+    /// The Preferences switch. A display-level preference: it is the document's, not the engine's,
+    /// so it is written but never marks the running config stale.
+    pub fn set_auto_start(&mut self, on: bool) {
+        if self.store.connection.auto_start == on {
+            return;
+        }
+        self.store.connection.auto_start = on;
         self.persist();
+    }
+
+    /// Whether a launch would actually start something.
+    ///
+    /// Official mode needs nothing configured — meshly-core discovers the plane — but a
+    /// self-hosted install with an empty server block has nothing to dial yet, and launching into
+    /// an immediate failure is worse than staying `Idle` until the user fills it in.
+    pub fn auto_start_eligible(&self) -> bool {
+        self.store.connection.auto_start
+            && (self.store.connection.uses_cloud() || !self.store.connection.self_hosted.is_empty())
+    }
+
+    /// Starts the engine at launch, once, when the keychain has handed over everything it needs.
+    ///
+    /// Returns whether it started one. Never writes the document and never marks the config dirty:
+    /// launching is not an edit. A person's start, stop or Apply before [`StoreEvent::SecretsReady`]
+    /// lands sets [`State::auto_start_done`] first, so this cannot override them.
+    pub fn maybe_auto_start(&mut self) -> bool {
+        if self.auto_start_done || !self.auto_start_eligible() || self.engine.is_running() {
+            self.auto_start_done = true;
+            return false;
+        }
+        self.engine.configure(self.engine_config());
+        self.start_engine();
+        true
     }
 }
 
@@ -2791,6 +2963,16 @@ pub fn level_label(level: LogLevel) -> &'static str {
 /// Whether this process is rendering a `--snap` / `--tree` / `--script` run.
 fn tooling_run() -> bool {
     rune::tooling::headless_run().is_some()
+}
+
+/// Whether this process may do something the user did not click: start the engine at launch, or
+/// mint a token in the background.
+///
+/// False for a capture (`--snap`, `--tree`), a script run and `cargo test`: they draw and assert,
+/// and an engine that dials — or a token request to the official deployment — would make the
+/// picture and the test depend on the network.
+fn unattended_network_allowed() -> bool {
+    !rune::is_headless() && !cfg!(test)
 }
 
 fn unix_now() -> i64 {
@@ -2978,6 +3160,13 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
                         state.net.restore_cookie(secret.clone());
                     }
                     changed |= state.secrets.insert(reference, secret).is_none();
+                }
+            }
+            StoreEvent::SecretsReady => {
+                // A capture, a script and a test draw and assert; they never start an engine that
+                // would dial. Everything else launches the way the document asks.
+                if unattended_network_allowed() {
+                    changed |= state.maybe_auto_start();
                 }
             }
             StoreEvent::Saved => {}

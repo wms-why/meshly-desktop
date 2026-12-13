@@ -3432,6 +3432,532 @@ fn an_entitlement_token_lives_in_the_keychain_and_sign_out_clears_it() {
     assert_eq!(rt.state.entitlement_token(), None);
 }
 
+// --- Launch auto-start and silent entitlement renewal -----------------------------------------
+
+/// A launch starts the engine by itself, once the keychain has answered — with the document's
+/// tables and the secrets that came with them, and without pretending anything was edited.
+#[test]
+fn a_launch_starts_the_engine_once_the_keychain_answers() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    let root = static_root().to_str().expect("utf-8 path").to_owned();
+    rt.update(|s, _| {
+        s.store.statics.push(StaticFolder {
+            name: "files".to_owned(),
+            root_dir: root,
+            allow_directory_listing: false,
+            uuid: None,
+        });
+        s.secrets.insert(
+            secret_reference(SecretScope::Static, "", "files"),
+            "0123456789abcdef".to_owned(),
+        );
+    });
+    assert!(rt.state.auto_start_enabled(), "a fresh install starts it");
+    assert!(rt.state.auto_start_eligible());
+    assert!(!rt.state.dirty);
+    assert!(!rt.state.engine.is_running());
+
+    let started = std::cell::Cell::new(false);
+    rt.update(|s, _| started.set(s.maybe_auto_start()));
+    assert!(started.get(), "the launch starts the engine");
+    assert!(rt.state.engine.is_running());
+    assert!(
+        !rt.state.dirty,
+        "launching is not an edit: nothing was typed, so nothing is stale"
+    );
+    let config = rt.state.engine.config();
+    assert!(
+        matches!(config.server, meshly_engine::ServerTarget::Official { .. }),
+        "the document's control plane, not a default the launch invented"
+    );
+    assert_eq!(
+        config.services.statics.len(),
+        1,
+        "the rows the document describes"
+    );
+    assert_eq!(
+        config.services.statics[0].shared_secret, "0123456789abcdef",
+        "and the secrets the keychain handed over"
+    );
+
+    // Once per launch: a second batch (the cloud rows re-read their secrets) changes nothing.
+    rt.update(|s, _| started.set(s.maybe_auto_start()));
+    assert!(!started.get());
+    rt.update(|s, _| s.engine.stop());
+}
+
+/// The switch, a person's Stop, and a self-hosted install with nothing to dial: three reasons a
+/// launch stays idle.
+#[test]
+fn a_launch_stays_idle_when_the_document_or_the_person_says_so() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    let started = std::cell::Cell::new(false);
+
+    // Switched off.
+    rt.update(|s, _| s.set_auto_start(false));
+    assert!(!rt.state.auto_start_enabled());
+    assert!(!rt.state.auto_start_eligible());
+    rt.update(|s, _| started.set(s.maybe_auto_start()));
+    assert!(!started.get());
+    assert!(!rt.state.engine.is_running());
+
+    // On, but a person stopped the engine first: the launch does not undo that.
+    rt.update(|s, _| {
+        s.set_auto_start(true);
+        s.auto_start_done = false;
+        s.stop_engine();
+    });
+    rt.update(|s, _| started.set(s.maybe_auto_start()));
+    assert!(
+        !started.get(),
+        "a manual stop is a decision, not a gap to be filled"
+    );
+
+    // Self-hosted with no server: nothing to dial, and launching into an immediate failure is
+    // worse than staying idle until the form is filled in.
+    rt.update(|s, _| {
+        s.store.connection.mode = meshly_store::ConnectionMode::SelfHosted;
+        s.store.connection.self_hosted = meshly_store::SelfHostedSettings::default();
+        s.auto_start_done = false;
+    });
+    assert!(!rt.state.auto_start_eligible());
+    rt.update(|s, _| started.set(s.maybe_auto_start()));
+    assert!(!started.get());
+    assert!(!rt.state.engine.is_running());
+
+    // Configured, it is eligible again.
+    rt.update(|s, _| {
+        s.store.connection.self_hosted.url = Some("https://mesh.example.com".to_owned());
+        s.auto_start_done = false;
+    });
+    assert!(rt.state.auto_start_eligible());
+}
+
+/// A capture, a script and a test draw and assert: the batch that would start an engine is
+/// handled, and no engine starts.
+#[test]
+fn a_headless_run_never_starts_the_engine_by_itself() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    // `setup` asked the store worker for the secrets; give the worker the frames it needs.
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        !rt.state.engine.is_running(),
+        "a headless run must never dial on its own"
+    );
+    assert!(
+        !rt.state.auto_start_done,
+        "and the launch hook never even ran"
+    );
+}
+
+/// Points the net client at a closed loopback port: a mint a test triggers fails at once, and no
+/// request ever reaches the real deployment.
+fn offline_net(rt: &mut Runtime<State>) {
+    rt.update(|s, _| {
+        s.net
+            .set_endpoint(meshly_net::Endpoint::new("http://127.0.0.1:9"));
+    });
+}
+
+/// A signed-in account and a running engine: what the entitlement sync needs to have an opinion.
+fn signed_in_and_running(rt: &mut Runtime<State>, email: &str) {
+    offline_net(rt);
+    rt.update(|s, _| {
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Ada".to_owned(),
+            email: email.to_owned(),
+        })));
+        s.engine.apply(EngineEvent::Phase(Phase::Running {
+            node_id: meshly_engine::NodeId::new(FAKE_NODE),
+        }));
+    });
+}
+
+fn entitlement(expires_at: i64, node_id: &str, token: &str) -> Entitlement {
+    Entitlement {
+        token: token.to_owned(),
+        expires_at,
+        node_id: node_id.to_owned(),
+        plan: "pro".to_owned(),
+        scopes: vec!["meshly.core.relay".to_owned()],
+    }
+}
+
+/// The renewal window: no token mints, a token with days left does nothing, and one that expires
+/// within the window is renewed silently — without a click and without a sign-in prompt.
+#[test]
+fn the_entitlement_is_minted_once_and_renewed_only_near_expiry() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    signed_in_and_running(&mut rt, "ada@example.com");
+    let now = Instant::now();
+    let unix = 1_765_000_000;
+    let asked = std::cell::Cell::new(false);
+
+    // Nothing held: mint, and only once while that attempt is on the wire.
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now)));
+    assert!(asked.get(), "no token at all is a reason to mint");
+    assert!(rt.state.entitlement_refreshing());
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now)));
+    assert!(!asked.get(), "one attempt at a time");
+
+    // A token with three days left: nothing to do.
+    rt.update(|s, _| {
+        s.entitlement_in_flight = false;
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            unix + 3 * 86_400,
+            FAKE_NODE,
+            "still.good.token",
+        ))));
+    });
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now)));
+    assert!(!asked.get());
+
+    // Inside the renewal window: renew silently.
+    rt.update(|s, _| {
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            unix + 3_600,
+            FAKE_NODE,
+            "about.to.expire",
+        ))));
+    });
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now)));
+    assert!(
+        asked.get(),
+        "a token expiring within a day is renewed before it lapses"
+    );
+
+    // A token minted for another device is not this device's.
+    rt.update(|s, _| {
+        s.entitlement_in_flight = false;
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            unix + 3 * 86_400,
+            &"f".repeat(64),
+            "another.devices.token",
+        ))));
+    });
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now)));
+    assert!(asked.get());
+}
+
+/// A mint that settles without a token (a deployment with no signing key, an offline network)
+/// starts a cooldown; a different account is a different question and resets it.
+#[test]
+fn a_failed_mint_waits_a_minute_before_it_tries_again() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    signed_in_and_running(&mut rt, "ada@example.com");
+    let now = Instant::now();
+    let unix = 1_765_000_000;
+    let asked = std::cell::Cell::new(false);
+
+    rt.update(|s, _| {
+        assert!(s.sync_entitlement_at(unix, now));
+        // The worker answered with nothing: no token, so the attempt failed for our purposes.
+        s.settle_entitlement_mint(unix, now);
+    });
+    assert!(!rt.state.entitlement_refreshing());
+
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now + Duration::from_secs(30))));
+    assert!(!asked.get(), "thirty seconds is inside the cooldown");
+
+    rt.update(|s, _| {
+        asked.set(s.sync_entitlement_at(
+            unix,
+            now + crate::state::ENTITLEMENT_RETRY_COOLDOWN + Duration::from_secs(1),
+        ))
+    });
+    assert!(asked.get(), "a minute later the retry is allowed");
+
+    // Back into the cooldown, then a different account: that is not a retry of the same question.
+    rt.update(|s, _| s.settle_entitlement_mint(unix, now));
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now + Duration::from_secs(5))));
+    assert!(!asked.get());
+    rt.update(|s, _| {
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Grace".to_owned(),
+            email: "grace@example.com".to_owned(),
+        })));
+    });
+    rt.update(|s, _| asked.set(s.sync_entitlement_at(unix, now + Duration::from_secs(5))));
+    assert!(asked.get(), "another account is another question");
+}
+
+/// A renewal that cannot be delivered — a laptop that woke before the Wi-Fi did — must not cost
+/// the app the token it is running with, and the attempt still backs off instead of retrying at the
+/// frame rate.
+#[test]
+fn a_renewal_that_cannot_be_delivered_keeps_the_token_it_has() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    signed_in_and_running(&mut rt, "ada@example.com");
+    let now = Instant::now();
+    let unix = 1_765_000_000;
+
+    // A token with hours left: not expired, but inside the renewal window.
+    rt.update(|s, _| {
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            unix + 6 * 3_600,
+            FAKE_NODE,
+            "still.valid.token",
+        ))));
+        s.sync_net();
+    });
+    wait_secret(&mut rt, &entitlement_reference(), Some("still.valid.token"));
+    assert_eq!(
+        rt.state.engine.config().auth_token.as_deref(),
+        Some("still.valid.token"),
+        "the engine runs with it"
+    );
+
+    // The renewal goes out, and the worker answers with a settled attempt and a failure instead of
+    // a token.
+    rt.update(|s, _| {
+        assert!(s.sync_entitlement_at(unix, now));
+        s.net.inject(Event::MintSettled);
+        s.net.inject(Event::Failed(meshly_net::ApiError::Transport(
+            "offline".to_owned(),
+        )));
+        s.sync_net();
+    });
+
+    // Nothing was wiped: not the state's copy, not the keychain, not the running engine.
+    assert_eq!(
+        rt.state.entitlement_token(),
+        Some("still.valid.token".to_owned())
+    );
+    wait_secret(&mut rt, &entitlement_reference(), Some("still.valid.token"));
+    assert_eq!(
+        rt.state.engine.config().auth_token.as_deref(),
+        Some("still.valid.token")
+    );
+    assert!(!rt.state.entitlement_refreshing());
+
+    // And the next frame does not fire another mint: the cooldown is armed even though a token is
+    // in hand, because that token is still inside the renewal window.
+    let asked = std::cell::Cell::new(true);
+    rt.update(|s, _| {
+        asked.set(s.sync_entitlement_at(unix, now + Duration::from_secs(1)));
+    });
+    assert!(!asked.get(), "the retry waits for the cooldown");
+}
+
+/// A server that issues a token shorter than the renewal window is not asked again on the next
+/// frame either — the cooldown is what keeps a "renewed" token from becoming a mint loop.
+#[test]
+fn a_short_lived_token_does_not_become_a_mint_loop() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    signed_in_and_running(&mut rt, "ada@example.com");
+    let now = Instant::now();
+    let unix = 1_765_000_000;
+
+    rt.update(|s, _| {
+        assert!(s.sync_entitlement_at(unix, now));
+        // The answer is a token, but one that already satisfies the renewal check: twelve hours.
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            unix + 12 * 3_600,
+            FAKE_NODE,
+            "short.lived.token",
+        ))));
+        s.sync_net();
+    });
+    assert!(!rt.state.entitlement_refreshing());
+    assert_eq!(
+        rt.state.entitlement_token(),
+        Some("short.lived.token".to_owned()),
+        "the token was kept"
+    );
+
+    let asked = std::cell::Cell::new(true);
+    rt.update(|s, _| {
+        asked.set(s.sync_entitlement_at(unix, now + Duration::from_secs(1)));
+    });
+    assert!(
+        !asked.get(),
+        "a token inside the renewal window is not a reason to mint again on this frame"
+    );
+
+    // A minute later it may ask again — one attempt per cooldown, not one per frame.
+    rt.update(|s, _| {
+        asked.set(s.sync_entitlement_at(
+            unix,
+            now + crate::state::ENTITLEMENT_RETRY_COOLDOWN + Duration::from_secs(1),
+        ));
+    });
+    assert!(asked.get());
+}
+
+/// An unrelated failure (a refresh, a registration) must not clear the app's wait for its mint.
+#[test]
+fn an_unrelated_failure_does_not_settle_a_mint() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    signed_in_and_running(&mut rt, "ada@example.com");
+    let now = Instant::now();
+    let unix = 1_765_000_000;
+
+    rt.update(|s, _| {
+        assert!(s.sync_entitlement_at(unix, now));
+        s.net.inject(Event::Failed(meshly_net::ApiError::Transport(
+            "the device list did not load".to_owned(),
+        )));
+        s.sync_net();
+    });
+    assert!(
+        rt.state.entitlement_refreshing(),
+        "a failed refresh is not the answer to the mint"
+    );
+}
+
+/// A renewed token goes to the keychain and, without a click, to the engine that is already
+/// running — only the auth token changes, so an unsaved form edit is not swept in.
+#[test]
+fn a_renewed_token_reaches_the_running_engine() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    signed_in_and_running(&mut rt, "ada@example.com");
+    assert_eq!(rt.state.engine.config().auth_token, None);
+
+    rt.update(|s, _| {
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            1_765_003_600,
+            FAKE_NODE,
+            "renewed.token.value",
+        ))));
+        s.sync_net();
+    });
+    assert_eq!(
+        rt.state.engine.config().auth_token.as_deref(),
+        Some("renewed.token.value"),
+        "the running engine takes the new token without a restart"
+    );
+    wait_secret(
+        &mut rt,
+        &entitlement_reference(),
+        Some("renewed.token.value"),
+    );
+    assert!(rt.state.engine.is_running());
+}
+
+/// An expired session is a sentence with one button, not a failure banner: nothing stops, no
+/// browser opens by itself, and the stale token is dropped from the keychain and the engine.
+#[test]
+fn an_expired_session_offers_a_sign_in_and_keeps_the_tunnels() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&opened);
+    rt.update(|s, _| {
+        s.net.opener(move |url| {
+            seen.lock().expect("opened").push(url.to_owned());
+        })
+    });
+    signed_in_and_running(&mut rt, "ada@example.com");
+    rt.update(|s, _| {
+        s.net.inject(Event::Entitlement(Some(entitlement(
+            1_765_003_600,
+            FAKE_NODE,
+            "stale.token.value",
+        ))));
+        s.sync_net();
+    });
+
+    // The worker's batch for a 401: the token goes, the session goes, the reason is its own event.
+    rt.update(|s, _| {
+        s.net.inject(Event::Entitlement(None));
+        s.net.inject(Event::Services(Vec::new()));
+        s.net.inject(Event::Devices(Vec::new()));
+        s.net.inject(Event::Session(Session::SignedOut));
+        s.net.inject(Event::SessionExpired);
+        s.sync_net();
+    });
+    assert!(rt.state.net.session_expired());
+    assert_eq!(
+        rt.state.entitlement_token(),
+        None,
+        "the stale token is dropped from the keychain map"
+    );
+    assert_eq!(rt.state.engine.config().auth_token, None);
+    assert!(
+        rt.state.engine.is_running(),
+        "an expired cookie never stops local or direct tunnels"
+    );
+
+    // Overview draws the banner and its one action.
+    rt.update(|s, _| s.tab = Tab::Overview);
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "session-expired-banner").is_some());
+    assert_eq!(
+        node(&tree, "session-expired-sign-in").and_then(|n| n.label.as_deref()),
+        Some("Sign in again")
+    );
+    assert!(node(&tree, "capability-refreshing").is_none());
+
+    // Devices says the same thing, in the card that would otherwise only say "sign in".
+    rt.update(|s, _| s.tab = Tab::Devices);
+    rt.frame(1.0 / 60.0);
+    assert!(node(&nodes(&mut rt), "session-expired-banner").is_some());
+
+    assert!(
+        opened.lock().expect("opened").is_empty(),
+        "an expired session never opens a browser on its own: {:?}",
+        opened.lock().expect("opened")
+    );
+}
+
+/// While a renewal is on the wire the card says so, calmly — the sign-in prompt is for a session
+/// the server has actually rejected.
+#[test]
+fn a_silent_renewal_is_a_caption_not_a_sign_in_prompt() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    signed_in_and_running(&mut rt, "ada@example.com");
+    rt.update(|s, _| {
+        assert!(s.sync_entitlement_at(1_765_000_000, Instant::now()));
+        s.tab = Tab::Overview;
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "capability-refreshing").is_some());
+    assert!(node(&tree, "session-expired-banner").is_none());
+}
+
+/// The Preferences switch writes the document (and only the document: it is not part of the
+/// engine's config).
+#[test]
+fn the_auto_start_switch_is_the_documents() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    assert!(node(&nodes(&mut rt), "prefs-auto-start").is_some());
+
+    click(&mut rt, "prefs-auto-start");
+    assert!(!rt.state.auto_start_enabled());
+    assert!(
+        !rt.state.dirty,
+        "a launch preference does not make the running config stale"
+    );
+    click(&mut rt, "prefs-auto-start");
+    assert!(rt.state.auto_start_enabled());
+
+    // Self-hosted with nothing configured: the switch stays on, and the card says when it starts.
+    rt.update(|s, _| {
+        s.store.connection.mode = meshly_store::ConnectionMode::SelfHosted;
+        s.store.connection.self_hosted = meshly_store::SelfHostedSettings::default();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(node(&nodes(&mut rt), "auto-start-self-hosted").is_some());
+}
+
 // --- Connection mode, unified import and TOFU (the connection architecture) -------------------
 
 /// The zero-configuration path: a fresh install is in official mode, nothing was typed, and the
