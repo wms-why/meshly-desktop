@@ -418,6 +418,18 @@ fn identity_card(s: &State, k: &Kit) -> El {
                 .w_full(),
         );
     }
+    // Running, but part of the config is not in effect (services staged with no group). The
+    // Overview is the landing page, so the fact belongs here and not only on Services.
+    if let Some(message) = s.engine.config_warning() {
+        body.push(
+            text(tf!("overview.identity.warning", "message" => message))
+                .key("overview-engine-warning")
+                .font(k.ty.caption())
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full(),
+        );
+    }
     surface(body, k).key("overview-identity")
 }
 
@@ -1028,8 +1040,24 @@ fn services(s: &State, k: &Kit) -> El {
     )
 }
 
-/// Apply & Start, what it will do, and whatever the engine or a form last refused.
+/// Apply, what it will do, and whatever the engine or a form last refused or staged.
 fn apply_bar(s: &State, k: &Kit) -> El {
+    // Three different facts, never one: the document moved, a config was refused while the old one
+    // kept running, or the engine is not up at all. Claiming "running the configuration shown here"
+    // while a refused apply left the previous run in place is the one lie this bar must not tell.
+    let (note, note_tone) = if s.dirty {
+        (t!("services.apply.dirty"), k.c.warning.icon)
+    } else if s.engine.config_error().is_some() {
+        if s.engine.is_running() {
+            (t!("services.apply.previous"), k.c.warning.icon)
+        } else {
+            (t!("services.apply.stopped"), k.c.text_muted)
+        }
+    } else if matches!(s.engine.phase(), Phase::Stopped) {
+        (t!("services.apply.stopped"), k.c.text_muted)
+    } else {
+        (t!("services.apply.clean"), k.c.text_muted)
+    };
     let mut body = vec![
         row()
             .key("services-apply-row")
@@ -1037,7 +1065,11 @@ fn apply_bar(s: &State, k: &Kit) -> El {
             .gap(12.0)
             .center_y()
             .child(
-                Button::new(t!("services.apply.button"))
+                Button::new(if s.engine.is_running() {
+                    t!("services.apply.button.running")
+                } else {
+                    t!("services.apply.button")
+                })
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Regular)
                     .on_press(|s: &mut State| s.apply_and_start())
@@ -1045,20 +1077,12 @@ fn apply_bar(s: &State, k: &Kit) -> El {
                     .key("services-apply"),
             )
             .child(
-                text(if s.dirty {
-                    t!("services.apply.dirty")
-                } else {
-                    t!("services.apply.clean")
-                })
-                .key("services-dirty")
-                .font(k.ty.caption())
-                .color(if s.dirty {
-                    k.c.warning.icon
-                } else {
-                    k.c.text_muted
-                })
-                .wrap()
-                .grow(1.0),
+                text(note)
+                    .key("services-dirty")
+                    .font(k.ty.caption())
+                    .color(note_tone)
+                    .wrap()
+                    .grow(1.0),
             ),
     ];
     if let Some(message) = s.engine.config_error() {
@@ -1067,6 +1091,16 @@ fn apply_bar(s: &State, k: &Kit) -> El {
                 .key("services-engine-error")
                 .font(k.ty.caption())
                 .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if let Some(message) = s.engine.config_warning() {
+        body.push(
+            text(tf!("services.apply.warning", "message" => message))
+                .key("services-engine-warning")
+                .font(k.ty.caption())
+                .color(k.c.warning.icon)
                 .wrap()
                 .w_full(),
         );

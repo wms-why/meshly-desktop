@@ -37,12 +37,17 @@ never reads a key file, opens a socket or awaits anything.
   `meshly_core_client::node_id`, which generates and persists the key on first use. The string the
   Overview card shows is the one `meshly-core-client id` prints for that file — the GUI never reads
   the key itself and never formats a NodeID of its own.
-* **Start / Stop** is the button in the identity card. Starting loads the identity and reports it;
-  stopping joins the engine thread, which returns only after every task it spawned and its endpoint
-  are gone. Launch does not start the engine by itself: starting is always a deliberate act, and
-  `cargo test` must not read the developer's own key. Signing in (M4) is an account, not a control
-  plane, so it does not start the engine either: Apply & Start and the identity card are the two
-  ways in.
+* **Start / Stop** is the button in the identity card. Starting loads the identity, validates the
+  config and — when a group is joined — opens the control-plane session; stopping joins the engine
+  thread, which returns only after every task it spawned and its endpoint are gone. A launch starts
+  the engine by itself when `connection.autoStart` is on (the default), after the keychain answers;
+  a manual Start or Stop always wins, and a capture, a script or `cargo test` never starts one.
+  Signing in is an account, not a control plane: it does not start the engine either.
+* **Services never gate the engine.** Whether the client can dial is decided by a joined group (a
+  `[[join]]` credential or the legacy token), not by a service table. With no group the engine runs
+  with the identity and stages the rows, and both the Services bar and the Overview say they are not
+  active yet, instead of refusing the whole client; a config that cannot start (a missing static
+  root, a contradictory control plane) comes back as a message instead of a silent idle app.
 * **The control plane** is one setting with two modes (`settings.json` → `connection`).
   *Official* is the default and needs nothing typed: `meshly-core` resolves the control plane from
   its own default discovery URL and pins what it finds, so a fresh install joins the mesh with no
@@ -75,9 +80,12 @@ The Services tab is fully usable signed out.
 * **Secrets**: one HMAC `shared_secret` per service, generated in the GUI, kept in the system
   keychain behind a seam, never in the JSON document, with a copy button (it is the only way a
   user gets the secret to another device).
-* **Apply & Start** builds the engine's config from the store and (re)starts the engine. Changing
-  a toggle or a field marks the configuration dirty and the button says so; a config the engine
-  will not accept comes back as a message instead of a half-started engine.
+* **Apply** refreshes the engine's config from the store; when the engine is already running the
+  button reads **Apply changes** and the run is replaced in process (same identity, same document).
+  Changing a toggle or a field marks the configuration dirty and the bar says so. Validation happens
+  before the old run is torn down: a config the engine will not accept comes back as a message and
+  the configuration that was working keeps running — the bar says *previous configuration* rather
+  than repeating the rows on screen back as if they were live.
 
 ## Pairing (M3)
 

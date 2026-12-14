@@ -236,11 +236,14 @@ impl ServiceKey {
 /// by one or more [`EngineEvent`]s rather than a return value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Load (or create) the identity, and join the control plane if one is configured.
+    /// Load (or create) the identity, validate this config, and join the control plane when a
+    /// group is joined. A config that cannot start comes back as `ConfigError` plus
+    /// `Phase::Failed`, with the running state untouched.
     Start,
     /// Leave the mesh and drop every tunnel. The identity stays on disk.
     Stop,
-    /// Replace the service tables and (re)start the engine with them. The tables are this
+    /// Replace the service tables and refresh the engine with them. Validation happens before the
+    /// previous run is torn down, so a refused refresh leaves it running. The tables are this
     /// crate's own typed rows; `app` never names a meshly-core config type.
     Apply(Services),
     /// Turn one consumer row on or off.
@@ -277,6 +280,10 @@ pub enum EngineEvent {
     /// The config could not be built or did not validate, so nothing was started. The string is
     /// meshly-core's own message.
     ConfigError(String),
+    /// The config was accepted and the engine is running, but part of it cannot act yet: a
+    /// service row with no group joined is staged, not registered. An advisory — the phase stays
+    /// [`Phase::Running`] — and the string is the engine's own sentence.
+    ConfigWarning(String),
     /// The answer to a [`Command::PairText`], [`Command::PairImage`] or [`Command::PairFile`]:
     /// the decoded invite, or the codec's own message.
     Imported(ImportOutcome),
@@ -524,11 +531,13 @@ fn translate_invite(payload: meshly_core_common::invite::InvitePayload) -> Impor
 
 /// The control-plane session, as `meshly-core` reports it.
 ///
-/// [`ControlPhase::NotConfigured`] is this crate's addition: no server NodeID and group token are
-/// known (no sign-in yet), so nothing was dialled. The rest mirror `meshly-core`'s own states.
+/// [`ControlPhase::NotConfigured`] is this crate's addition: no group credential is in the
+/// config, so there is no session to open and nothing was dialled. The rest mirror
+/// `meshly-core`'s own states.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ControlPhase {
-    /// No control plane in the config: the engine has nothing to register with.
+    /// No group joined: the engine has nothing to register with. Service rows may still be
+    /// configured — they are staged until a group arrives.
     #[default]
     NotConfigured,
     /// Configured, not (yet) registered.
@@ -719,6 +728,22 @@ impl fmt::Debug for EngineConfig {
     }
 }
 
+impl EngineConfig {
+    /// Whether this config names a group to join: a `[[join]]` credential or the legacy token.
+    ///
+    /// This — never a service table — is what decides whether `meshly-core`'s client can run at
+    /// all: `init_groups` has nothing to derive a scope key from without one. A service row on its
+    /// own is configuration, not work: the engine stays up with the identity and says what is not
+    /// registered, instead of refusing to start.
+    pub fn has_group(&self) -> bool {
+        !self.groups.is_empty()
+            || self
+                .group_token
+                .as_deref()
+                .is_some_and(|token| !token.trim().is_empty())
+    }
+}
+
 /// The engine's five service tables, in this crate's own types. `app` fills these from its store;
 /// [`client_config`] turns them into meshly-core's `ClientConfig`, and the *table* a row lands in is
 /// the encoding of its kind (`ssh` forward vs plain consume).
@@ -743,6 +768,15 @@ impl Services {
             && self.ssh.is_empty()
             && self.consume.is_empty()
             && self.ssh_forward.is_empty()
+    }
+
+    /// How many rows the five tables hold, for the one sentence an inert config earns.
+    pub fn len(&self) -> usize {
+        self.expose.len()
+            + self.statics.len()
+            + self.ssh.len()
+            + self.consume.len()
+            + self.ssh_forward.len()
     }
 }
 
@@ -863,7 +897,8 @@ pub struct BuiltTables {
     pub has_auth_token: bool,
     /// Whether `ClientConfig::validate()` accepted it.
     pub validated: bool,
-    /// Why it was rejected, when it was.
+    /// Why it was rejected, or why its tables could not be built at all: a config with no group
+    /// is recorded without validation, so `validated == false` alone does not mean "refused".
     pub error: Option<String>,
 }
 
@@ -994,6 +1029,9 @@ pub struct Engine {
     status: EngineStatus,
     /// The last config rejection, shown on the Services page until the next apply.
     config_error: Option<String>,
+    /// The last "running, but not serving" advisory. Cleared when the next start or apply asks
+    /// for a fresh answer, set by the worker when it stages services with no group.
+    config_warning: Option<String>,
     /// The last import answer, until [`Engine::take_imported`] hands it to the app. An import
     /// command always produces exactly one, so the field is a slot rather than a queue.
     imported: Option<ImportOutcome>,
@@ -1102,6 +1140,7 @@ impl Engine {
             node_id: None,
             status: EngineStatus::default(),
             config_error: None,
+            config_warning: None,
             imported: None,
             tofu: None,
             trust_error: None,
@@ -1124,9 +1163,15 @@ impl Engine {
         }
     }
 
-    /// The last config rejection, if the last apply could not start.
+    /// The last config rejection, if the last start or apply could not start.
     pub fn config_error(&self) -> Option<&str> {
         self.config_error.as_deref()
+    }
+
+    /// Why part of the accepted config is not acting, if it is not: services staged with no group
+    /// joined. Distinct from [`Engine::config_error`] — the engine is running.
+    pub fn config_warning(&self) -> Option<&str> {
+        self.config_warning.as_deref()
     }
 
     /// Takes the last pairing answer, if one arrived since the previous call.
@@ -1198,15 +1243,10 @@ impl Engine {
         ConnectionStatus::from_target(&self.config.server)
     }
 
-    /// Whether the config has anything to register: a group, a legacy token or a service.
+    /// Whether this run has a control-plane session to open: a group credential, never a service
+    /// table. The same predicate as the worker's, so the idle badge cannot disagree with it.
     fn dialling(&self) -> bool {
-        !self.config.services.is_empty()
-            || !self.config.groups.is_empty()
-            || self
-                .config
-                .group_token
-                .as_deref()
-                .is_some_and(|token| !token.trim().is_empty())
+        self.config.has_group()
     }
 
     /// Takes the log lines that arrived since the previous call. The app owns the ring buffer and
@@ -1215,14 +1255,18 @@ impl Engine {
         std::mem::take(&mut self.logs)
     }
 
-    /// Replaces the service tables and (re)starts the engine with them. (`Engine::apply` stays
+    /// Replaces the service tables and refreshes the engine with them. (`Engine::apply` stays
     /// what it was in M1: applying one already-built event to the cached state.)
     ///
-    /// A running engine is torn down first — `run` is cancelled and joined, so its endpoint and
-    /// every consumer it opened are gone before the new config binds anything.
+    /// Validation happens **before** the running engine is torn down: a config it will not accept
+    /// comes back as `ConfigError` and the configuration that was working keeps running. An
+    /// accepted refresh cancels and joins `run` — its endpoint and every consumer it opened are
+    /// gone — before the new config binds anything. With no group joined there is no `run` to
+    /// replace: the rows are recorded and `ConfigWarning` says they are not registered.
     pub fn apply_services(&mut self, services: Services) {
         self.config.services = services;
         self.config_error = None;
+        self.config_warning = None;
         let config = self.config.clone();
         let job = self.next_job();
         if !self.send_job(Job::Apply { job, config }) {
@@ -1278,6 +1322,8 @@ impl Engine {
         if self.is_running() {
             return;
         }
+        self.config_error = None;
+        self.config_warning = None;
         let config = self.config.clone();
         let job = self.next_job();
         if !self.send_job(Job::Start { job, config }) {
@@ -1431,9 +1477,22 @@ impl Engine {
                 self.trust_error = Some(message);
                 changed
             }
+            // The two describe mutually exclusive states — a config that was refused, or one
+            // that is running with part of it staged — so each clears the other. That is also
+            // what keeps a stale event from the job before this one from surviving the handle's
+            // optimistic clear: whichever arrives last is the newer state.
             EngineEvent::ConfigError(message) => {
-                let changed = self.config_error.as_deref() != Some(message.as_str());
+                let changed = self.config_error.as_deref() != Some(message.as_str())
+                    || self.config_warning.is_some();
                 self.config_error = Some(message);
+                self.config_warning = None;
+                changed
+            }
+            EngineEvent::ConfigWarning(message) => {
+                let changed = self.config_warning.as_deref() != Some(message.as_str())
+                    || self.config_error.is_some();
+                self.config_warning = Some(message);
+                self.config_error = None;
                 changed
             }
             EngineEvent::Done { job } => {
@@ -1488,6 +1547,7 @@ impl Engine {
             connection: ConnectionStatus::default(),
             dialling: false,
             config: None,
+            node_id: None,
         };
         let served = rune::task::serve(ENGINE_THREAD, jobs_rx, move |job: Job| {
             worker.handle(job);
@@ -1518,16 +1578,18 @@ struct Worker {
     spy: SpySlot,
     runtime: Option<tokio::runtime::Runtime>,
     running: Option<Running>,
-    /// Whether the config this run started with named a control plane. Decides what
-    /// The connection a stopped engine reports, and whether the run has anything to dial.
+    /// The connection a stopped engine reports: the one the last *started* config named.
     connection: ConnectionStatus,
-    /// Whether the last started config had a group or a service to register: an engine with
+    /// Whether the last started config had a group credential to register with: an engine with
     /// nothing to join is `NotConfigured` rather than "unregistered", which would claim a session
     /// it never tried to open.
     dialling: bool,
     /// The config the running (or last) engine was started with, so `TrustServer` can reconnect
     /// without the app resending it.
     config: Option<EngineConfig>,
+    /// The identity the last start loaded. Kept so a refused apply can put the phase back where
+    /// it was — the handle optimistically said `Starting` when it queued the job.
+    node_id: Option<NodeId>,
 }
 
 enum Running {
@@ -1547,12 +1609,25 @@ impl Worker {
     fn handle(&mut self, job: Job) {
         let id = job.id();
         match job {
-            Job::Start { config, .. } => self.start(config, false),
+            Job::Start { config, .. } => self.start(config, None),
             Job::Apply { config, .. } => {
-                // A restart must not leave the previous endpoint, thread or consumers behind:
-                // `stop` cancels `run` and joins it before anything new binds.
-                self.stop();
-                self.start(config, true);
+                // Build and validate before the teardown: a refresh that cannot start must leave
+                // the running configuration exactly as it was. An apply with no group still
+                // passes — `start` runs identity-only, records the tables and says what is not
+                // registered. The validated value is what `start` then runs, so the pre-check and
+                // the run cannot disagree about a config the filesystem changed underneath.
+                match self.prepare(&config) {
+                    Err(refusal) => {
+                        let (built, message) = *refusal;
+                        self.refuse_apply(built, message);
+                    }
+                    Ok(prepared) => {
+                        // A restart must not leave the previous endpoint, thread or consumers
+                        // behind: `stop` cancels `run` and joins it before anything new binds.
+                        self.stop();
+                        self.start(config, prepared);
+                    }
+                }
             }
             Job::Stop { .. } => self.stop(),
             Job::Pair { input, .. } => self.emit(EngineEvent::Imported(decode_invite(input))),
@@ -1567,7 +1642,10 @@ impl Worker {
         self.emit(EngineEvent::Done { job: id });
     }
 
-    fn start(&mut self, config: EngineConfig, apply: bool) {
+    /// Brings `config` up. `prepared` is the client config an apply already built and validated
+    /// *before* it tore the old run down: `meshly-core` is handed that exact value, so a config
+    /// that passed the pre-check cannot fail a second one behind a dead tunnel.
+    fn start(&mut self, config: EngineConfig, prepared: Option<CoreConfig>) {
         if self.running.is_some() {
             return;
         }
@@ -1579,14 +1657,15 @@ impl Worker {
             );
         }
         self.emit(EngineEvent::Phase(Phase::Starting));
-        self.connection = ConnectionStatus::from_target(&config.server);
-        // "Has anything to register": a group or a service. Identity alone opens no session.
-        self.dialling = !config.services.is_empty()
-            || !config.groups.is_empty()
-            || config
-                .group_token
-                .as_deref()
-                .is_some_and(|token| !token.trim().is_empty());
+        // Local until a run actually exists. A refused config must not leave the idle status
+        // claiming a session the engine never tried to open, so the worker's `connection` and
+        // `dialling` are only replaced where `running` is.
+        let connection = ConnectionStatus::from_target(&config.server);
+        // A group credential — not a service table — opens a control-plane session: meshly-core's
+        // client refuses to run without one (`init_groups` has nothing to derive), and a service
+        // with no group has nobody to register with. Services describe what a joined group
+        // registers; they never decide whether the engine runs.
+        let dialling = config.has_group();
         self.config = Some(config.clone());
         let identity = match node_id(config.identity_path.as_deref()) {
             Ok(node_id) => NodeId::new(node_id),
@@ -1597,53 +1676,56 @@ impl Worker {
             }
         };
         self.log(LogLevel::Info, format!("identity loaded: {identity}"));
+        self.node_id = Some(identity.clone());
         self.emit(EngineEvent::Phase(Phase::Running { node_id: identity }));
         self.emit(EngineEvent::Status(Box::new(idle_status(
-            self.connection.clone(),
-            self.dialling,
+            connection.clone(),
+            dialling,
         ))));
 
-        // A launch with nothing to join is the identity-only path: nothing to dial, nothing to
-        // validate. `Apply` is a request to bring tunnels up, so it builds the tables and says why
-        // it could not.
-        if !self.dialling && !apply {
-            self.log(
-                LogLevel::Info,
-                "nothing to dial yet: no group and no service".to_owned(),
-            );
+        if !dialling {
+            // Identity-only. The service rows are still this document's configuration: record
+            // them — the test seam sees exactly what a run would send — and say plainly that
+            // nothing is registered yet, instead of refusing the whole start over a missing
+            // group.
+            self.stage_services(&config);
+            self.connection = connection;
+            self.dialling = dialling;
             self.running = Some(Running::IdentityOnly);
             return;
         }
 
-        let client = match client_config(&config) {
-            Ok(client) => client,
-            Err(message) => {
-                self.record(BuiltTables {
-                    error: Some(message.clone()),
-                    ..BuiltTables::default()
-                });
-                self.reject(message);
-                return;
-            }
+        let (client, prevalidated) = match prepared {
+            Some(client) => (client, true),
+            None => match client_config(&config) {
+                Ok(client) => (client, false),
+                Err(message) => {
+                    self.record(BuiltTables {
+                        error: Some(message.clone()),
+                        ..BuiltTables::default()
+                    });
+                    self.reject(message);
+                    return;
+                }
+            },
         };
         let mut built = BuiltTables::from_client_config(&client);
         built.has_auth_token = config
             .auth_token
             .as_deref()
             .is_some_and(|token| !token.trim().is_empty());
-        if apply {
-            // An apply is a request to bring tunnels up, so the config has to be complete:
-            // `validate()` is what says it is not (no control plane, no services, an empty
-            // secret, a missing static root, a reserved service name …).
-            if let Err(error) = client.validate() {
-                let message = format!("{error}");
-                built.error = Some(message.clone());
-                self.record(built);
-                self.reject(message);
-                return;
-            }
-            built.validated = true;
+        // Every start is a request to bring this config up, not just an apply: `validate()` is
+        // what says whether it can (an empty secret, a missing static root, a reserved service
+        // name, a contradictory control plane …). A refused start says so and stops. An apply
+        // already ran this exact check on this exact value, so it is not run twice.
+        if !prevalidated && let Err(error) = client.validate() {
+            let message = format!("{error}");
+            built.error = Some(message.clone());
+            self.record(built);
+            self.reject(message);
+            return;
         }
+        built.validated = true;
         self.record(built);
 
         if config.offline {
@@ -1654,9 +1736,11 @@ impl Worker {
                 "headless run: control plane not dialled".to_owned(),
             );
             self.emit(EngineEvent::Status(Box::new(idle_status(
-                self.connection.clone(),
-                self.dialling,
+                connection.clone(),
+                dialling,
             ))));
+            self.connection = connection;
+            self.dialling = dialling;
             self.running = Some(Running::IdentityOnly);
             return;
         }
@@ -1665,11 +1749,11 @@ impl Worker {
             LogLevel::Info,
             format!(
                 "control plane: {} ({})",
-                self.connection.mode,
-                self.connection
+                connection.mode,
+                connection
                     .url
                     .as_deref()
-                    .or(self.connection.node_id.as_deref())
+                    .or(connection.node_id.as_deref())
                     .unwrap_or("meshly-core's default discovery URL")
             ),
         );
@@ -1731,6 +1815,8 @@ impl Worker {
                 }
             }
         });
+        self.connection = connection;
+        self.dialling = dialling;
         self.running = Some(Running::Tunnels {
             cancel,
             driven,
@@ -1758,7 +1844,7 @@ impl Worker {
                 // The failed run is still `Running::Tunnels` with a finished future: tear it down
                 // (which is also what reports the failure) and start again on the new pin.
                 self.stop();
-                self.start(config, true);
+                self.start(config, None);
             }
             Err(message) => {
                 self.log(LogLevel::Error, format!("trust refused: {message}"));
@@ -1767,12 +1853,101 @@ impl Worker {
         }
     }
 
-    /// A config the engine would not accept: nothing was started, and the UI keeps the rows so
-    /// the user can fix them and apply again.
+    /// A config the engine would not accept: nothing was started, and the Overview card carries
+    /// the reason while the Services page keeps the rows so the user can fix them.
     fn reject(&self, message: String) {
+        self.log(LogLevel::Warn, format!("start refused: {message}"));
+        self.emit(EngineEvent::ConfigError(message.clone()));
+        self.emit(EngineEvent::Phase(Phase::Failed(message)));
+    }
+
+    /// Builds and validates the config an apply would run, **before** the running engine is torn
+    /// down. `Err` is the refusal, with the tables it got as far as building; `Ok(None)` means
+    /// there is no group credential — nothing will run, so nothing can be refused, and `start`
+    /// stages the tables instead.
+    fn prepare(
+        &self,
+        config: &EngineConfig,
+    ) -> Result<Option<CoreConfig>, Box<(BuiltTables, String)>> {
+        if !config.has_group() {
+            return Ok(None);
+        }
+        let client = match client_config(config) {
+            Ok(client) => client,
+            Err(message) => {
+                let built = BuiltTables {
+                    error: Some(message.clone()),
+                    ..BuiltTables::default()
+                };
+                return Err(Box::new((built, message)));
+            }
+        };
+        let mut built = BuiltTables::from_client_config(&client);
+        built.has_auth_token = config
+            .auth_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
+        match client.validate() {
+            Ok(()) => Ok(Some(client)),
+            Err(error) => {
+                let message = format!("{error}");
+                built.error = Some(message.clone());
+                Err(Box::new((built, message)))
+            }
+        }
+    }
+
+    /// A refresh the engine refused. The previous run, if any, keeps going: the message is the
+    /// whole answer, and the phase goes back to what it was — the handle said `Starting` when it
+    /// queued the job.
+    fn refuse_apply(&mut self, built: BuiltTables, message: String) {
+        self.record(built);
         self.log(LogLevel::Warn, format!("apply refused: {message}"));
-        self.emit(EngineEvent::ConfigError(message));
-        self.emit(EngineEvent::Phase(Phase::Stopped));
+        self.emit(EngineEvent::ConfigError(message.clone()));
+        match self.node_id.clone() {
+            Some(node_id) if self.running.is_some() => {
+                self.emit(EngineEvent::Phase(Phase::Running { node_id }));
+            }
+            _ => self.emit(EngineEvent::Phase(Phase::Failed(message))),
+        }
+    }
+
+    /// Records the tables of a config that cannot dial (no group), and warns when something is
+    /// staged. They are the tables a run *would* send; **nothing is validated** — there is nothing
+    /// to refuse a config that will not register anything, so a bad row is caught by the grouped
+    /// apply that follows, not here.
+    fn stage_services(&mut self, config: &EngineConfig) {
+        if config.services.is_empty() {
+            return;
+        }
+        let mut built = match client_config(config) {
+            Ok(client) => BuiltTables::from_client_config(&client),
+            Err(message) => BuiltTables {
+                error: Some(message),
+                ..BuiltTables::default()
+            },
+        };
+        built.has_auth_token = config
+            .auth_token
+            .as_deref()
+            .is_some_and(|token| !token.trim().is_empty());
+        let problem = built.error.clone();
+        self.record(built);
+
+        // Note the wording: `has_group()` is false both when no group is named *and* when its
+        // credential never reached the keychain, so the sentence names the credential, not the row.
+        let count = config.services.len();
+        let message = match problem {
+            Some(error) => format!("no group credential is loaded — {error}"),
+            None => format!(
+                "no group credential is loaded, so {count} configured service{} {} not active — \
+                 join a group, then apply again",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "is" } else { "are" },
+            ),
+        };
+        self.log(LogLevel::Warn, message.clone());
+        self.emit(EngineEvent::ConfigWarning(message));
     }
 
     fn record(&self, tables: BuiltTables) {
@@ -1822,13 +1997,16 @@ impl Worker {
             _ => self.log(LogLevel::Info, "engine stopped".to_owned()),
         }
         logs::end();
+        // The phase first, the status last. The handle resets its own idle status when it sees
+        // `Stopped` — from the config it is holding, which a refused apply may have replaced — and
+        // the run that actually existed has the last word on what it was dialling.
+        self.emit(ending);
         // A stopped engine has no session and no rows, whatever it reported a moment ago; a
         // failed one has no session either, so the control line never outlives the phase.
         self.emit(EngineEvent::Status(Box::new(idle_status(
             self.connection.clone(),
             self.dialling,
         ))));
-        self.emit(ending);
     }
 
     fn ensure_runtime(&mut self) -> Result<(), String> {
@@ -1922,7 +2100,10 @@ fn idle_status(connection: ConnectionStatus, dialling: bool) -> EngineStatus {
 /// [`Services::ssh_forward`], a published SSH server in [`Services::ssh`]. `validate()` runs on
 /// the result — M2 has services, so a config can now be complete — and its message is what the UI
 /// shows when it is not.
-fn client_config(config: &EngineConfig) -> Result<meshly_core_common::config::ClientConfig, String> {
+/// meshly-core's own client config: the value `meshly_core_client::run` receives.
+type CoreConfig = meshly_core_common::config::ClientConfig;
+
+fn client_config(config: &EngineConfig) -> Result<CoreConfig, String> {
     use meshly_core_common::config as core_config;
 
     let services = &config.services;
@@ -2400,6 +2581,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("meshly-engine-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir.join("identity.key")
+    }
+
+    /// A path that cannot exist: unique to this process, and never created.
+    fn absent_static_root() -> PathBuf {
+        temp_identity("absent-static-root").with_file_name("root-never-created")
     }
 
     fn snapshot(
@@ -3460,11 +3646,12 @@ mod tests {
         );
     }
 
-    /// The seam the app test reads: applying records exactly the tables the engine built, and an
-    /// apply that cannot start says why instead of pretending.
+    /// The seam the app test reads: an apply records exactly the tables the engine built. Without
+    /// a group the engine keeps running with the identity and stages them — services are not a
+    /// prerequisite for the client to be up.
     #[test]
-    fn an_apply_records_the_built_tables_and_rejects_an_incomplete_config() {
-        let identity = temp_identity("apply");
+    fn an_apply_without_a_group_stages_the_tables_and_keeps_the_engine_running() {
+        let identity = temp_identity("apply-no-group");
         let sink = Arc::new(Mutex::new(Vec::new()));
         let mut engine = Engine::new();
         engine.spy(Arc::clone(&sink));
@@ -3476,28 +3663,52 @@ mod tests {
             ..EngineConfig::default()
         });
 
-        // No group: nothing can register, and the engine says so.
         engine.apply_services(tables());
         assert!(engine.wait_settled(Duration::from_secs(10)));
-        assert_eq!(engine.phase(), &Phase::Stopped);
+        assert!(
+            matches!(engine.phase(), Phase::Running { .. }),
+            "a service with no group must not stop the client: {:?}",
+            engine.phase()
+        );
+        assert_eq!(
+            engine.status().control.phase,
+            ControlPhase::NotConfigured,
+            "no group means no session, not a failed one"
+        );
+        assert_eq!(engine.config_error(), None, "the engine accepted it");
         assert!(
             engine
-                .config_error()
-                .is_some_and(|message| message.contains("group")),
-            "{:?}",
-            engine.config_error()
+                .config_warning()
+                .is_some_and(|message| message.contains("no group credential is loaded")
+                    && message.contains("not active")
+                    && message.contains("join a group, then apply again")),
+            "the rows are staged, and the engine says so: {:?}",
+            engine.config_warning()
         );
         {
             let recorded = sink.lock().expect("spy");
             assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].expose, ["tcp"]);
             assert_eq!(recorded[0].consume, ["web"]);
             assert_eq!(recorded[0].ssh_forward, ["peer-shell"]);
-            assert!(!recorded[0].validated);
+            assert!(
+                !recorded[0].validated,
+                "staged tables are not a validated run"
+            );
+            assert_eq!(recorded[0].error, None);
         }
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+    }
 
-        // With one, the same tables validate and the engine starts.
+    /// With a group, the same tables validate and the engine records a run it will drive.
+    #[test]
+    fn an_apply_with_a_group_validates_and_records_the_tables() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::new();
+        engine.spy(Arc::clone(&sink));
         engine.configure(EngineConfig {
-            identity_path: engine.config().identity_path.clone(),
+            identity_path: Some(temp_identity("apply-group")),
             server: ServerTarget::SelfHosted {
                 url: None,
                 node_id: Some(node_id(Some(&temp_identity("apply-server")))
@@ -3516,9 +3727,10 @@ mod tests {
             // No discovery request from a test: the tables are what this asserts.
             offline: true,
         });
+
         engine.apply_services(engine.config().services.clone());
         let deadline = Instant::now() + Duration::from_secs(30);
-        while sink.lock().map(|recorded| recorded.len()).unwrap_or(0) < 2 {
+        while sink.lock().map(|recorded| recorded.len()).unwrap_or(0) < 1 {
             engine.poll();
             assert!(
                 Instant::now() < deadline,
@@ -3529,10 +3741,177 @@ mod tests {
         }
         {
             let recorded = sink.lock().expect("spy");
-            assert!(recorded[1].validated, "{:?}", recorded[1]);
-            assert_eq!(recorded[1].static_services, Vec::<String>::new());
-            assert_eq!(recorded[1].consume, ["web"]);
+            assert!(recorded[0].validated, "{:?}", recorded[0]);
+            assert_eq!(recorded[0].static_services, Vec::<String>::new());
+            assert_eq!(recorded[0].consume, ["web"]);
         }
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(30)));
+    }
+
+    /// A refused refresh is a message, not a teardown: the configuration that was running keeps
+    /// running, and the phase goes back to `Running`.
+    #[test]
+    fn a_refused_apply_keeps_the_running_config() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::new();
+        engine.spy(Arc::clone(&sink));
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("apply-refused")),
+            group_token: Some("group".to_owned()),
+            services: Services {
+                statics: Vec::new(),
+                ..tables()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+        engine.apply_services(engine.config().services.clone());
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        let started = sink.lock().expect("spy").len();
+
+        // A static root that does not exist is refused by validation. The name is unique to this
+        // process so a stray directory on the machine cannot turn the test green or red.
+        engine.configure(EngineConfig {
+            identity_path: engine.config().identity_path.clone(),
+            group_token: Some("group".to_owned()),
+            services: Services {
+                statics: vec![StaticRow {
+                    name: "gone".to_owned(),
+                    root_dir: absent_static_root(),
+                    allow_directory_listing: false,
+                    shared_secret: "s3cret".to_owned(),
+                    groups: Vec::new(),
+                    uuid: None,
+                }],
+                ..Services::default()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+        engine.apply_services(engine.config().services.clone());
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(
+            matches!(engine.phase(), Phase::Running { .. }),
+            "the refused refresh must not stop the old run: {:?}",
+            engine.phase()
+        );
+        assert!(
+            engine
+                .config_error()
+                .is_some_and(|message| message.contains("does not exist")),
+            "{:?}",
+            engine.config_error()
+        );
+        {
+            let recorded = sink.lock().expect("spy");
+            assert_eq!(
+                recorded.len(),
+                started + 1,
+                "the refused config is recorded once"
+            );
+            assert!(!recorded.last().expect("a record").validated);
+        }
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+    }
+
+    /// A manual Start is a request to bring this configuration up, so it validates exactly like an
+    /// apply and refuses with the engine's own message.
+    #[test]
+    fn a_manual_start_validates_the_config() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::new();
+        engine.spy(Arc::clone(&sink));
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("manual-start")),
+            group_token: Some("group".to_owned()),
+            services: Services {
+                statics: vec![StaticRow {
+                    name: "gone".to_owned(),
+                    root_dir: absent_static_root(),
+                    allow_directory_listing: false,
+                    shared_secret: "s3cret".to_owned(),
+                    groups: Vec::new(),
+                    uuid: None,
+                }],
+                ..Services::default()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+
+        engine.start();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(
+            matches!(engine.phase(), Phase::Failed(message) if message.contains("does not exist")),
+            "the refusal carries the engine's own message: {:?}",
+            engine.phase()
+        );
+        assert!(
+            engine
+                .config_error()
+                .is_some_and(|message| message.contains("does not exist")),
+            "{:?}",
+            engine.config_error()
+        );
+        assert_eq!(sink.lock().expect("spy").len(), 1);
+        assert!(!sink.lock().expect("spy")[0].validated);
+    }
+
+    /// Joining a group replaces the identity-only run: the same tables become a validated run and
+    /// the staging warning goes with the state that produced it.
+    #[test]
+    fn a_grouped_apply_clears_the_staged_warning() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::new();
+        engine.spy(Arc::clone(&sink));
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("staged-then-group")),
+            services: Services {
+                // No static root to check: one consumer row is the whole table.
+                statics: Vec::new(),
+                ..tables()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+        engine.apply_services(engine.config().services.clone());
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        assert!(
+            engine.config_warning().is_some(),
+            "with no group there is nothing to register"
+        );
+        assert_eq!(engine.config_error(), None);
+
+        // The same tables, now with a group: a validated run, not a staged one.
+        let mut grouped = engine.config().clone();
+        grouped.server = ServerTarget::SelfHosted {
+            url: None,
+            node_id: Some(
+                node_id(Some(&temp_identity("staged-server"))).expect("server node id"),
+            ),
+            addrs: Vec::new(),
+            relay_url: None,
+        };
+        grouped.group_token = Some("group".to_owned());
+        engine.configure(grouped);
+        engine.apply_services(engine.config().services.clone());
+        assert!(engine.wait_settled(Duration::from_secs(30)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        assert_eq!(
+            engine.config_warning(),
+            None,
+            "the grouped run replaced the staged one"
+        );
+        assert_eq!(engine.config_error(), None);
+        assert!(
+            sink.lock().expect("spy").last().expect("a record").validated,
+            "the grouped apply records a validated run"
+        );
+
         engine.stop();
         assert!(engine.wait_settled(Duration::from_secs(30)));
     }

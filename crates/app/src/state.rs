@@ -3124,16 +3124,6 @@ impl State {
         self.persist();
     }
 
-    /// Whether a launch would actually start something.
-    ///
-    /// Official mode needs nothing configured — meshly-core discovers the plane — but a
-    /// self-hosted install with an empty server block has nothing to dial yet, and launching into
-    /// an immediate failure is worse than staying `Idle` until the user fills it in.
-    pub fn auto_start_eligible(&self) -> bool {
-        self.store.connection.auto_start
-            && (self.store.connection.uses_cloud() || !self.store.connection.self_hosted.is_empty())
-    }
-
     /// The first-run checklist as it stands right now.
     pub fn onboarding_status(&self) -> OnboardingStatus {
         OnboardingStatus {
@@ -3170,11 +3160,15 @@ impl State {
 
     /// Starts the engine at launch, once, when the keychain has handed over everything it needs.
     ///
+    /// A launch starts whatever the document says, official or self-hosted: the identity loads
+    /// either way, and a config that cannot dial reports `Phase::Failed` with meshly-core's own
+    /// message instead of staying silently idle.
+    ///
     /// Returns whether it started one. Never writes the document and never marks the config dirty:
     /// launching is not an edit. A person's start, stop or Apply before [`StoreEvent::SecretsReady`]
     /// lands sets [`State::auto_start_done`] first, so this cannot override them.
     pub fn maybe_auto_start(&mut self) -> bool {
-        if self.auto_start_done || !self.auto_start_eligible() || self.engine.is_running() {
+        if self.auto_start_done || !self.auto_start_enabled() || self.engine.is_running() {
             self.auto_start_done = true;
             return false;
         }

@@ -43,7 +43,7 @@ The usability batch that closed this file's first draft shipped:
 
 - **Today:** a consumer row is saved with a `local_bind` (`127.0.0.1:19090` for `files`, `:0` for an
   SSH forward). If that port is taken — another meshly row, an unrelated server, a stale process —
-  the engine tries the bind after **Apply & Start** and reports the failure as a row error. The
+  the engine tries the bind on the next start or apply and reports the failure as a row error. The
   person has already left the form; the fix is to work out which row asked for the port and retype
   it.
 - **Gap:** nothing checks the address before the engine does, and nothing suggests a free one.

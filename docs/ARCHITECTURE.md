@@ -127,10 +127,10 @@ UI thread ── Job::Start(config) ──▶ rune::task::serve thread `meshly-e
   file.
 
 What is still missing by design: with no services configured `EngineStatus::consumers` is empty —
-never filled with placeholders. A control plane is always *resolvable* (official is the default and
-meshly-core discovers it), so the engine's connection status simply reports "not resolved yet"
-until a run gets that far; a self-hosted mode with neither a URL nor a NodeID is refused with a
-sentence naming the Preferences card rather than dialling nothing.
+never filled with placeholders. Whether the engine dials is decided by a group credential, not by a
+service table: with no group it runs with the identity, stages the rows and reports
+`ControlPhase::NotConfigured`; with a group, a self-hosted mode that names neither a URL nor a
+NodeID is refused with a sentence naming the Preferences card rather than dialling nothing.
 
 ## Threading
 
@@ -190,9 +190,16 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
 
 - **`engine` owns the tables.** `EngineConfig::services` is a typed `Services` value (`expose`,
   `statics`, `ssh`, `consume`, `ssh_forward`); `client_config` turns it into meshly-core's
-  `ClientConfig`, calls `validate()` and surfaces the message as `EngineEvent::ConfigError` instead of
-  starting a half-configured engine. `Engine::apply_services` sends one job that tears the previous
-  run down (cancel, join, endpoint closed) before binding anything new.
+  `ClientConfig`. Every start validates it — a refusal is `EngineEvent::ConfigError` plus
+  `Phase::Failed`, never a half-configured engine — and an apply builds and validates *before*
+  tearing the previous run down, so a refused refresh leaves the working config running and the
+  value that passed the check is the one `run` receives. A config with no group credential never
+  reaches `run` (meshly-core has no scope key to dial with): the engine stays identity-only,
+  records the staged tables and emits `EngineEvent::ConfigWarning`. Those tables are recorded
+  **without validation** — with nothing to register there is nothing to refuse, so a malformed row
+  is caught by the grouped apply that follows, not by the identity-only start.
+  `Engine::apply_services` sends one job that replaces the run (cancel, join, endpoint closed, then
+  the new config).
 - **A test seam that the UI cannot reach.** `Engine::spy` records a `BuiltTables` read back out of
   the `ClientConfig` the engine actually handed to `run`; the app's login-free flow test asserts the
   table shapes through it.

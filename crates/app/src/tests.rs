@@ -141,6 +141,14 @@ fn app_runtime() -> Runtime<State> {
 /// The same app on a taller virtual display: the Services page is long, and a headless test that
 /// has to click a row near its bottom must not depend on a scroll position.
 fn app_runtime_sized(size: (f32, f32)) -> Runtime<State> {
+    // A secret written by an earlier test must not decide this one. The seam is process-wide, and
+    // `legacy_group_token` reads the same keychain reference the self-hosted control-plane token is
+    // filed under: a leftover token would make every later test's engine dial a group it never
+    // joined. Wiping here keeps each runtime's keychain its own, without giving each one a seam
+    // the tests cannot assert against.
+    for reference in secrets().references() {
+        let _ = secrets().delete(&reference);
+    }
     let mut rt = crate::app_with(engine_state).headless_runtime(size, Env::new(true, 1.0));
     // `State::new` follows the OS language; these assertions read the English catalog.
     rt.update(|s, _| {
@@ -724,7 +732,7 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     assert!(node(&tree, "consume-row-0").is_some() && node(&tree, "consume-row-1").is_some());
     assert_eq!(
         node(&tree, "services-dirty").and_then(|n| n.label.as_deref()),
-        Some("Configuration changed — press Apply & Start to restart the engine."),
+        Some("Configuration changed — apply it to update the engine."),
         "adding a row marks the engine's config stale"
     );
 
@@ -742,6 +750,19 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
             .enabled
             .contains_key(&rt.state.store.direct[0].key())
     );
+
+    // A group credential — from the keychain, not from any account — is what makes these tables
+    // a run rather than a staging area. Nobody signs in in this flow.
+    rt.update(|s, _| {
+        s.secrets.insert(
+            secret_reference(SecretScope::Group, "", "flow"),
+            "flow-password".to_owned(),
+        );
+        s.store.groups.push(StoredGroup {
+            name: "flow".to_owned(),
+            kind: GroupSecretKind::Password,
+        });
+    });
 
     // Apply & Start.
     click(&mut rt, "services-apply");
@@ -833,6 +854,63 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     println!("stop took {:?}", started.elapsed());
 }
 
+/// A staged config is an advisory, not a refusal: the engine is running with the identity and the
+/// Services bar says only what is not registered yet.
+#[test]
+fn a_staged_config_draws_a_warning_not_a_refusal() {
+    let _guard = lock_locale();
+    let message = "no group credential is loaded, so 1 configured service is not active";
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| {
+        s.tab = Tab::Services;
+        // The handle's own state machine, so this test does not race a keychain or a thread: the
+        // worker's sentence is what the bar renders. The sentence itself is covered end to end in
+        // `an_expose_row_is_validated_and_reaches_the_engine_tables`.
+        s.engine.apply(EngineEvent::ConfigWarning(message.to_owned()));
+    });
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    let expected = format!("Not serving yet: {message}");
+    assert_eq!(
+        node(&tree, "services-engine-warning").and_then(|n| n.label.as_deref()),
+        Some(expected.as_str())
+    );
+    assert!(
+        node(&tree, "services-engine-error").is_none(),
+        "staging is not a refused apply"
+    );
+}
+
+/// A refused apply while the engine is running must not claim the rows on screen are live: the bar
+/// says the previous configuration is what runs, and the engine's sentence sits under it.
+#[test]
+fn a_refused_apply_says_the_previous_configuration_is_running() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| {
+        s.tab = Tab::Services;
+        s.engine.apply(EngineEvent::Phase(Phase::Running {
+            node_id: meshly_engine::NodeId::new(FAKE_NODE),
+        }));
+        s.engine.apply(EngineEvent::ConfigError(
+            "validation: client config missing group_token or [[join]]".to_owned(),
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "services-dirty").and_then(|n| n.label.as_deref()),
+        Some("The engine is running the previous configuration."),
+        "the rows on screen are not the config that is running"
+    );
+    assert_eq!(
+        node(&tree, "services-engine-error").and_then(|n| n.label.as_deref()),
+        Some("Apply refused: validation: client config missing group_token or [[join]]")
+    );
+}
+
 /// The public-publishing block on a static row: group-only by default, one press mints meshly-core's
 /// own uuid, the identifier is masked until asked for, and the engine's three phases each draw
 /// their own line.
@@ -868,7 +946,7 @@ fn a_static_rows_public_uuid_is_minted_masked_and_status_drawn() {
     // words, right under the button that was just pressed.
     assert_eq!(
         node(&tree, "static-0-public-dirty").and_then(|n| n.label.as_deref()),
-        Some("Configuration changed — press Apply & Start to restart the engine.")
+        Some("Configuration changed — apply it to update the engine.")
     );
     assert!(
         node(&tree, "static-0-uuid").is_none(),
@@ -1153,9 +1231,47 @@ fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
         std::thread::sleep(Duration::from_millis(2));
     }
     let built = sink.lock().expect("spy").last().cloned().expect("a config");
-    // The config itself is unvalidated (nothing here typed a control plane, and meshly-core wants
-    // a group token — the login-free flow test covers that); the table is what this test is about.
+    // The config itself is staged (no group joined here), so it is recorded without validation;
+    // the table is what this test is about, and the login-free flow test covers a validated run.
     assert_eq!(built.expose, ["console"], "the row is a [[expose]] table");
+
+    // The user's own path: a local TCP row and no group. The engine is up with the identity, so
+    // this is an advisory — not `services-engine-error` — and the button offers a refresh.
+    wait_for(&mut rt, "the staging warning", |s| {
+        s.engine.config_warning().is_some()
+    });
+    rt.frame(1.0 / 60.0);
+    let expected_warning = rt
+        .state
+        .engine
+        .config_warning()
+        .map(|message| format!("Not serving yet: {message}"));
+    let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "services-engine-error").is_none(),
+        "a row with no group is staged, not refused"
+    );
+    assert_eq!(
+        node(&tree, "services-engine-warning").and_then(|n| n.label.as_deref()),
+        expected_warning.as_deref(),
+        "the bar repeats the engine's own sentence"
+    );
+    assert_eq!(
+        node(&tree, "services-apply").and_then(|n| n.label.as_deref()),
+        Some("Apply changes"),
+        "the engine is up, so the button refreshes instead of starting"
+    );
+
+    // The Overview is the landing page, so it carries the same fact.
+    rt.update(|s, _| s.tab = Tab::Overview);
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "overview-engine-warning").is_some(),
+        "the landing page names the staged services too"
+    );
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.frame(1.0 / 60.0);
 
     // Switching it off keeps the row and its secret, and takes it out of the tables.
     click(&mut rt, "expose-0-enabled");
@@ -1171,19 +1287,19 @@ fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
         "a disabled row is not handed to the engine"
     );
     assert!(rt.state.dirty, "the switch is a table change");
+
+    // The last row switched off: the apply stages an empty table set, so the engine stays up and
+    // there is no table to record — nothing is published, so nothing can be staged.
     click(&mut rt, "services-apply");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while sink.lock().map(|built| built.len()).unwrap_or(0) < 2 {
-        rt.frame(1.0 / 60.0);
-        assert!(Instant::now() < deadline, "the second apply never built");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let built = sink.lock().expect("spy").last().cloned().expect("a config");
+    wait_for(&mut rt, "the empty apply to settle", |s| {
+        matches!(s.engine.phase(), Phase::Running { .. }) && s.engine.config_warning().is_none()
+    });
     assert_eq!(
-        built.expose,
-        Vec::<String>::new(),
-        "the row is switched off, so no [[expose]] table"
+        sink.lock().expect("spy").len(),
+        1,
+        "an empty table set has no tables to record"
     );
+    assert_eq!(rt.state.engine.config_error(), None);
 
     // Removing the row takes its secret with it — the keychain is not left holding an orphan.
     rt.update(|s, _| s.remove_expose(0));
@@ -2394,7 +2510,7 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
     let tree = nodes(&mut rt);
     assert_eq!(
         node(&tree, "pair-added").and_then(|n| n.label.as_deref()),
-        Some("Imported web. Press Apply & Start to connect it.")
+        Some("Imported web. Apply it on the Services tab to connect it.")
     );
     assert!(
         node(&tree, "pair-adopted").is_some(),
@@ -2639,7 +2755,7 @@ fn the_pairing_card_renders_from_the_chinese_catalog() {
     );
     assert_eq!(
         node(&tree, "pair-added").and_then(|n| n.label.as_deref()),
-        Some("已导入 web。点击「应用并启动」即可连接。")
+        Some("已导入 web。在服务页应用配置即可连接。")
     );
 }
 
@@ -4236,7 +4352,6 @@ fn a_launch_starts_the_engine_once_the_keychain_answers() {
         );
     });
     assert!(rt.state.auto_start_enabled(), "a fresh install starts it");
-    assert!(rt.state.auto_start_eligible());
     assert!(!rt.state.dirty);
     assert!(!rt.state.engine.is_running());
 
@@ -4269,8 +4384,9 @@ fn a_launch_starts_the_engine_once_the_keychain_answers() {
     rt.update(|s, _| s.engine.stop());
 }
 
-/// The switch, a person's Stop, and a self-hosted install with nothing to dial: three reasons a
-/// launch stays idle.
+/// The switch and a person's Stop: the two reasons a launch stays idle. Everything else starts —
+/// including a self-hosted install still missing its server, which now reports its failure instead
+/// of staying silent.
 #[test]
 fn a_launch_stays_idle_when_the_document_or_the_person_says_so() {
     let _guard = lock_locale();
@@ -4280,7 +4396,6 @@ fn a_launch_stays_idle_when_the_document_or_the_person_says_so() {
     // Switched off.
     rt.update(|s, _| s.set_auto_start(false));
     assert!(!rt.state.auto_start_enabled());
-    assert!(!rt.state.auto_start_eligible());
     rt.update(|s, _| started.set(s.maybe_auto_start()));
     assert!(!started.get());
     assert!(!rt.state.engine.is_running());
@@ -4297,24 +4412,15 @@ fn a_launch_stays_idle_when_the_document_or_the_person_says_so() {
         "a manual stop is a decision, not a gap to be filled"
     );
 
-    // Self-hosted with no server: nothing to dial, and launching into an immediate failure is
-    // worse than staying idle until the form is filled in.
+    // Self-hosted with no server: the launch still tries. The identity loads either way, and a
+    // config that cannot dial reports its own failure instead of leaving a silent idle app.
     rt.update(|s, _| {
         s.store.connection.mode = meshly_store::ConnectionMode::SelfHosted;
         s.store.connection.self_hosted = meshly_store::SelfHostedSettings::default();
         s.auto_start_done = false;
     });
-    assert!(!rt.state.auto_start_eligible());
     rt.update(|s, _| started.set(s.maybe_auto_start()));
-    assert!(!started.get());
-    assert!(!rt.state.engine.is_running());
-
-    // Configured, it is eligible again.
-    rt.update(|s, _| {
-        s.store.connection.self_hosted.url = Some("https://mesh.example.com".to_owned());
-        s.auto_start_done = false;
-    });
-    assert!(rt.state.auto_start_eligible());
+    assert!(started.get(), "the launch starts whatever the server block says");
 }
 
 /// A capture, a script and a test draw and assert: the batch that would start an engine is
