@@ -17,6 +17,13 @@
 //! them unless the `tooling` feature is enabled, which is Rune's own rule.
 
 #![forbid(unsafe_code)]
+// Windows: a shipped build is a GUI application, not a console one. Without this, double-clicking
+// `meshly.exe` (or anything that launches it without a console — the installer, a shortcut, the
+// updater's relaunch) puts a console window behind the app that shows nothing a user can act on,
+// only wgpu's adapter line, and leaves with it. Debug builds keep the console so `cargo run`,
+// `--snap` and `--tree` still print where a developer expects; the headless tooling is the only
+// thing that writes to stdout (Rune drops it from release builds unless `tooling` is on).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 // `ld` says the object file is large enough that exception-handling offsets no longer fit its
 // compact unwind table. The engine now embeds meshly-core's discovery client (an HTTPS stack) so
 // the control plane can be resolved from a URL, and that is where the size comes from. It is a

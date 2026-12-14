@@ -134,6 +134,14 @@ The same trap as the umbrella's `brand/icon.svg`: the copy is the input, not the
 of the window's 1000×680). That is why `System::poll` gives AppKit the name on its first frame and
 installs the tray one frame later — keep that order.
 
+**Windows ships as a GUI binary.** `main.rs` carries
+`#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`; without it the
+release `.exe` is a console program and Explorer opens a black console behind the window (it shows
+nothing but wgpu's adapter line and closes with the app). Debug builds keep the console — that is
+where `--snap`/`--tree`/`--list-scenes` print — so a Windows developer sees the window only in a
+release build. Consequence of the GUI subsystem: a shipped build has no stdout/stderr, so anything
+that must survive a crash on Windows belongs in the panic hook, not in an `eprintln!`.
+
 ## Self-update
 
 A release is two artefacts that must agree: every binary embeds an Ed25519 verifying key at
