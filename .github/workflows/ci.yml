@@ -30,7 +30,7 @@ jobs:
     name: build + test (macOS)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # No toolchain action: rustup installs the channel pinned in
       # rust-toolchain.toml (1.99.1 + clippy/rustfmt), so CI and local builds
@@ -57,7 +57,7 @@ jobs:
     name: build (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the pinned toolchain
         run: cargo --version

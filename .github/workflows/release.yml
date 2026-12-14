@@ -21,7 +21,7 @@ jobs:
       tag: ${{ steps.ver.outputs.tag }}
       signing: ${{ steps.signing.outputs.signing }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: ver
         shell: bash
         run: |
@@ -105,7 +105,7 @@ jobs:
             format: zip
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -186,7 +186,7 @@ jobs:
           Get-Item "${{ matrix.archive }}" | Format-List Name, Length
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.platform }}
           path: ${{ matrix.archive }}
@@ -196,7 +196,7 @@ jobs:
     needs: [check-version, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -219,7 +219,7 @@ jobs:
             libsecret-1-dev
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -263,7 +263,7 @@ jobs:
             macos-aarch64 macos-x86_64 linux-x86_64 windows-x86_64
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.check-version.outputs.tag }}
           name: ${{ needs.check-version.outputs.tag }}
