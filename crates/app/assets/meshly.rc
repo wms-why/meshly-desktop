@@ -1,0 +1,7 @@
+// The executable's own icon: Explorer, a shortcut, the taskbar and Alt+Tab read it from here, and
+// `build.rs` compiles this file into the binary (Windows targets only). `AppIcon.ico` is generated
+// from `icon.svg` by `scripts/make-icon --ico` and committed, so a build needs no browser.
+//
+// The id is `1` because that is what `rune::set_app_icon_resource` is given in `src/main.rs`: Rune
+// loads the same resource with `LoadImageW` at the sizes a window shows. Change one, change both.
+1 ICON "AppIcon.ico"

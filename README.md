@@ -244,7 +244,7 @@ scripts/mac-app                       # release build -> target/meshly.app, ad h
 scripts/mac-app --debug               # debug binary (keeps --snap/--tree in the bundle)
 scripts/mac-app --install             # …and put it in ~/Applications, then open it
 scripts/mac-app --sign "Developer ID Application: …" --notarize meshly
-scripts/make-icon                     # re-render AppIcon.icns from assets/icon.svg
+scripts/make-icon                     # re-render AppIcon.icns/.ico from assets/icon.svg
 ```
 
 The bundle carries the Tauri client's identifier (`link.meshly.client`), so upgrading keeps the
@@ -270,7 +270,8 @@ Every Rune dependency **and every `[patch.crates-io]` entry** in `Cargo.toml` ca
 `rev`. Cargo does not inherit patches from a git dependency: one line drifting means two copies of
 Rune, or a patch silently not applied. Verify with `scripts/check_rune_pins.py
 scripts/mac-app        the bundle: build, Info.plist, icon, sign, notarise, install
-scripts/make-icon      assets/icon.svg -> assets/AppIcon.icns (headless Chromium + iconutil)` (bump procedure:
+scripts/make-icon      assets/icon.svg -> assets/AppIcon.icns + AppIcon.ico (headless Chromium;
+                       iconutil packs the .icns, scripts/make_ico.py the .ico)` (bump procedure:
 [`AGENTS.md`](AGENTS.md)).
 
 ## Build
@@ -372,9 +373,10 @@ Cargo.toml             workspace root: Rune pin, [patch.crates-io], profiles
 rust-toolchain.toml    1.99.1, matching Rune
 rune.toml              `rune dev` config (hot-patch regions, bin name)
 scripts/check_rune_pins.py
+scripts/make_ico.py     PNGs -> .ico (called by scripts/make-icon)
 crates/
   app/                 the binary `meshly`: State, view, scenes, i18n catalogs (locales/),
-                       assets/ (AppIcon.icns + the icon master)
+                       assets/ (AppIcon.icns/.ico + the icon master; build.rs embeds the .ico)
   theme/               meshly's design language as a Rune kit theme (light + dark)
   engine/              the only crate that names meshly-core: engine thread + typed events
   net/                 meshly-web client: reqwest + cookie jar, browser handoff (M4: real)

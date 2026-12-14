@@ -323,7 +323,11 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   copied from the Tauri shell's `icon-source.svg` — change one, change both) is rendered by
   `scripts/make-icon` into ten sizes with a headless Chromium and packed with `iconutil`. Each size is
   drawn from the vector: `sips` cannot rasterise SVG, and downsampling one bitmap leaves the 16 px
-  representation grey. The `.icns` is committed, so a build never needs a browser.
+  representation grey. The `.icns` is committed, so a build never needs a browser. The same master
+  also yields `AppIcon.ico` for Windows (`scripts/make_ico.py` packs the sizes into the container:
+  bitmaps up to 128 px, the 256 px entry as a PNG), which `crates/app/build.rs` compiles into the
+  `.exe` through `assets/meshly.rc` and `main` names with `rune::set_app_icon_resource` — Explorer
+  and a shortcut read the file's resource, the taskbar and Alt+Tab the one Rune names.
 - **The window frame is filed before the tray exists.** `rune_mac::remember_frame` gives the autosave
   name to *every* `NSWindow` and the last one wins the defaults key; the tray's status-bar window is
   one of them, and the first attempt saved its 38×33 frame instead of the window's 1000×680. So

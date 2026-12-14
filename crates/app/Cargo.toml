@@ -18,6 +18,13 @@ hot = ["rune/hot"]
 # `codegen` turns locales/*.json into a Rust catalog at build time (compile-time-checked keys).
 rune-i18n = { workspace = true, features = ["codegen"] }
 
+# Compiles `assets/meshly.rc` (the app icon) into a Windows executable. Not under
+# `[target.'cfg(windows)'.build-dependencies]`: Cargo picks *build*-dependencies by the **host**, so
+# that table would only cover a native Windows build and a cross-compile from macOS or Linux would
+# fail on the missing crate. `build.rs` asks `CARGO_CFG_TARGET_OS` instead and compiles nothing
+# unless the target is Windows.
+embed-resource = "3.0"
+
 [dev-dependencies]
 # Only the headless tests read the accessibility snapshot the way `--tree` writes it.
 serde_json = "1"

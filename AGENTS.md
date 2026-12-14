@@ -17,7 +17,7 @@ cargo run -- --tree /tmp/t.json --scene services
 python3.12 scripts/check_rune_pins.py --rune-manifest /tmp/rune-Cargo.toml
 scripts/mac-app                       # target/meshly.app, ad hoc signed
 scripts/mac-app --install             # ~/Applications + open
-scripts/make-icon                     # AppIcon.icns from assets/icon.svg (needs a browser)
+scripts/make-icon                     # AppIcon.icns + AppIcon.ico from assets/icon.svg (browser)
 ```
 
 The pins script needs Python 3.11+ (`tomllib`); macOS's `/usr/bin/python3` is older, so use
@@ -126,8 +126,18 @@ and must stay equal to `system::APP_ID`: macOS keeps the login item and the noti
 bundle id, so changing it throws away what a person already granted.
 
 `crates/app/assets/icon.svg` is a copy of `the legacy client/icons/icon-source.svg`. Change one,
-change both — and re-run `scripts/make-icon`, whose `.icns` is committed so a build needs no browser.
-The same trap as the umbrella's `brand/icon.svg`: the copy is the input, not the original.
+change both — and re-run `scripts/make-icon`, whose `.icns` and `.ico` are committed so a build needs
+no browser. The same trap as the umbrella's `brand/icon.svg`: the copy is the input, not the original.
+
+**Windows gets the icon as a Win32 resource, and Rune will not find it on its own.**
+`crates/app/assets/AppIcon.ico` (same master, `scripts/make-icon --ico`) is compiled into the `.exe`
+by `build.rs` from `assets/meshly.rc`, which names it id `1`; `main` passes that id to
+`rune::set_app_icon_resource`, the only thing that makes the title bar, taskbar and Alt+Tab load it —
+a window with no named resource shows Windows' generic icon even when the file carries ours.
+`embed-resource` is a plain `[build-dependencies]` entry on purpose: Cargo selects *target-specific
+build*-dependencies by **host**, so `[target.'cfg(windows)'.build-dependencies]` would compile the
+crate for a native Windows build and leave a cross-compile from macOS or Linux without it. `build.rs`
+asks `CARGO_CFG_TARGET_OS` and compiles nothing unless the target is Windows.
 
 **The window frame is filed before the tray exists.** `rune_mac::remember_frame` names *every*
 `NSWindow` and the last one wins; a tray's status-bar window is one of them (it saved 38×33 instead

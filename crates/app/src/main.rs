@@ -63,6 +63,12 @@ fn main() {
     // Start the GPU/shader work before the event loop builds the first window (macOS: the
     // precompiled Metal shaders). A no-op elsewhere.
     rune::prewarm_gpu();
+    // Windows: the icon every window shows in its title bar, on the taskbar and in Alt+Tab comes
+    // from the executable's own resource (`assets/meshly.rc`, compiled in by `build.rs`), loaded by
+    // `LoadImageW` at whatever size Windows asks for. Rune does not read the exe's icon by
+    // itself, so without this the file carries ours and the taskbar shows Windows' generic one.
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(system::ICON_RESOURCE);
     app().run();
 }
 

@@ -1,7 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="meshly">
   <title>meshly</title>
   <!--
-    The app icon's master, rendered into AppIcon.icns by `scripts/make-icon`.
+    The app icon's master, rendered into AppIcon.icns and AppIcon.ico
+    by `scripts/make-icon`.
     Copied verbatim from meshly-client's src-tauri/icons/icon-source.svg
     (the Tauri shell's copy) so this repo needs no sibling checkout to
     rebuild it — change one, change both. The mark from brand/icon.svg

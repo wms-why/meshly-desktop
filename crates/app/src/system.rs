@@ -39,6 +39,12 @@ use crate::state::PublishKind;
 /// made instead of leaving it behind and being asked again.
 pub const APP_ID: &str = "link.meshly.client";
 
+/// The Win32 icon resource the executable carries: `1` in `assets/meshly.rc`, which `build.rs`
+/// compiles in on a Windows target. `main` names it with `rune::set_app_icon_resource`, so the
+/// title bar, the taskbar and Alt+Tab load the same icon Explorer draws for the file.
+#[cfg(target_os = "windows")]
+pub const ICON_RESOURCE: u16 = 1;
+
 /// What the tray asks the app to do. The tray's own thread only queues these; `State::poll` applies
 /// them on the frame thread, which is the only place that may call into `Tx` or the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
