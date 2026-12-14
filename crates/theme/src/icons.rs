@@ -64,11 +64,62 @@ pub static SHARE: Icon = Icon {
     body: r#"<circle cx="4.2" cy="4.4" r="1.9" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="4.2" cy="11.6" r="1.9" stroke="currentColor" stroke-width="1.2" fill="none"/><circle cx="12.4" cy="8" r="1.9" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M6.1 5.4L10.5 7.2M6.1 10.6L10.5 8.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
 };
 
+/// The brand mark: the app icon's two arches and their nodes, as a stroke so it takes the
+/// accent like every other glyph here. Drawn on a 24 box — the icon's own 240-wide geometry at
+/// a tenth of the size.
+pub static MARK: Icon = Icon {
+    name: "meshly-mark",
+    view: 24.0,
+    body: r#"<path d="M4 16V8Q4 4 8 4Q12 4 12 8V16M12 8Q12 4 16 4Q20 4 20 8V16" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="4" cy="16" r="1.4" fill="currentColor"/><circle cx="8" cy="4" r="1.4" fill="currentColor"/><circle cx="12" cy="8" r="1.4" fill="currentColor"/><circle cx="16" cy="4" r="1.4" fill="currentColor"/><circle cx="20" cy="16" r="1.4" fill="currentColor"/>"#,
+};
+
+/// Play: the engine's start action.
+pub static PLAY: Icon = Icon {
+    name: "meshly-play",
+    view: 16.0,
+    body: r#"<path d="M5.4 3.3L12.5 8L5.4 12.7Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Two links: reaching another device directly.
+pub static LINK: Icon = Icon {
+    name: "meshly-link",
+    view: 16.0,
+    body: r#"<path d="M6.9 9.1L9.1 6.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M8.7 5.3L10 4A2.3 2.3 0 0 1 13.3 7.3L12 8.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/><path d="M7.3 10.7L6 12A2.3 2.3 0 0 1 2.7 8.7L4 7.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// A paper plane: publishing this machine's services to the mesh.
+pub static SEND: Icon = Icon {
+    name: "meshly-send",
+    view: 16.0,
+    body: r#"<path d="M13.6 2.4L7.5 8.5M13.6 2.4L9.7 13.6L7.5 8.5L2.4 6.3Z" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Four tiles: what this install may do, with or without an account.
+pub static GRID: Icon = Icon {
+    name: "meshly-grid",
+    view: 16.0,
+    body: r#"<rect x="2.6" y="2.6" width="4.6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.2" fill="none"/><rect x="8.8" y="2.6" width="4.6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.2" fill="none"/><rect x="2.6" y="8.8" width="4.6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.2" fill="none"/><rect x="8.8" y="8.8" width="4.6" height="4.6" rx="1.2" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
+};
+
+/// An info mark: the note a card shows when it has nothing to list yet.
+pub static INFO: Icon = Icon {
+    name: "meshly-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M8 7.4V11" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="8" cy="5" r="0.8" fill="currentColor"/>"#,
+};
+
+/// A list: the first-run checklist.
+pub static CHECKLIST: Icon = Icon {
+    name: "meshly-checklist",
+    view: 16.0,
+    body: r#"<path d="M2.8 4.4H4.4M6.8 4.4H13.2M2.8 8H4.4M6.8 8H13.2M2.8 11.6H4.4M6.8 11.6H13.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+
 /// Every app glyph, for the test that keeps them square and tintable.
 pub static NAV: [&Icon; 5] = [&OVERVIEW, &SERVICES, &DEVICES, &PREFERENCES, &KEY];
 
 /// Every glyph this file declares, navigation and controls alike.
-pub static ALL: [&Icon; 8] = [
+pub static ALL: [&Icon; 15] = [
     &OVERVIEW,
     &SERVICES,
     &DEVICES,
@@ -77,4 +128,11 @@ pub static ALL: [&Icon; 8] = [
     &EYE,
     &EYE_OFF,
     &SHARE,
+    &MARK,
+    &PLAY,
+    &LINK,
+    &SEND,
+    &GRID,
+    &INFO,
+    &CHECKLIST,
 ];

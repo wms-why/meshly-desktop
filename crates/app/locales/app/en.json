@@ -50,6 +50,7 @@
   "overview.identity.title": "NodeID",
   "overview.identity.value": "Not connected yet",
   "overview.identity.help": "Read from identity.key by meshly-core in process — the same string `meshly-core-client id` prints. Nothing on this screen needs an account.",
+  "overview.engine.title": "Engine",
   "overview.engine.start": "Start engine",
   "overview.engine.stop": "Stop engine",
   "overview.engine.control": "Control plane: {{state}}",

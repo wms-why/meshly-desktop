@@ -181,6 +181,13 @@ const fn face(size: f32, weight: f32, line: f32) -> TextStyle {
 /// A section or card title (`Publish`, `Direct connections`): the web's `text-sm font-medium`.
 pub const SECTION_TITLE: TextStyle = face(13.0, 560.0, 20.0);
 
+/// A page's own name, at the top of the page: the largest type the app sets. It replaces the
+/// window toolbar's title, so it has to carry the page on its own.
+pub const PAGE_TITLE: TextStyle = face(20.0, 620.0, 28.0);
+
+/// A card's title, one step under the page's: a card names a thing, the page names the screen.
+pub const CARD_TITLE: TextStyle = face(15.0, 600.0, 22.0);
+
 fn type_scale() -> Type {
     Type {
         ui: face(13.0, 440.0, 20.0),

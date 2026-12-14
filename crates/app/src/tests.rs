@@ -257,12 +257,11 @@ fn the_shell_has_a_sidebar_and_four_named_tabs() {
         assert_eq!(row.label.as_deref(), Some(view::tab_title(tab).as_str()));
     }
 
-    // The toolbar names the open tab, and the engine badge states the phase.
-    assert!(
-        nodes
-            .iter()
-            .any(|n| n.role == "toolbar" && n.label.as_deref() == Some("Overview")),
-        "the toolbar names the open tab: {:?}",
+    // The page header names the open tab, and the engine status states the phase.
+    assert_eq!(
+        node(&nodes, "page-title").and_then(|n| n.label.as_deref()),
+        Some("Overview"),
+        "the page header names the open tab: {:?}",
         labels(&nodes)
     );
     assert_eq!(
@@ -349,11 +348,10 @@ fn every_tab_page_mounts_and_names_itself() {
 
         let title = view::tab_title(tab);
         let nodes = nodes(&mut rt);
-        assert!(
-            nodes
-                .iter()
-                .any(|n| n.role == "toolbar" && n.label.as_deref() == Some(title.as_str())),
-            "{tab:?} names itself in the toolbar"
+        assert_eq!(
+            node(&nodes, "page-title").and_then(|n| n.label.as_deref()),
+            Some(title.as_str()),
+            "{tab:?} names itself in its page header"
         );
         // Every tab says what will live there, so no screen is a blank box.
         assert!(
@@ -427,11 +425,10 @@ fn the_language_control_switches_the_catalog() {
         Some("概览"),
         "the sidebar re-rendered in Chinese"
     );
-    assert!(
-        nodes
-            .iter()
-            .any(|n| n.role == "toolbar" && n.label.as_deref() == Some("偏好设置")),
-        "the toolbar followed the language"
+    assert_eq!(
+        node(&nodes, "page-title").and_then(|n| n.label.as_deref()),
+        Some("偏好设置"),
+        "the page header followed the language"
     );
 
     // Leave the shared translator on the source locale for whichever test runs next.
@@ -3371,6 +3368,9 @@ fn the_web_override_saves_refuses_and_resets() {
     let _guard = lock_locale();
     let mut rt = app_runtime();
     rt.update(|s, _| s.tab = Tab::Preferences);
+    // Preferences is taller than the default window, and focusing a field scrolls it into view:
+    // give this test a taller frame so the whole Connection card stays in it while it works.
+    rt.set_viewport((SIZE.0, 1400.0), 1.0);
     rt.frame(1.0 / 60.0);
 
     fill(&mut rt, "connection-web", "https://Staging.meshly.example/");

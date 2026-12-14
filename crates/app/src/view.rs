@@ -3,13 +3,20 @@
 //! ## Shape
 //!
 //! ```text
-//! SplitView                     rune_kit::shell — sidebar, main pane, toolbar band
+//! SplitView                     rune_kit::shell — sidebar and main pane, no toolbar band
 //! ├── Sidebar                   brand row, four nav rows, engine status footer
-//! └── Toolbar + page            toolbar: the tab's name, the engine badge
-//!     └── scroll page root      key = `page-<tab>`; a test and `--tree` find it by key
-//!         ├── page title/subtitle
-//!         └── sections           surfaces (layer_01 fill + 1 px border), empty states
+//! └── page                      scroll page root; key = `page-<tab>`, a test and `--tree` find it
+//!     ├── page header           the tab's mark, name, subtitle and the engine's status
+//!     └── sections              surfaces (layer_01 fill + 1 px border), empty states
 //! ```
+//!
+//! ## The pieces every page is built from
+//!
+//! `page_header`, `card_header`, `surface`, `status_pill`, `chip`, `icon_plate`, `note`,
+//! `fact_row`, `info_card` and `empty_state` are the whole visual language: a page is a header
+//! and a column of cards, a card is an icon plate, a title and its rows, and every state in the
+//! app is one [`Tone`] drawn as a `status_pill`. A new screen reuses these rather than
+//! hand-rolling a second card style.
 //!
 //! ## Rules this file follows
 //!
@@ -30,9 +37,9 @@ use rune::{
     Align, ClipboardImage, ClipboardOffer, Color, Cx, El, FileDialogOptions, Icon, ImageFilter,
     ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
 };
-use rune_kit::shell::{Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
+use rune_kit::shell::{Sidebar, SidebarToggle, SplitView};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Kit, SegmentedControl, Switch,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
     TextInput,
 };
 
@@ -69,27 +76,18 @@ pub const FRAME_NAME: &str = "meshly-main";
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let dark = s.is_dark(cx.system_dark());
     let k = meshly_theme::kit(dark);
-
     let content = match s.tab {
         Tab::Overview => overview(s, k),
         Tab::Services => services(s, k),
         Tab::Devices => devices(s, k),
         Tab::Preferences => preferences(s, k),
     };
-
-    let toolbar = Toolbar::new().title(tab_title(s.tab)).trailing(
-        Badge::new(engine_status(s))
-            .variant(engine_badge(s))
-            .build(k)
-            .key("engine-badge"),
-    );
-
+    // No window toolbar: a page names itself where its content starts (`page_header`), so the
+    // shell is the sidebar and the page and nothing else.
     SplitView::new(content)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
-        .toolbar(toolbar)
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
-        .toolbar_in_panel()
         .sidebar_padding(10.0, 12.0)
         .sidebar_toggle(
             SidebarToggle::new()
@@ -129,70 +127,130 @@ fn wordmark(k: &Kit) -> El {
     row()
         .key("brand")
         .w_full()
-        .h(30.0)
+        .h(32.0)
         .gap(8.0)
         .center_y()
         .px(2.0)
-        .child(
-            el().size(8.0, 8.0)
-                .radius(4.0)
-                .fill(t.primary)
-                .a11y_hidden(),
-        )
+        .child(icon(&icons::MARK, 20.0).color(t.primary).a11y_hidden())
         .child(
             text("meshly")
-                .font(meshly_theme::SECTION_TITLE)
+                .font(meshly_theme::CARD_TITLE)
                 .color(k.c.text_base),
         )
 }
 
+/// One tab in the sidebar. The open tab carries the accent: a wash behind the row, accent ink,
+/// and a bar on its leading edge. `SidebarRow` cannot draw that — its selected state is the
+/// kit's neutral press fill — so the row is built here, with the key, name and list role the
+/// shell's own rows have.
 fn nav_row(s: &State, tab: Tab, k: &Kit) -> El {
-    SidebarRow::new(tab_title(tab))
-        .icon(tab_icon(tab))
-        .height(30.0)
-        .selected(s.tab == tab)
-        .on_select(move |s: &mut State, _: &mut Tx| s.tab = tab)
-        .build(k)
+    let t = tokens(k.dark);
+    let selected = s.tab == tab;
+    let (ink, glyph) = if selected {
+        (t.primary, t.primary)
+    } else {
+        (k.c.text_muted, k.c.icon_muted)
+    };
+    let mut base = row()
         .key(tab.nav_key())
+        .label(tab_title(tab))
+        .role("listitem")
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .clip_rounded(k.radius.md)
+        .motion(k.motion.control)
+        .hover_group()
+        .focusable(true)
+        .focus_selected(selected)
+        .on_press(move |s: &mut State| s.tab = tab);
+    if selected {
+        base = base.fill(t.soft);
+    }
+    let mut row_el = k
+        .interactive(base)
+        .child(icon(tab_icon(tab), 16.0).color(glyph).a11y_hidden())
+        .child(
+            text(tab_title(tab))
+                .font(k.ty.ui_medium)
+                .color(ink)
+                .truncate()
+                .grow(1.0)
+                .a11y_hidden(),
+        );
+    if selected {
+        row_el = row_el.child(
+            el().w(3.0)
+                .fill(t.primary)
+                .radius(1.5)
+                .pin(Some(0.0), Some(7.0), None, Some(7.0))
+                .a11y_hidden(),
+        );
+    }
+    row_el
 }
 
 /// The engine's phase, phrased for a human, in the sidebar footer and the toolbar badge. M1's
 /// engine has no control plane (sign-in is M4), so "running" alone does not mean "connected":
 /// the control plane's own state decides that word.
+/// The engine's phase at the foot of the sidebar: the same status indicator every page header
+/// carries, so the two never say different things.
 fn engine_footer(s: &State, k: &Kit) -> El {
     row()
         .key("engine-footer")
         .w_full()
         .h(28.0)
-        .gap(8.0)
         .center_y()
         .px(2.0)
-        .child(
-            el().size(7.0, 7.0)
-                .radius(3.5)
-                .fill(engine_tint(s, k))
-                .a11y_hidden(),
-        )
-        .child(
-            text(engine_status(s))
-                .font(k.ty.caption())
-                .color(k.c.text_muted)
-                .truncate(),
-        )
+        .child(status_pill(engine_tone(s), engine_status(s), "engine-footer-status", k))
 }
 
 /// The dot beside the phase: connected is green, working is amber, a failure is red, and an
 /// engine with nothing to dial stays neutral rather than pretending to be up.
-fn engine_tint(s: &State, k: &Kit) -> Color {
+/// What a state looks like. One vocabulary for the whole app, so "not connected", "running" and
+/// "failed" are never three shades of the same grey: a dot, a word, and a wash behind them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    /// Nothing to say: an engine with nothing to dial is not "up", and grey says so without alarm.
+    Idle,
+    /// On its way somewhere.
+    Busy,
+    /// Working, and known to be working.
+    Ok,
+    /// Needs the user: sign in, configure, reconnect.
+    Warn,
+    /// Broken.
+    Error,
+}
+
+impl Tone {
+    /// The dot, the ink and the wash this tone paints. Every colour is a token; none is a literal.
+    fn colors(self, k: &Kit) -> (Color, Color, Color) {
+        let t = tokens(k.dark);
+        match self {
+            Tone::Idle => (k.c.text_faint, k.c.text_muted, t.bg_inset),
+            Tone::Busy => (t.primary, t.primary, t.soft),
+            Tone::Ok => (t.success, t.success, t.success.alpha(0.12)),
+            Tone::Warn => (k.c.warning.fg, k.c.warning.fg, k.c.warning.fg.alpha(0.12)),
+            Tone::Error => (t.destructive, t.destructive, t.destructive.alpha(0.12)),
+        }
+    }
+}
+
+/// The engine's phase as one tone — the single place that decides what a phase looks like.
+fn engine_tone(s: &State) -> Tone {
     match s.engine.phase() {
-        Phase::Stopped => k.c.text_faint,
-        Phase::Starting | Phase::Stopping => k.c.warning.icon,
-        Phase::Failed(_) => tokens(k.dark).destructive,
+        Phase::Stopped => Tone::Idle,
+        Phase::Starting | Phase::Stopping => Tone::Busy,
+        Phase::Failed(_) => Tone::Error,
         Phase::Running { .. } => match s.engine.status().control.phase {
-            ControlPhase::Registered => tokens(k.dark).success,
-            ControlPhase::NotConfigured => k.c.text_faint,
+            ControlPhase::Registered => Tone::Ok,
+            ControlPhase::NotConfigured => Tone::Idle,
             ControlPhase::Unregistered | ControlPhase::Registering | ControlPhase::Reconnecting => {
-                k.c.warning.icon
+                Tone::Warn
             }
         },
     }
@@ -216,20 +274,6 @@ pub(crate) fn engine_status(s: &State) -> String {
     .to_owned()
 }
 
-fn engine_badge(s: &State) -> BadgeVariant {
-    match s.engine.phase() {
-        Phase::Stopped => BadgeVariant::Neutral,
-        Phase::Starting | Phase::Stopping => BadgeVariant::Warning,
-        Phase::Failed(_) => BadgeVariant::Danger,
-        Phase::Running { .. } => match s.engine.status().control.phase {
-            ControlPhase::Registered => BadgeVariant::Success,
-            ControlPhase::NotConfigured => BadgeVariant::Subtle,
-            ControlPhase::Unregistered | ControlPhase::Registering | ControlPhase::Reconnecting => {
-                BadgeVariant::Warning
-            }
-        },
-    }
-}
 
 /// The tab's name in the current language (also the sidebar row's label and the toolbar title).
 pub fn tab_title(tab: Tab) -> String {
@@ -254,68 +298,7 @@ fn tab_icon(tab: Tab) -> &'static Icon {
 // --- Pages ------------------------------------------------------------------------------------
 
 fn overview(s: &State, k: &Kit) -> El {
-    // The NodeID the engine read from `identity.key` through meshly-core. Before the engine has
-    // started there is none, and the card says so instead of showing a fake hash: a placeholder
-    // would be indistinguishable from a real NodeID in a screenshot.
-    let node = match s.engine.node_id() {
-        Some(id) => text(id.to_string())
-            .key("node-id")
-            .font(k.ty.mono)
-            .color(k.c.text_base)
-            .truncate_middle(),
-        None => text(t!("overview.identity.value"))
-            .key("node-id")
-            .font(k.ty.mono)
-            .color(k.c.text_faint),
-    };
-
-    let mut body = vec![
-        row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(icon(&icons::KEY, 15.0).color(k.c.icon_muted))
-            .child(
-                text(t!("overview.identity.title"))
-                    .font(meshly_theme::SECTION_TITLE)
-                    .color(k.c.text_base),
-            )
-            .child(el().grow(1.0).a11y_hidden())
-            .child(
-                Badge::new(engine_status(s))
-                    .variant(engine_badge(s))
-                    .build(k)
-                    .key("identity-badge"),
-            ),
-        node,
-        text(t!("overview.identity.help"))
-            .font(k.ty.caption())
-            .color(k.c.text_faint)
-            .wrap()
-            .w_full(),
-        el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden(),
-        engine_control(s, k),
-        text(t!("overview.engine.help"))
-            .font(k.ty.caption())
-            .color(k.c.text_faint)
-            .wrap()
-            .w_full(),
-    ];
-    // A start that failed says why, in the engine's own words: the badge can only say "failed".
-    if let Phase::Failed(message) = s.engine.phase() {
-        body.push(
-            text(message.clone())
-                .key("engine-error")
-                .font(k.ty.caption())
-                .color(tokens(k.dark).destructive)
-                .wrap()
-                .w_full(),
-        );
-    }
-
-    let identity = surface(body, k).key("overview-identity");
-
-    let mut sections = vec![page_intro(t!("overview.subtitle"), k)];
+    let mut sections = vec![page_header(s, Tab::Overview, t!("overview.subtitle"), k)];
     if s.show_onboarding() {
         sections.push(onboarding_card(s, k));
     }
@@ -358,7 +341,7 @@ fn overview(s: &State, k: &Kit) -> El {
     if let Some(card) = tofu_card(s, k) {
         sections.push(card);
     }
-    sections.push(identity);
+    sections.push(identity_card(s, k));
     sections.push(groups_card(s, k));
     if let Some(banner) = session_expired_banner(s, k) {
         sections.push(banner);
@@ -372,18 +355,70 @@ fn overview(s: &State, k: &Kit) -> El {
             .child(info_card(
                 t!("overview.direct.title"),
                 t!("overview.direct.body"),
-                &icons::SERVICES,
+                &icons::LINK,
+                Tab::Services,
                 k,
             ))
             .child(info_card(
                 t!("overview.publish.title"),
                 t!("overview.publish.body"),
-                &icons::DEVICES,
+                &icons::SEND,
+                Tab::Services,
                 k,
             )),
     );
-
     page(Tab::Overview, sections)
+}
+
+/// Overview: this device's NodeID, and the one control that starts the engine which reads it.
+fn identity_card(s: &State, k: &Kit) -> El {
+    // The NodeID the engine read from `identity.key` through meshly-core. Before the engine has
+    // started there is none, and the card says so instead of showing a fake hash: a placeholder
+    // would be indistinguishable from a real NodeID in a screenshot.
+    let node = match s.engine.node_id() {
+        Some(id) => text(id.to_string())
+            .key("node-id")
+            .font(k.ty.mono)
+            .color(k.c.text_base)
+            .truncate_middle(),
+        None => text(t!("overview.identity.value"))
+            .key("node-id")
+            .font(k.ty.mono)
+            .color(k.c.text_faint),
+    };
+    let mut body = vec![
+        card_header(
+            &icons::KEY,
+            t!("overview.identity.title"),
+            None,
+            Some(status_pill(
+                engine_tone(s),
+                engine_status(s),
+                "identity-badge",
+                k,
+            )),
+            k,
+        ),
+        node,
+        text(t!("overview.identity.help"))
+            .font(k.ty.caption())
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
+        engine_band(s, k),
+    ];
+    // A start that failed says why, in the engine's own words: the indicator can only say "failed".
+    if let Phase::Failed(message) = s.engine.phase() {
+        body.push(
+            text(message.clone())
+                .key("engine-error")
+                .font(k.ty.caption())
+                .color(tokens(k.dark).destructive)
+                .wrap()
+                .w_full(),
+        );
+    }
+    surface(body, k).key("overview-identity")
 }
 
 /// The first-run checklist: three steps, each one something the app can see for itself, and each
@@ -395,36 +430,35 @@ fn overview(s: &State, k: &Kit) -> El {
 fn onboarding_card(s: &State, k: &Kit) -> El {
     let status = s.onboarding_status();
     let self_hosted = !s.store.connection.uses_cloud();
-    let mut body = vec![
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(t!("overview.onboarding.title"))
-                    .font(meshly_theme::SECTION_TITLE)
-                    .color(k.c.text_base),
-            )
-            .child(el().grow(1.0).a11y_hidden())
-            .child(
-                text(tf!(
-                    "overview.onboarding.progress",
-                    "done" => status.completed_count(),
-                    "total" => OnboardingStatus::STEPS
-                ))
-                .key("onboarding-progress")
-                .font(k.ty.caption())
-                .color(k.c.text_muted),
-            )
-            .child(
-                Button::new(t!("overview.onboarding.dismiss"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut State| s.dismiss_onboarding())
-                    .build(k)
-                    .key("onboarding-dismiss"),
-            ),
-    ];
+    let mut body = vec![card_header(
+        &icons::CHECKLIST,
+        t!("overview.onboarding.title"),
+        None,
+        Some(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(tf!(
+                        "overview.onboarding.progress",
+                        "done" => status.completed_count(),
+                        "total" => OnboardingStatus::STEPS
+                    ))
+                    .key("onboarding-progress")
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new(t!("overview.onboarding.dismiss"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.dismiss_onboarding())
+                        .build(k)
+                        .key("onboarding-dismiss"),
+                ),
+        ),
+        k,
+    )];
     body.push(onboarding_step(
         "onboarding-step-engine",
         status.engine_running,
@@ -543,25 +577,15 @@ fn onboarding_step(
 /// Overview: live groups, their control phase and the peers discovery found.
 fn groups_card(s: &State, k: &Kit) -> El {
     let groups = &s.engine.status().groups;
-    let mut body = vec![
-        text(t!("overview.groups.title"))
-            .font(meshly_theme::SECTION_TITLE)
-            .color(k.c.text_base),
-        text(t!("overview.groups.help"))
-            .font(k.ty.caption())
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full(),
-    ];
+    let mut body = vec![card_header(
+        &icons::SHARE,
+        t!("overview.groups.title"),
+        Some(t!("overview.groups.help")),
+        None,
+        k,
+    )];
     if groups.is_empty() {
-        body.push(
-            text(t!("overview.groups.empty"))
-                .key("groups-empty")
-                .font(k.ty.caption())
-                .color(k.c.text_faint)
-                .wrap()
-                .w_full(),
-        );
+        body.push(note("groups-empty", t!("overview.groups.empty"), k));
     } else {
         for (name, group) in groups {
             // `group.kind` is the engine's `derived`/`legacy` tag; translate it rather than
@@ -661,28 +685,19 @@ fn capabilities_card(s: &State, k: &Kit) -> El {
         .map(|row| row.scopes.clone())
         .filter(|scopes| !scopes.is_empty())
         .unwrap_or_else(|| auth.scopes.clone());
-
-    let mut body = vec![
-        text(t!("overview.capabilities.title"))
-            .font(meshly_theme::SECTION_TITLE)
-            .color(k.c.text_base),
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                Badge::new(t!("overview.capabilities.mesh"))
-                    .variant(BadgeVariant::Success)
-                    .build(k)
-                    .key("capability-mesh"),
-            )
-            .child(
-                text(t!("overview.capabilities.mesh.help"))
-                    .key("capability-mesh-help")
-                    .font(k.ty.caption())
-                    .color(k.c.text_muted),
-            ),
-    ];
+    let mut body = vec![card_header(
+        &icons::GRID,
+        t!("overview.capabilities.title"),
+        None,
+        None,
+        k,
+    )];
+    body.push(fact_row(
+        chip(Tone::Ok, t!("overview.capabilities.mesh"), "capability-mesh", k),
+        t!("overview.capabilities.mesh.help"),
+        "capability-mesh-help",
+        k,
+    ));
     if s.session().signed_in() || auth.signed_in {
         if let Some(plan) = plan {
             body.push(
@@ -736,20 +751,17 @@ fn capabilities_card(s: &State, k: &Kit) -> El {
             );
         }
     } else {
-        body.push(
-            Badge::new(t!("overview.capabilities.signed_out"))
-                .variant(BadgeVariant::Warning)
-                .build(k)
-                .key("capability-signed-out"),
-        );
-        body.push(
-            text(t!("overview.capabilities.signed_out.help"))
-                .key("capability-signed-out-help")
-                .font(k.ty.caption())
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-        );
+        body.push(fact_row(
+            chip(
+                Tone::Warn,
+                t!("overview.capabilities.signed_out"),
+                "capability-signed-out",
+                k,
+            ),
+            t!("overview.capabilities.signed_out.help"),
+            "capability-signed-out-help",
+            k,
+        ));
         body.push(
             Button::new(t!("overview.capabilities.sign_in"))
                 .variant(ButtonVariant::Neutral)
@@ -998,7 +1010,7 @@ fn services(s: &State, k: &Kit) -> El {
     page(
         Tab::Services,
         vec![
-            page_intro(t!("services.subtitle"), k),
+            page_header(s, Tab::Services, t!("services.subtitle"), k),
             apply_bar(s, k),
             // Plural through the catalog: zh has one form, en has two.
             text(tn!("services.count", consumers))
@@ -2700,7 +2712,7 @@ fn muted(body: &str, k: &Kit) -> El {
 }
 
 fn devices(s: &State, k: &Kit) -> El {
-    let mut body = vec![page_intro(t!("devices.subtitle"), k)];
+    let mut body = vec![page_header(s, Tab::Devices, t!("devices.subtitle"), k)];
     if !s.store.connection.uses_cloud() {
         // The shell is never gated, so this page still draws — and it says why it has nothing to
         // list rather than showing an empty account nobody can sign in to.
@@ -3478,7 +3490,7 @@ fn preferences(s: &State, k: &Kit) -> El {
     let groups = joined_groups_surface(s, k);
     let logs = surface(log_pane(s, k), k).key("preferences-logs");
 
-    let mut sections = vec![page_intro(t!("preferences.subtitle"), k)];
+    let mut sections = vec![page_header(s, Tab::Preferences, t!("preferences.subtitle"), k)];
     if let Some(card) = tofu_card(s, k) {
         sections.push(card);
     }
@@ -3864,19 +3876,60 @@ fn endpoint_error_key(error: EndpointError) -> &'static str {
 
 // --- Building blocks --------------------------------------------------------------------------
 
-/// The engine's Start/Stop button and the control plane's state, in the identity card.
+/// The engine control, on a band of its own inside the identity card: what starting the engine
+/// does, the page's one primary action, and what the control plane currently is.
 ///
 /// The button sends a typed command; the engine thread does the work and the next `poll` brings
 /// the result back, so nothing here awaits or blocks.
-fn engine_control(s: &State, k: &Kit) -> El {
-    let running = s.engine.is_running();
-    let label = if running {
+fn engine_band(s: &State, k: &Kit) -> El {
+    let t = tokens(k.dark);
+    row()
+        .key("engine-control")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .padding(12.0)
+        .fill(t.bg_inset)
+        .radius(k.radius.md)
+        .child(icon_plate(&icons::PLAY, 32.0, k))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(t!("overview.engine.title"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(t!("overview.engine.help"))
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+        .child(
+            text(control_state(s))
+                .key("control-state")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .truncate(),
+        )
+        .child(engine_button(s, k))
+}
+
+/// The engine's one primary action: start it, or stop it once it runs. Everything else on the
+/// page is a quieter button — this is the control the page exists for.
+fn engine_button(s: &State, k: &Kit) -> El {
+    let label = if s.engine.is_running() {
         t!("overview.engine.stop")
     } else {
         t!("overview.engine.start")
     };
-    let button = Button::new(label)
-        .variant(ButtonVariant::Neutral)
+    Button::new(label)
+        .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
         .disabled(matches!(s.engine.phase(), Phase::Stopping))
         .on_press(|s: &mut State| {
@@ -3887,22 +3940,7 @@ fn engine_control(s: &State, k: &Kit) -> El {
             }
         })
         .build(k)
-        .key("engine-toggle");
-
-    row()
-        .key("engine-control")
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(button)
-        .child(el().grow(1.0).a11y_hidden())
-        .child(
-            text(control_state(s))
-                .key("control-state")
-                .font(k.ty.caption())
-                .color(k.c.text_muted)
-                .truncate(),
-        )
+        .key("engine-toggle")
 }
 
 /// "Control plane: registered" — the session state the engine reports, composed in the catalog so
@@ -3941,13 +3979,172 @@ fn page(tab: Tab, children: Vec<El>) -> El {
 ///
 /// Keyed `intro`, not `page-intro`: `page-<tab>` is reserved for the page roots, so a script can
 /// select every page with the `page-` prefix and get exactly one per tab.
-fn page_intro(subtitle: &str, k: &Kit) -> El {
-    text(subtitle.to_owned())
-        .key("intro")
-        .font(k.ty.body)
-        .color(k.c.text_muted)
-        .wrap()
+/// The page's opening band: the tab's mark, its name, what the page is for, and the one status
+/// every page shares. It replaces the window toolbar's title — a page says what it is where its
+/// content starts, not in a bar above it.
+fn page_header(s: &State, tab: Tab, subtitle: &str, k: &Kit) -> El {
+    let t = tokens(k.dark);
+    row()
+        .key("page-header")
         .w_full()
+        .gap(14.0)
+        .center_y()
+        .child(
+            el()
+                .size(44.0, 44.0)
+                .radius(k.radius.lg)
+                .fill(t.soft)
+                .center()
+                .child(icon(tab_icon(tab), 20.0).color(t.primary))
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(tab_title(tab))
+                        .key("page-title")
+                        .font(meshly_theme::PAGE_TITLE)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(subtitle.to_owned())
+                        .key("intro")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                ),
+        )
+        .child(status_pill(engine_tone(s), engine_status(s), "engine-badge", k))
+}
+
+/// A status indicator: a dot and a word on a wash. Every state in the app is one of these, so a
+/// phase never reads as plain grey text the user has to interpret.
+fn status_pill(tone: Tone, label: impl Into<String>, key: impl Into<String>, k: &Kit) -> El {
+    let (dot, ink, wash) = tone.colors(k);
+    row()
+        .h(24.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(12.0)
+        .fill(wash)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(dot).a11y_hidden())
+        .child(
+            text(label.into())
+                .key(key)
+                .font(k.ty.small_medium)
+                .color(ink),
+        )
+}
+
+/// The same wash without the dot: a fact about a row rather than a state that changes.
+fn chip(tone: Tone, label: impl Into<String>, key: impl Into<String>, k: &Kit) -> El {
+    let (_, ink, wash) = tone.colors(k);
+    row()
+        .h(24.0)
+        .px(10.0)
+        .center_y()
+        .radius(12.0)
+        .fill(wash)
+        .child(
+            text(label.into())
+                .key(key)
+                .font(k.ty.small_medium)
+                .color(ink),
+        )
+}
+
+/// An icon on a rounded plate. One neutral plate for every card: the accent belongs to the
+/// page's own mark and to the controls that act, so a screen never turns into a row of
+/// differently coloured tiles.
+fn icon_plate(glyph: &'static Icon, size: f32, k: &Kit) -> El {
+    let t = tokens(k.dark);
+    el()
+        .size(size, size)
+        .radius(if size >= 40.0 { k.radius.lg } else { k.radius.md })
+        .fill(t.bg_inset)
+        .center()
+        .child(icon(glyph, (size * 0.45).round()).color(k.c.icon_muted))
+        .a11y_hidden()
+}
+
+/// A card's head: the icon plate, the title, an optional line saying what the card is for, and a
+/// trailing slot for the card's own status.
+fn card_header(
+    glyph: &'static Icon,
+    title: &str,
+    subtitle: Option<&str>,
+    trailing: Option<El>,
+    k: &Kit,
+) -> El {
+    let mut head = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(icon_plate(glyph, 32.0, k))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title.to_owned())
+                        .font(meshly_theme::CARD_TITLE)
+                        .color(k.c.text_base),
+                )
+                .children(subtitle.map(|line| {
+                    text(line.to_owned())
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                })),
+        );
+    if let Some(trailing) = trailing {
+        head = head.child(trailing);
+    }
+    head
+}
+
+/// A note on a band of its own: what a card has instead of the rows it has none of.
+fn note(key: impl Into<String>, body: &str, k: &Kit) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .padding(12.0)
+        .fill(tokens(k.dark).bg_inset)
+        .radius(k.radius.md)
+        .child(icon(&icons::INFO, 14.0).color(k.c.icon_muted).a11y_hidden())
+        .child(
+            text(body.to_owned())
+                .key(key)
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .grow(1.0),
+        )
+}
+
+/// A chip and the sentence that explains it, on one line.
+fn fact_row(lead: El, help: &str, key: impl Into<String>, k: &Kit) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(lead)
+        .child(
+            text(help.to_owned())
+                .key(key)
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .grow(1.0),
+        )
 }
 
 /// A flat surface: `--card-2` fill, `--border` hairline, the web's `rounded-lg`. app.css sets every
@@ -3955,12 +4152,12 @@ fn page_intro(subtitle: &str, k: &Kit) -> El {
 fn surface(children: Vec<El>, k: &Kit) -> El {
     col()
         .w_full()
-        .gap(10.0)
-        .padding(16.0)
+        .gap(12.0)
+        .padding(20.0)
         .fill(k.c.layer_01)
-        .radius(k.radius.md)
+        .radius(k.radius.lg)
         .border(1.0, k.c.border_base)
-        .clip_rounded(k.radius.md)
+        .clip_rounded(k.radius.lg)
         .items_start()
         .children(children)
 }
@@ -3982,10 +4179,7 @@ fn section(title: &str, body: El, k: &Kit) -> El {
 fn empty_state(glyph: &'static Icon, title: &str, body: &str, k: &Kit) -> El {
     surface(
         vec![
-            el().key("empty-glyph")
-                .size(28.0, 28.0)
-                .center()
-                .child(icon(glyph, 20.0).color(k.c.icon_faint)),
+            icon_plate(glyph, 36.0, k).key("empty-glyph"),
             text(title.to_owned())
                 .font(k.ty.body_medium)
                 .color(k.c.text_base)
@@ -4002,15 +4196,52 @@ fn empty_state(glyph: &'static Icon, title: &str, body: &str, k: &Kit) -> El {
         k,
     )
     .items_center()
-    .py(20.0)
+    .py(28.0)
 }
 
-fn info_card(title: &str, body: &str, glyph: &'static Icon, k: &Kit) -> El {
-    let card = Card::new()
-        .title(title, Some(glyph))
-        .description(body)
-        .build(k);
-    col().grow(1.0).min_w(0.0).child(surface(vec![card], k))
+/// A card that leads somewhere: the icon plate, the name, one sentence, and a chevron. It is a
+/// button in everything but name — pressing it opens the tab that does the work.
+fn info_card(title: &str, body: &str, glyph: &'static Icon, tab: Tab, k: &Kit) -> El {
+    let card = row()
+        .w_full()
+        .h_full()
+        .gap(12.0)
+        .center_y()
+        .padding(16.0)
+        .fill(k.c.layer_01)
+        .radius(k.radius.lg)
+        .border(1.0, k.c.border_base)
+        .clip_rounded(k.radius.lg)
+        .motion(k.motion.control)
+        .hover_group()
+        .focusable(true)
+        .label(title.to_owned())
+        .on_press(move |s: &mut State| s.tab = tab);
+    col().grow(1.0).min_w(0.0).child(
+        k.interactive(card)
+            .child(icon_plate(glyph, 32.0, k))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(title.to_owned())
+                            .font(meshly_theme::CARD_TITLE)
+                            .color(k.c.text_base)
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        text(body.to_owned())
+                            .font(k.ty.caption())
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(icon(k.glyph.caret_right, 14.0).color(k.c.icon_faint).a11y_hidden()),
+    )
 }
 
 /// A Preferences row: the name and its explanation on the leading side, the control on the

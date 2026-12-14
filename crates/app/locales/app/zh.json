@@ -50,6 +50,7 @@
   "overview.identity.title": "节点 ID",
   "overview.identity.value": "尚未连接",
   "overview.identity.help": "由进程内的 meshly-core 读自 identity.key，与 `meshly-core-client id` 的输出一致。这一屏的任何内容都不需要账号。",
+  "overview.engine.title": "引擎",
   "overview.engine.start": "启动引擎",
   "overview.engine.stop": "停止引擎",
   "overview.engine.control": "控制面：{{state}}",
