@@ -279,20 +279,27 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
 
 ## What M5 added
 
-- **Logs without stderr.** The engine runs the core in process, so the Tauri client's "read the
-  sidecar's stdout/stderr" has no equivalent. `crates/engine/src/logs.rs` is a process-wide log bus:
-  the app installs one `tracing` subscriber at startup (`State::setup`, not engine start), so
-  meshly-core's libraries, the engine's own lifecycle lines (written straight into the same inbox
-  as `target = meshly_engine`) and the app's page logs all land in one ring. Each `LogRecord` carries
-  a monotonic `seq`, the capture time, a `LogSource` (`App` / `Engine` / `Core`, classified from
-  the tracing target), level, target and clean `message`. `State::logs` is a 2000-record ring drained
-  in `poll`; the only UI is the Preferences **Open log** button, which opens a non-modal, movable,
-  resizable dialog with a virtualized stick-to-bottom tail, copy (`LEVEL target: message`) and clear.
-  In production a background thread also appends `RFC3339 LEVEL target: message` to
-  `<config_dir>/meshly-desktop/logs/meshly-YYYY-MM-DD.log`, rotating daily and keeping seven days;
-  headless, tooling and test runs install the bus without the file sink. A process where another
-  subscriber already owns `tracing` says capture is unavailable in the dialog instead of panicking.
-  No page draws log lines by default.
+- **Logs are output and display, separated.** `crates/engine/src/logs.rs` owns the output side and
+  is always on, independent of the UI: `main` installs the one process-wide `tracing` subscriber
+  early (`State::setup` calls the idempotent install again safely). Diagnostics go to **stderr**
+  (never stdout, which headless tooling owns) and, in a normal app run, to a rolling daily UTC file
+  `<config_dir>/meshly-desktop/logs/meshly-YYYY-MM-DD.log` kept for seven days. Headless/tooling
+  runs disable the file sink and default stderr to `WARN+`; tests never touch the developer's
+  config directory. An explicit `RUST_LOG` always overrides the mode default. Every record uses the
+  one single-line format `YYYY-MM-DDTHH:MM:SS.mmmZ LEVEL [source] target: message` (message newlines
+  escaped), shared by stderr, the file and clipboard copy; `Line` buffers raw bytes and decodes UTF-8
+  once, so a multi-byte character split across `tracing` writes never corrupts. The single writer
+  thread `meshly-log-file` (a bounded `sync_channel`, records sent best-effort) owns rotation,
+  cleanup, history reads and the active streaming viewer. `OpenViewer` flushes queued records, reads
+  the newest lines newest-file-first across days (respecting a session clear watermark), sends one
+  `ViewerSnapshot`, then streams live records with no gap or duplicate; `CloseViewer`, `ClearViewer`
+  and `Shutdown` control the session. There is no permanent in-memory inbox for the UI. The display
+  side lives in `State`: `logs_open` starts false, `open_logs()` opens the lazy viewer and shows a
+  loading state until the snapshot arrives, `poll` drains it only while open (closed means zero log
+  work and zero repaints), and `close_logs()` drops it. `State::logs` is still a 2000-record
+  virtualized ring with a stick-to-bottom tail; copy calls `logs_text()` at press time using the
+  shared formatter. A process where another subscriber already owns `tracing` says capture is
+  unavailable in the dialog instead of panicking. No page draws log lines by default.
 - **No invented traffic numbers.** `meshly-core` publishes `forwarded_streams`, not bytes, so a live
   consumer row says "N streams" — the same figure the Tauri client showed. The unused
   `EngineEvent::Traffic` variant was removed instead of being kept for a number nothing produces.

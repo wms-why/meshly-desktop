@@ -571,13 +571,29 @@ pub struct State {
     /// Whether this launch's engine start has been decided: auto-started once, or taken over by
     /// the user. A manual start, stop or Apply sets it, so auto-start never overrides a person.
     pub auto_start_done: bool,
-    /// The captured log records, oldest first, capped at [`LOG_CAPACITY`].
+    /// The captured log records, oldest first, capped at [`LOG_CAPACITY`]. Filled only while the
+    /// log dialog is open (or by a `--scene logs` fixture); closed means zero log work per frame.
     pub logs: VecDeque<LogRecord>,
     /// Bumped on every append and on clear, so the virtual list rekeys only when the list really
     /// changed (an append-only growth reads only the new tail).
     pub logs_version: u64,
+    /// Bumped when the dialog is cleared or closed, so an in-flight snapshot from before that
+    /// boundary is ignored instead of repopulating a cleared dialog.
+    pub logs_generation: u64,
+    /// The generation the active viewer was opened in.
+    pub logs_viewer_generation: u64,
     /// Whether the log dialog is open. Closed by default so no page draws log lines.
     pub logs_open: bool,
+    /// Whether the open viewer is still waiting for its disk backfill snapshot.
+    pub logs_loading: bool,
+    /// Why the rolling log file history could not be read, shown as a warning banner.
+    pub logs_file_error: Option<String>,
+    /// Why `tracing` capture is unavailable, read once when the dialog opens.
+    pub logs_capture_error: Option<String>,
+    /// The active lazy log viewer while the dialog is open.
+    pub logs_viewer: Option<meshly_engine::logs::Viewer>,
+    /// The frame wake-up stored during `setup`, handed to the log viewer when the dialog opens.
+    pub waker: Option<Waker>,
     /// The dialog's dragged offset from centred, owned by the state so it survives a frame.
     pub logs_offset: [f32; 2],
     /// The dialog's resized size, owned by the state so it survives a frame.
@@ -760,7 +776,14 @@ impl State {
             worker: WorkerUrlState::Quiet,
             logs: VecDeque::new(),
             logs_version: 0,
+            logs_generation: 0,
+            logs_viewer_generation: 0,
             logs_open: false,
+            logs_loading: false,
+            logs_file_error: None,
+            logs_capture_error: None,
+            logs_viewer: None,
+            waker: None,
             logs_offset: [0.0, 0.0],
             logs_size: LOGS_DIALOG_SIZE,
             system: System::new(),
@@ -2701,23 +2724,80 @@ impl State {
         }
     }
 
+    /// Opens the log dialog lazily: clear stale rows, mark loading, and ask the writer actor for a
+    /// disk backfill plus live stream. `--scene logs` sets its fixture directly instead.
+    pub fn open_logs(&mut self) {
+        self.logs_open = true;
+        self.logs.clear();
+        self.logs_version = self.logs_version.wrapping_add(1);
+        self.logs_file_error = None;
+        self.logs_capture_error = meshly_engine::logs::capture_error();
+        self.logs_loading = true;
+        self.logs_viewer = None;
+        self.logs_viewer_generation = self.logs_generation;
+        let waker = self.waker.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(|| {}) as Waker
+        });
+        self.logs_viewer = Some(meshly_engine::logs::open_viewer(waker, LOG_CAPACITY));
+    }
+
+    /// Closes the log dialog and drops its viewer immediately, so log activity causes no UI work.
+    pub fn close_logs(&mut self) {
+        self.logs_open = false;
+        self.logs.clear();
+        self.logs_version = self.logs_version.wrapping_add(1);
+        self.logs_generation = self.logs_generation.wrapping_add(1);
+        self.logs_loading = false;
+        self.logs_file_error = None;
+        self.logs_capture_error = None;
+        self.logs_viewer = None;
+        meshly_engine::logs::close_viewer();
+    }
+
     pub fn clear_logs(&mut self) {
         self.logs.clear();
         self.logs_version = self.logs_version.wrapping_add(1);
+        self.logs_generation = self.logs_generation.wrapping_add(1);
+        meshly_engine::logs::clear_viewer();
     }
 
-    /// Everything the dialog holds, as the copy button puts it on the clipboard: the level padded
-    /// to a column, then `target: message`. Stable, greppable, and the same in both languages.
+    /// Drains the active viewer only while the dialog is open. Returns `true` only when something
+    /// actually arrived, so a closed dialog never repaints for log activity.
+    fn sync_logs(&mut self) -> bool {
+        if !self.logs_open {
+            return false;
+        }
+        let (snapshot, records) = match self.logs_viewer.as_ref() {
+            Some(viewer) => (viewer.try_snapshot(), viewer.try_records()),
+            None => (None, Vec::new()),
+        };
+        let mut changed = false;
+        if let Some(snapshot) = snapshot {
+            if self.logs_viewer_generation == self.logs_generation {
+                self.logs.clear();
+                self.logs_version = self.logs_version.wrapping_add(1);
+                self.logs_loading = false;
+                self.logs_file_error = snapshot.file_error;
+                self.push_logs(snapshot.records);
+                changed = true;
+            } else if self.logs_loading {
+                self.logs_loading = false;
+                changed = true;
+            }
+        }
+        if !records.is_empty() {
+            self.push_logs(records);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Everything the dialog holds, as the copy button puts it on the clipboard, in the same
+    /// single-line format the rolling file uses.
     pub fn logs_text(&self) -> String {
         let mut out = String::new();
         for entry in &self.logs {
-            // A fixed level column so a copied log lines up whatever the face that reads it.
-            out.push_str(&format!(
-                "{:<5} {}: {}\n",
-                level_label(entry.level),
-                entry.target,
-                entry.message
-            ));
+            out.push_str(&meshly_engine::logs::format_file_line(entry));
         }
         out
     }
@@ -3665,17 +3745,15 @@ pub fn init() -> State {
 /// Runs once before the first frame, and again after a live edit under `rune dev`; attaching
 /// twice only replaces the waker, so the same threads keep running.
 pub fn setup(state: &mut State, waker: Waker) {
-    // The log bus is process-wide and installed here, not on engine start: lines written while
-    // the engine is stopped still belong in the dialog. Tooling, headless and test runs keep the
-    // in-memory bus but never write log files into the developer's config directory.
-    #[cfg(test)]
-    meshly_engine::logs::begin_test_capture();
+    // The log output side is process-wide and installed here too, so tests and launches that do
+    // not run `main` still capture; `main` already installed it early and the call is idempotent.
+    // Tooling, headless and test runs never write log files into the developer's config directory.
     let _ = if cfg!(test) || tooling_run() || rune::is_headless() {
         meshly_engine::logs::install_without_file()
     } else {
         meshly_engine::logs::install()
     };
-    meshly_engine::logs::attach(waker.clone());
+    state.waker = Some(waker.clone());
     state.engine.attach(waker.clone());
     state.io.attach(waker.clone());
     state.net.attach(waker.clone());
@@ -3812,6 +3890,7 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         match meshly_updater::spawn_relaunch(&target, std::process::id()) {
             Ok(()) => {
                 state.telemetry.shutdown();
+                meshly_engine::logs::shutdown();
                 tx.quit()
             }
             Err(error) => {
@@ -3832,6 +3911,7 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
                 // Quitting is the last chance to send the usage accumulator (no 5-minute timer
                 // has necessarily fired): a best-effort flush, never a wait on the frame thread.
                 state.telemetry.shutdown();
+                meshly_engine::logs::shutdown();
                 tx.quit()
             }
         }
@@ -3847,13 +3927,9 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         .filter(|row| row.phase == ConsumerPhase::Live)
         .count();
     state.system.sync_menu(&status, running, live);
-    // Drain at the end of the frame so lines written by anything above (the engine, the net,
-    // telemetry, a notice) land in this same poll and ask for the repaint that shows them.
-    let records = meshly_engine::logs::drain();
-    if !records.is_empty() {
-        state.push_logs(records);
-        changed = true;
-    }
+    // Logs are a lazy viewer: only an open dialog drains its channel, so log activity while it is
+    // closed causes zero UI work and zero repaints.
+    changed |= state.sync_logs();
     changed
 }
 
@@ -4341,7 +4417,12 @@ fn preferences_log(s: &mut State) {
             "a deliberately long diagnostic line to prove the log viewer wraps rather than truncating: the interesting part of a core error is usually at the very end, including the failing peer, the attempted route and the final timeout reason after thirty seconds",
         ),
     ]);
+    // A fixture scene sets its rows directly: no file backfill may wipe them. The viewer fields
+    // stay empty so `poll` leaves the seeded list alone.
     s.logs_open = true;
+    s.logs_loading = false;
+    s.logs_file_error = None;
+    s.logs_viewer = None;
     s.logs_offset = [0.0, 0.0];
     s.logs_size = LOGS_DIALOG_SIZE;
 }
@@ -4479,6 +4560,43 @@ mod tests {
             "picking the same language again changes nothing"
         );
         state.set_locale(0);
+    }
+
+    #[test]
+    fn a_stale_log_snapshot_never_repopulates_a_cleared_ring() {
+        let _guard = crate::i18n::lock_locale();
+        let _log_guard = crate::tests::lock_logs();
+        let mut state = State::in_memory();
+        state.logs_open = true;
+        state.logs_loading = true;
+        state.logs_viewer_generation = state.logs_generation;
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        let (_live_tx, live_rx) = std::sync::mpsc::sync_channel(1);
+        snapshot_tx
+            .send(meshly_engine::logs::ViewerSnapshot {
+                records: vec![LogRecord {
+                    seq: 1,
+                    at: std::time::SystemTime::now(),
+                    source: LogSource::Engine,
+                    level: LogLevel::Info,
+                    target: "meshly_engine".to_owned(),
+                    message: "pre-clear".to_owned(),
+                }],
+                file_error: None,
+            })
+            .expect("snapshot queued");
+        state.logs_viewer = Some(meshly_engine::logs::Viewer {
+            snapshot: snapshot_rx,
+            live: live_rx,
+        });
+
+        state.clear_logs();
+        assert!(state.sync_logs(), "stale snapshot ends loading");
+        assert!(
+            state.logs.is_empty(),
+            "a snapshot from before clear must not reappear"
+        );
+        assert!(!state.logs_loading);
     }
 
     #[test]

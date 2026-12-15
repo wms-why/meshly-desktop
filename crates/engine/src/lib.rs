@@ -2616,6 +2616,33 @@ fn port(addr: &str) -> Option<u16> {
 mod tests {
     use super::*;
 
+    /// The log viewer is process-global; tests that open one take turns.
+    static LOG_VIEWER_LOCK: Mutex<()> = Mutex::new(());
+
+    fn open_test_viewer() -> logs::Viewer {
+        let waker: Waker = std::sync::Arc::new(|| {});
+        let viewer = logs::open_viewer(waker, 100);
+        let _ = viewer
+            .snapshot
+            .recv_timeout(Duration::from_secs(5))
+            .expect("viewer snapshot");
+        viewer
+    }
+
+    fn expect_live_message(viewer: &logs::Viewer, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match viewer.live.recv_timeout(Duration::from_millis(50)) {
+                Ok(record) if record.target == "meshly_engine" && record.message.contains(needle) => {
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) if Instant::now() < deadline => {}
+                Err(error) => panic!("no live engine line containing {needle:?}: {error}"),
+            }
+        }
+    }
+
     fn temp_identity(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("meshly-engine-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
@@ -2828,8 +2855,11 @@ mod tests {
     /// own thread, reports it, and stops cleanly when asked.
     #[test]
     fn the_engine_loads_its_identity_on_its_own_thread() {
+        let _guard = LOG_VIEWER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let identity = temp_identity("identity");
         let expected = node_id(Some(&identity)).expect("node id");
+        logs::close_viewer();
+        let viewer = open_test_viewer();
 
         let mut engine = Engine::new();
         engine.configure(EngineConfig {
@@ -2854,17 +2884,9 @@ mod tests {
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
         assert!(engine.is_running());
 
-        // The bus's source: the engine's own lines land in the process-wide inbox, whether or not
-        // anything installed the tracing subscriber (another test may have taken it).
-        let lines: Vec<String> = logs::drain()
-            .into_iter()
-            .filter(|record| record.target == "meshly_engine")
-            .map(|record| record.message)
-            .collect();
-        assert!(
-            lines.contains(&format!("identity loaded: {expected}")),
-            "the identity read is logged: {lines:?}"
-        );
+        // The engine's own lines stream through the process-wide bus to the active viewer, whether
+        // or not anything installed the tracing subscriber (another test may have taken it).
+        expect_live_message(&viewer, &format!("identity loaded: {expected}"));
 
         engine.stop();
         assert!(engine.wait_settled(Duration::from_secs(10)));
@@ -2874,15 +2896,8 @@ mod tests {
             Some(expected.as_str())
         );
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
-        let lines: Vec<String> = logs::drain()
-            .into_iter()
-            .filter(|record| record.target == "meshly_engine")
-            .map(|record| record.message)
-            .collect();
-        assert!(
-            lines.contains(&"engine stopped".to_owned()),
-            "the stop is logged: {lines:?}"
-        );
+        expect_live_message(&viewer, "engine stopped");
+        logs::close_viewer();
     }
 
     /// A configured control plane goes through `meshly_core_client::run` in process: an iroh

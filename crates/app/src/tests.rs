@@ -3635,11 +3635,18 @@ fn the_web_override_saves_refuses_and_resets() {
     );
 }
 
+/// The log viewer is process-global; tests that open or drain it take turns.
+pub(crate) fn lock_logs() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// The log dialog: Preferences draws no lines by default, the button opens a live virtual list,
 /// copy hands over the whole ring, clear empties it, and the ring caps at `LOG_CAPACITY`.
 #[test]
 fn the_log_dialog_keeps_the_tail_and_copies_it() {
     let _guard = lock_locale();
+    let _log_guard = lock_logs();
     let mut rt = app_runtime_sized(TALL);
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
@@ -3668,10 +3675,17 @@ fn the_log_dialog_keeps_the_tail_and_copies_it() {
     );
 
     click(&mut rt, "logs-open");
-    rt.frame(1.0 / 60.0);
+    wait_for(&mut rt, "the log backfill snapshot", |s| {
+        s.logs_open && !s.logs_loading
+    });
     let tree = nodes(&mut rt);
     assert!(node(&tree, "logs-dialog").is_some(), "the dialog opened");
     assert!(node(&tree, "logs-rows").is_some(), "the virtual list is present");
+    assert!(node(&tree, "logs-loading").is_none(), "loading ended");
+    assert!(
+        node(&tree, "logs-file-unavailable").is_some(),
+        "test builds have no file sink and say so"
+    );
     assert!(
         node(&tree, "logs-empty").is_some(),
         "the empty dialog says so; keys {:?} logs {:?}",
@@ -3701,15 +3715,20 @@ fn the_log_dialog_keeps_the_tail_and_copies_it() {
     );
 
     tracing::warn!(target: "meshly_app", "bus line after open");
-    rt.frame(1.0 / 60.0);
+    wait_for(&mut rt, "the live tracing line in the open dialog", |s| {
+        s.logs
+            .iter()
+            .any(|record| record.message.contains("bus line after open"))
+    });
     assert!(
         labels(&nodes(&mut rt))
             .iter()
             .any(|label| label.contains("bus line after open")),
-        "a tracing line reaches the open dialog on the next frame"
+        "a tracing line reaches the open dialog"
     );
 
-    // Copy hands over every line in the ring, with the level in a column of its own.
+    // Copy hands over every line in the ring, in the unified single-line format with an RFC3339
+    // UTC timestamp and the `[source]` column.
     rt.update(|s, _| {
         s.push_logs([log_record(
             2,
@@ -3721,46 +3740,111 @@ fn the_log_dialog_keeps_the_tail_and_copies_it() {
     });
     rt.frame(1.0 / 60.0);
     let expected = rt.state.logs_text();
-    assert!(expected.contains("INFO  meshly_engine: identity loaded: 0123\n"));
-    assert!(expected.contains("WARN  meshly_core_client::consume: shell dial failed\n"));
+    let first = expected.lines().next().expect("a line");
+    assert_eq!(first.as_bytes().get(10), Some(&b'T'), "RFC3339 date/time: {first}");
+    assert_eq!(first.as_bytes().get(23), Some(&b'Z'), "UTC: {first}");
+    assert!(expected.contains(" INFO  [engine] meshly_engine: identity loaded: 0123\n"));
+    assert!(expected.contains(" WARN  [core] meshly_core_client::consume: shell dial failed\n"));
     rt.use_clipboard(board());
+    // Copy reads `logs_text()` when pressed, not from a per-frame snapshot: a record added after
+    // the last view build is still in the clipboard. Capture what the ring held before the click
+    // and require the copy to contain every one of those lines: live page logs may add more
+    // between the click and the assertion, so equality against a re-read ring would race them.
+    rt.update(|s, _| {
+        s.push_logs([log_record(
+            3,
+            LogLevel::Debug,
+            LogSource::App,
+            "meshly_app",
+            "late line",
+        )]);
+    });
+    let expected = rt.state.logs_text();
     click(&mut rt, "logs-copy");
     rt.frame(1.0 / 60.0);
-    assert_eq!(
-        board().text().map(|text| text.to_string()),
-        Some(expected),
-        "copy hands over the whole ring"
+    let copied = board()
+        .text()
+        .map(|text| text.to_string())
+        .unwrap_or_default();
+    let copied_lines: Vec<&str> = copied.lines().collect();
+    for line in expected.lines() {
+        assert!(
+            copied_lines.contains(&line),
+            "copy hands over the whole ring; missing {line:?} from {copied:?}"
+        );
+    }
+    assert!(
+        copied_lines
+            .iter()
+            .any(|line| line.contains("late line")),
+        "copy reads logs_text() lazily on press: {copied:?}"
     );
 
-    // Clear empties the ring.
+    // Clear empties the ring; closing and reopening in the same session stays cleared. Live page
+    // logs may still arrive while the dialog is open, so assert no pre-clear record survives
+    // rather than that the ring is completely empty.
+    let pre_clear_markers = [
+        "identity loaded: 0123",
+        "bus line after open",
+        "shell dial failed",
+        "late line",
+    ];
     click(&mut rt, "logs-clear");
-    rt.update(|s, _| assert!(s.logs.is_empty(), "clear emptied the ring"));
-
-    // A burst past the cap keeps the newest lines and drops the oldest.
     rt.update(|s, _| {
-        let total = states_cap_extra();
-        for n in 0..total {
-            s.push_logs([log_record(
-                100 + n as u64,
-                LogLevel::Debug,
-                LogSource::App,
-                "meshly_app",
-                &format!("line {n}"),
-            )]);
+        for marker in pre_clear_markers {
+            assert!(
+                !s.logs.iter().any(|record| record.message.contains(marker)),
+                "clear dropped {marker:?} from the ring: {:?}",
+                s.logs.iter().map(|record| record.message.as_str()).collect::<Vec<_>>()
+            );
         }
-        assert_eq!(s.logs.len(), crate::state::LOG_CAPACITY);
-        assert_eq!(
-            s.logs.front().map(|record| record.message.as_str()),
-            Some("line 3"),
-            "oldest records go first"
-        );
-        let last = format!("line {}", total - 1);
-        assert_eq!(
-            s.logs.back().map(|record| record.message.as_str()),
-            Some(last.as_str()),
-            "newest record stays"
-        );
     });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.logs_open, "Escape closes the log dialog");
+    click(&mut rt, "logs-open");
+    wait_for(&mut rt, "reopened log backfill", |s| {
+        s.logs_open && !s.logs_loading
+    });
+    for marker in pre_clear_markers {
+        assert!(
+            !rt.state
+                .logs
+                .iter()
+                .any(|record| record.message.contains(marker)),
+            "clear persists across close/reopen in the same session: {marker:?} survived"
+        );
+    }
+
+    // A burst past the cap keeps the newest lines and drops the oldest. Run it on a bare state:
+    // an app runtime's live page logs could legitimately share the ring.
+    let mut ring = State::in_memory();
+    let total = states_cap_extra();
+    for n in 0..total {
+        ring.push_logs([log_record(
+            100 + n as u64,
+            LogLevel::Debug,
+            LogSource::App,
+            "meshly_app",
+            &format!("line {n}"),
+        )]);
+    }
+    assert_eq!(ring.logs.len(), crate::state::LOG_CAPACITY);
+    assert_eq!(
+        ring.logs.front().map(|record| record.message.as_str()),
+        Some("line 3"),
+        "oldest records go first"
+    );
+    let last = format!("line {}", total - 1);
+    assert_eq!(
+        ring.logs.back().map(|record| record.message.as_str()),
+        Some(last.as_str()),
+        "newest record stays"
+    );
 
     // Escape closes the dialog as the header button would.
     rt.key(KeyEvent {
@@ -3770,12 +3854,126 @@ fn the_log_dialog_keeps_the_tail_and_copies_it() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.logs_open, "Escape closes the log dialog");
     assert!(node(&nodes(&mut rt), "logs-dialog").is_none());
+    assert!(rt.state.logs_viewer.is_none());
+}
+
+/// A closed log dialog does no log work at all: incoming lines never enter `State.logs`, never
+/// bump its version, and never leave a viewer open.
+#[test]
+fn a_closed_log_dialog_ignores_log_arrivals() {
+    let _guard = lock_locale();
+    let _log_guard = lock_logs();
+    let mut rt = app_runtime_sized(TALL);
+    // Let startup settle so only the incoming log line can be a change.
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.state.logs_open);
+    let version = rt.state.logs_version;
+
+    tracing::warn!(target: "meshly_app", "while the dialog is closed");
+    // A short-lived viewer is a deterministic barrier: its snapshot is answered after the writer
+    // has processed the warning queued before it, so no sleep is needed.
+    let waker: rune::Waker = Arc::new(|| {});
+    let barrier = meshly_engine::logs::open_viewer(waker, 1);
+    barrier
+        .snapshot
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer processed the closed-dialog warning");
+    meshly_engine::logs::close_viewer();
+    // On a full app runtime `poll` may legitimately report changes from the engine, net, store or
+    // updater workers; the log path's own invariant is the state below, which those workers do not
+    // touch.
+    let _ = rt.update_if(|s, tx| crate::state::poll(s, 1.0 / 60.0, tx));
+    rt.update(|s, _| {
+        assert!(s.logs.is_empty(), "no log record entered the closed dialog");
+        assert_eq!(s.logs_version, version, "no log-driven rekey");
+        assert!(s.logs_viewer.is_none(), "no viewer is open while closed");
+    });
+}
+
+/// A clear in the same turn as an open advances the generation before any frame can drain the
+/// viewer's in-flight snapshot, so the stale snapshot must only end loading, never repopulate the
+/// ring with pre-clear records.
+#[test]
+fn clear_ignores_an_in_flight_log_snapshot() {
+    let _guard = lock_locale();
+    let _log_guard = lock_logs();
+    let mut rt = app_runtime_sized(TALL);
+
+    // A record the test writes to the live bus before opening the dialog.
+    tracing::warn!(target: "meshly_app", "pre-clear snapshot marker");
+    // A short-lived viewer is a deterministic barrier: its snapshot is answered after the writer
+    // has processed the warning queued before it, so no sleep is needed.
+    let waker: rune::Waker = Arc::new(|| {});
+    let barrier = meshly_engine::logs::open_viewer(waker, 1);
+    barrier
+        .snapshot
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer processed the pre-clear warning");
+    meshly_engine::logs::close_viewer();
+
+    // Open and clear in the same update closure, before any `sync_logs` can drain the backfill.
+    rt.update(|s, _| {
+        s.push_logs([log_record(
+            9000,
+            LogLevel::Info,
+            LogSource::Engine,
+            "meshly_engine",
+            "pre-clear ring marker",
+        )]);
+        s.open_logs();
+        s.clear_logs();
+        assert!(s.logs_open, "the dialog stays open through a clear");
+        assert!(s.logs_loading, "the in-flight snapshot is still pending");
+    });
+    wait_for(&mut rt, "the stale log snapshot to settle", |s| {
+        !s.logs_loading
+    });
+    rt.update(|s, _| {
+        assert!(!s.logs_loading, "the stale snapshot ends loading");
+        for marker in ["pre-clear snapshot marker", "pre-clear ring marker"] {
+            assert!(
+                !s.logs.iter().any(|record| record.message.contains(marker)),
+                "a stale snapshot reintroduced {marker:?}: {:?}",
+                s.logs.iter().map(|record| record.message.as_str()).collect::<Vec<_>>()
+            );
+        }
+    });
+}
+
+/// `--scene logs` seeds its fixture directly and opens the dialog without a file backfill wiping
+/// the seeded rows.
+#[test]
+fn the_logs_scene_keeps_its_fixture() {
+    let _guard = lock_locale();
+    let _log_guard = lock_logs();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| {
+        crate::state::SCENES
+            .iter()
+            .find(|(name, _)| *name == "logs")
+            .map(|(_, apply)| apply(s))
+            .expect("the logs scene");
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "logs-dialog").is_some(), "the scene opens the dialog");
+    assert!(!rt.state.logs_loading, "no backfill is in flight");
+    assert!(
+        labels(&tree)
+            .iter()
+            .any(|label| label.contains("shell dial failed")),
+        "the seeded fixture is drawn: {:?}",
+        labels(&tree)
+    );
 }
 
 /// The virtual list's version moves only when the front is dropped or the list is cleared, so a
 /// plain append below the cap keeps Rune's append-only fast path.
 #[test]
 fn the_log_version_moves_only_when_the_ring_drops_or_clears() {
+    let _log_guard = lock_logs();
     let mut state = State::in_memory();
     let start = state.logs_version;
     state.push_logs([log_record(

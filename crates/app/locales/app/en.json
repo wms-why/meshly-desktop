@@ -176,6 +176,8 @@
   "preferences.logs.open": "Open log",
   "logs.title": "Log",
   "logs.empty": "Nothing logged yet.",
+  "logs.loading": "Loading log history…",
+  "logs.file_unavailable": "Log file history is unavailable: {{reason}}",
   "logs.copy": "Copy log",
   "logs.clear": "Clear",
   "logs.kept": "Keeps the last {{count}} lines",

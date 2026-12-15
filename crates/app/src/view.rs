@@ -118,7 +118,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.logs_size = clamp_logs_size(next);
                 s.logs_size
             })
-            .on_close(|s: &mut State| s.logs_open = false)
+            .on_close(|s: &mut State| s.close_logs())
             .child(body)
             .footer(footer)
             .build(k, &mut layer);
@@ -3583,7 +3583,7 @@ fn log_card(_s: &State, k: &Kit) -> El {
                 .w_full(),
             Button::new(t!("preferences.logs.open"))
                 .variant(ButtonVariant::Neutral)
-                .on_press(|s: &mut State| s.logs_open = true)
+                .on_press(|s: &mut State| s.open_logs())
                 .build(k)
                 .key("logs-open"),
         ],
@@ -3603,7 +3603,27 @@ fn log_dialog_body(s: &State, k: &'static Kit) -> El {
         .min_h(0.0)
         .px(16.0)
         .gap(8.0);
-    if let Some(reason) = meshly_engine::logs::capture_error() {
+    if s.logs_loading {
+        body = body.child(
+            text(t!("logs.loading"))
+                .key("logs-loading")
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if let Some(reason) = &s.logs_file_error {
+        body = body.child(
+            text(tf!("logs.file_unavailable", "reason" => reason))
+                .key("logs-file-unavailable")
+                .font(k.ty.caption())
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if let Some(reason) = &s.logs_capture_error {
         body = body.child(
             text(tf!("logs.capture_error", "reason" => reason))
                 .key("logs-capture-error")
@@ -3613,7 +3633,7 @@ fn log_dialog_body(s: &State, k: &'static Kit) -> El {
                 .w_full(),
         );
     }
-    if s.logs.is_empty() {
+    if !s.logs_loading && s.logs.is_empty() {
         body = body.child(
             text(t!("logs.empty"))
                 .key("logs-empty")
@@ -3677,7 +3697,6 @@ fn log_row(s: &State, i: usize, k: &'static Kit) -> El {
 }
 
 fn log_dialog_footer(s: &State, k: &Kit) -> El {
-    let log_text = s.logs_text();
     row()
         .w_full()
         .gap(8.0)
@@ -3699,7 +3718,7 @@ fn log_dialog_footer(s: &State, k: &Kit) -> El {
             Button::new(t!("logs.copy"))
                 .variant(ButtonVariant::Neutral)
                 .disabled(s.logs.is_empty())
-                .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(log_text.clone()))
+                .on_press_tx(|s: &mut State, tx: &mut Tx| tx.copy(s.logs_text()))
                 .build(k)
                 .key("logs-copy"),
         )

@@ -5,11 +5,6 @@ edition.workspace = true
 publish.workspace = true
 description = "Runs meshly-core in process and exposes it to the desktop UI as typed commands and events."
 
-[features]
-# Lets a test process scope the process-wide log bus to the threads that opt in, so parallel app
-# tests do not see each other's lines. Never enabled for a shipped binary.
-test-support = []
-
 # The only crate in this workspace that may name meshly-core (AGENTS.md). `app` sees
 # `meshly-engine`'s own types and nothing else.
 #
