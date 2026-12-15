@@ -2,14 +2,16 @@
 # Render the app icon into the files each platform's build reads it from.
 #
 #   scripts/make-icon                       # assets/icon.svg -> assets/AppIcon.icns + assets/AppIcon.ico
-#   scripts/make-icon --ico                 # just the .ico (Windows, and any OS with python3)
-#   scripts/make-icon --icns                # just the .icns (needs macOS: iconutil)
+#   scripts/make-icon --ico                 # just the .ico
+#   scripts/make-icon --icns                # just the .icns
 #   scripts/make-icon --svg other.svg --out-dir /tmp   # somewhere else
-#   CHROME=/path/to/Chromium scripts/make-icon         # a specific renderer
 #
-# Both outputs are committed, so a build never needs a browser; run this only when the master SVG
-# changes. Sizes are drawn from the vector, not downsampled from one bitmap, so 16 px stays legible
-# instead of turning grey. `AppIcon.icns` is the bundle's (scripts/mac-app copies it);
+# macOS only: rendering goes through `sips` (CoreSVG), and the .icns through `iconutil`.
+# Both outputs are committed, so a build never needs any of this; run it only when the master SVG
+# changes. Each size is drawn from the vector rather than downsampled from one bitmap, so 16 px
+# stays legible instead of turning grey, and every render is checked by scripts/check_icon_png.py
+# — a rasteriser that shifts or clips the artwork is silent in the file and then shows up as a
+# broken Dock/Finder icon. `AppIcon.icns` is the bundle's (scripts/mac-app copies it);
 # `AppIcon.ico` is a Win32 resource the binary embeds (`crates/app/assets/meshly.rc`).
 set -euo pipefail
 
@@ -38,38 +40,28 @@ done
 [ "$(uname -s)" = Darwin ] || [ -n "$asked" ] || want_icns=
 
 [ -f "$svg" ] || { echo "make-icon: no such SVG: $svg" >&2; exit 1; }
+[ "$(uname -s)" = Darwin ] || { echo "make-icon: needs macOS (sips renders the SVG, iconutil packs the .icns)" >&2; exit 1; }
+command -v sips >/dev/null || { echo "make-icon: sips is missing" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "make-icon: needs python3 (the render check, and the .ico)" >&2; exit 1; }
 mkdir -p "$out_dir"
-
-# A Chromium-family browser is the rasteriser: it resolves the SVG exactly as the web build does
-# (strokes, joins, the gradient) and takes a transparent background, which `sips` cannot.
-if [ -z "${CHROME:-}" ]; then
-  for candidate in \
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-    "/Applications/Chromium.app/Contents/MacOS/Chromium" \
-    "$HOME/Library/Caches/ms-playwright"/chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium
-  do
-    [ -x "$candidate" ] && CHROME=$candidate && break
-  done
-fi
-[ -n "${CHROME:-}" ] && [ -x "$CHROME" ] \
-  || { echo "make-icon: no Chrome/Chromium found; set CHROME=/path/to/browser" >&2; exit 1; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/png"
 
-# One render per pixel size, shared by both outputs: the browser is the slow part.
+# One render per pixel size, shared by both outputs. `sips` rasterises the SVG through CoreSVG at
+# the size asked for, keeping the transparent background; then check it, because a rasteriser
+# that mislays the artwork produces a file that still decodes (see scripts/check_icon_png.py).
 render() { # pixels
   [ -s "$work/png/$1.png" ] && return
-  "$CHROME" --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=1 \
-    --default-background-color=00000000 --window-size="$1,$1" --screenshot="$work/png/$1.png" \
-    --user-data-dir="$work/chrome" "file://$svg" >/dev/null 2>&1 \
+  sips -s format png -z "$1" "$1" "$svg" --out "$work/png/$1.png" >/dev/null 2>&1 \
     || { echo "make-icon: rendering $1 px failed" >&2; exit 1; }
-  [ -s "$work/png/$1.png" ] || { echo "make-icon: $1 px is empty" >&2; exit 1; }
+  python3 "$root/scripts/check_icon_png.py" "$1" "$work/png/$1.png" \
+    || { echo "make-icon: the $1 px render is not the icon, so nothing was written" >&2; exit 1; }
 }
 
 if [ -n "$want_icns" ]; then
-  [ -x "$(command -v iconutil)" ] || { echo "make-icon: needs macOS (iconutil)" >&2; exit 1; }
+  command -v iconutil >/dev/null || { echo "make-icon: iconutil is missing" >&2; exit 1; }
   # The names `iconutil` recognises: the point size in the file name, the pixels it asks for.
   iconset=$work/AppIcon.iconset
   mkdir -p "$iconset"
@@ -93,7 +85,6 @@ EOF
 fi
 
 if [ -n "$want_ico" ]; then
-  command -v python3 >/dev/null || { echo "make-icon: needs python3 for the .ico" >&2; exit 1; }
   # The sizes Windows asks for: 16 px in the registry and a shortcut, 32 px in the title bar and
   # the taskbar, 48/64 px at 150-200% and in the Alt+Tab list, 256 px in Explorer's large view.
   # Up to 128 px are bitmaps; the 256 px entry is the PNG (see scripts/make_ico.py).

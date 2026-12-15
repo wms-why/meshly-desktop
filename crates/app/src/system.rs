@@ -526,6 +526,92 @@ mod tests {
         let _ = icon;
     }
 
+    /// macOS composites the bundle's icon itself, picking one representation per display size and
+    /// drawing it on its own plate — so one bad rep in `AppIcon.icns` (an empty 128 px, a 256 px
+    /// whose artwork is drawn shifted right) shows up as a clipped, off-centre Dock icon even
+    /// though every rep is a valid PNG. `scripts/make-icon` regenerates the file and
+    /// `scripts/check_icon_png.py` checks each render; this is the guard on what was committed.
+    #[test]
+    fn the_app_icon_reps_fill_their_canvas() {
+        /// The pixel size each representation type is declared at, so a rep cannot disagree with
+        /// the slot the system reads it for.
+        fn slot_pixels(kind: &[u8; 4]) -> Option<u32> {
+            match kind {
+                b"ic11" => Some(32),
+                b"ic12" => Some(64),
+                b"ic07" => Some(128),
+                b"ic13" | b"ic08" => Some(256),
+                b"ic14" | b"ic09" => Some(512),
+                b"ic10" => Some(1024),
+                _ => None,
+            }
+        }
+
+        let icns = include_bytes!("../assets/AppIcon.icns");
+        assert_eq!(&icns[..4], b"icns", "the committed icon is an icns container");
+        let mut pos = 8usize;
+        let mut checked = 0usize;
+        while pos + 8 <= icns.len() {
+            let kind: &[u8; 4] = icns[pos..pos + 4].try_into().expect("a four-byte type");
+            let len = u32::from_be_bytes(icns[pos + 4..pos + 8].try_into().expect("a length"))
+                as usize;
+            assert!(len >= 8 && pos + len <= icns.len(), "{kind:?} stays inside the file");
+            let body = &icns[pos + 8..pos + len];
+            pos += len;
+            let Some(pixels) = slot_pixels(kind) else { continue };
+            assert_eq!(
+                &body[..8],
+                b"\x89PNG\r\n\x1a\n",
+                "{kind:?} is one of the PNG representations",
+            );
+            let image = rune::image::png_rgba8(body).expect("a rep Rune can decode");
+            let (width, height) = image.dimensions();
+            assert_eq!((width, height), (pixels, pixels), "{kind:?} is {pixels} px square");
+
+            // Every pixel with any alpha, so a rep that renders nothing or is drawn off to one
+            // side is caught rather than just the ones that look obviously empty.
+            let raw = image.into_raw();
+            let mut left = pixels;
+            let mut right = 0u32;
+            let mut top = pixels;
+            let mut bottom = 0u32;
+            let mut any = false;
+            for y in 0..height {
+                for x in 0..width {
+                    if raw[((y * width + x) * 4 + 3) as usize] == 0 {
+                        continue;
+                    }
+                    any = true;
+                    left = left.min(x);
+                    right = right.max(x);
+                    top = top.min(y);
+                    bottom = bottom.max(y);
+                }
+            }
+            assert!(any, "{kind:?} draws something");
+            let tolerance = (pixels / 128).max(1);
+            let (right_margin, bottom_margin) = (width - 1 - right, height - 1 - bottom);
+            assert!(
+                left.abs_diff(right_margin) <= tolerance,
+                "{kind:?} is centred horizontally: {left} px clear on the left, {right_margin} on the right",
+            );
+            assert!(
+                top.abs_diff(bottom_margin) <= tolerance,
+                "{kind:?} is centred vertically: {top} px clear above, {bottom_margin} below",
+            );
+            // The master is a full-bleed tile, so a rep that fills less than half the canvas was
+            // drawn into the wrong box (the mistake that produced the clipped Dock icon).
+            assert!(
+                (right - left + 1) * 2 >= width && (bottom - top + 1) * 2 >= height,
+                "{kind:?} fills its canvas: {}×{} of {width}×{height}",
+                right - left + 1,
+                bottom - top + 1,
+            );
+            checked += 1;
+        }
+        assert!(checked >= 8, "the icon carries its PNG representations, not just {checked}");
+    }
+
     /// The menu is data, so a headless test can read it: the status sentence is not a pickable
     /// item, and start/stop follow the engine's phase.
     #[test]

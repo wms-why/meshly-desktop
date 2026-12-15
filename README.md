@@ -278,8 +278,9 @@ Every Rune dependency **and every `[patch.crates-io]` entry** in `Cargo.toml` ca
 `rev`. Cargo does not inherit patches from a git dependency: one line drifting means two copies of
 Rune, or a patch silently not applied. Verify with `scripts/check_rune_pins.py
 scripts/mac-app        the bundle: build, Info.plist, icon, sign, notarise, install
-scripts/make-icon      assets/icon.svg -> assets/AppIcon.icns + AppIcon.ico (headless Chromium;
-                       iconutil packs the .icns, scripts/make_ico.py the .ico)` (bump procedure:
+scripts/make-icon      assets/icon.svg -> assets/AppIcon.icns + AppIcon.ico (sips rasterises each
+                       size, scripts/check_icon_png.py checks it, iconutil packs the .icns and
+                       scripts/make_ico.py the .ico)` (bump procedure:
 [`AGENTS.md`](AGENTS.md)).
 
 ## Build

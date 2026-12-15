@@ -328,10 +328,14 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   Developer ID one.
 - **The icon is generated from a committed master.** `crates/app/assets/icon.svg` (the ember squircle,
   copied from the Tauri shell's `icon-source.svg` — change one, change both) is rendered by
-  `scripts/make-icon` into ten sizes with a headless Chromium and packed with `iconutil`. Each size is
-  drawn from the vector: `sips` cannot rasterise SVG, and downsampling one bitmap leaves the 16 px
-  representation grey. The `.icns` is committed, so a build never needs a browser. The same master
-  also yields `AppIcon.ico` for Windows (`scripts/make_ico.py` packs the sizes into the container:
+  `scripts/make-icon` into ten sizes through `sips` (CoreSVG rasterises the SVG at each size; the
+  browser-and-screenshot route it replaced silently mislaid some sizes) and packed with `iconutil`.
+  Each size is drawn from the vector, and every render passes `scripts/check_icon_png.py` — correct
+  pixel size, non-empty, artwork centred and filling the canvas. macOS composes the `.icns` into its
+  icon plate and picks one representation per display size, so a single bad rep (an empty 128 px, a
+  256 px drawn shifted right) surfaces as a clipped, off-centre Dock icon. The `.icns` is committed,
+  so a build never needs any of this. The same master also yields `AppIcon.ico` for Windows
+  (`scripts/make_ico.py` packs the sizes into the container:
   bitmaps up to 128 px, the 256 px entry as a PNG), which `crates/app/build.rs` compiles into the
   `.exe` through `assets/meshly.rc` and `main` names with `rune::set_app_icon_resource` — Explorer
   and a shortcut read the file's resource, the taskbar and Alt+Tab the one Rune names.

@@ -17,7 +17,7 @@ cargo run -- --tree /tmp/t.json --scene services
 python3.12 scripts/check_rune_pins.py --rune-manifest /tmp/rune-Cargo.toml
 scripts/mac-app                       # target/meshly.app, ad hoc signed
 scripts/mac-app --install             # ~/Applications + open
-scripts/make-icon                     # AppIcon.icns + AppIcon.ico from assets/icon.svg (browser)
+scripts/make-icon                     # AppIcon.icns + AppIcon.ico from assets/icon.svg (macOS)
 ```
 
 The pins script needs Python 3.11+ (`tomllib`); macOS's `/usr/bin/python3` is older, so use

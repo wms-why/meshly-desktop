@@ -3,15 +3,15 @@
 
     python3 scripts/make_ico.py out.ico 16=16.png 32=32.png 256=256.png
 
-`scripts/make-icon` is the caller: it renders each size from `icon.svg` with a headless Chromium and
+`scripts/make-icon` is the caller: it renders each size from `icon.svg` with `sips` and
 hands the files here. Sizes up to 128 px are stored as 32-bit bitmaps (what `LoadImageW` reads into
 an `HICON` without a decoder) and anything larger as the PNG itself, which is the format Windows has
 accepted for the 256 px entry since Vista. Rune reads the same resource at 32 and 128 px, so those
 two must stay bitmaps: `rune::platform::app_icon` asks `LoadImageW` for the 256 px image through WIC
 and never for one that is PNG-compressed and larger than 128 px.
 
-Only what a browser writes is understood — 8-bit greyscale, RGB or RGBA, non-interlaced — which is
-exactly Chrome's output here, so there is no image library to depend on.
+Only what `sips` writes is understood — 8-bit greyscale, RGB or RGBA, non-interlaced — so there is
+no image library to depend on.
 """
 
 import struct
