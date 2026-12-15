@@ -71,7 +71,7 @@ use rune::Waker;
 
 use crate::kinds::{ErrorCode, ErrorSrc, Timing, Via};
 
-pub use panic_hook::install_panic_hook;
+pub use panic_hook::{install_panic_hook, set_crash_record_sink};
 pub use wire::AppInfo;
 
 /// Default ingest origin, and the same provisional domain `meshly-net` falls back to.

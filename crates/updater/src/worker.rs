@@ -15,7 +15,8 @@ use crate::install::{
 };
 use crate::manifest::{
     DEFAULT_RELEASES_URL, FeedConfig, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, ReleaseManifest,
-    current_platform, is_newer_version, normalize_sha256, validate_url, verify_asset_signature,
+    check_redirect, current_platform, is_newer_version, normalize_sha256, parse_public_key,
+    validate_url, verify_asset_signature,
 };
 use crate::{Command, Event, UpdateError, UpdateInfo, UpdatePhase, deliver};
 
@@ -113,7 +114,8 @@ impl Worker {
 
     fn http(&mut self) -> Result<reqwest::Client, UpdateError> {
         if self.http.is_none() {
-            self.http = Some(build_http_client()?);
+            let allow_insecure_local = self.feed.allow_insecure_local;
+            self.http = Some(build_http_client(allow_insecure_local)?);
         }
         Ok(self.http.as_ref().expect("http ensured above").clone())
     }
@@ -130,6 +132,10 @@ impl Worker {
                 return false;
             }
         };
+        if let Err(error) = parse_public_key(self.feed.public_key_hex.as_deref()) {
+            self.emit(Event::CheckFailed { error, silent });
+            return false;
+        }
 
         if !self.enabled.load(Ordering::Relaxed) {
             return false;
@@ -175,11 +181,16 @@ impl Worker {
             .clone()
             .or_else(|| current_platform().map(str::to_owned));
 
-        let release_url = manifest
-            .release_url
-            .clone()
-            .filter(|url| validate_url(url, self.feed.allow_insecure_local).is_ok())
-            .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_owned());
+        let release_url = match manifest.release_url.as_deref() {
+            Some(raw) => {
+                if let Err(error) = validate_url(raw, self.feed.allow_insecure_local) {
+                    self.emit(Event::CheckFailed { error, silent });
+                    return false;
+                }
+                raw.trim().to_owned()
+            }
+            None => DEFAULT_RELEASES_URL.to_owned(),
+        };
 
         let (asset, target) = match platform.as_deref() {
             Some(plat) => match manifest.platforms.get(plat).cloned() {
@@ -192,6 +203,7 @@ impl Worker {
                         self.feed.public_key_hex.as_deref(),
                         &manifest.version,
                         plat,
+                        &release_url,
                         &asset,
                     ) {
                         self.emit(Event::CheckFailed { error, silent });
@@ -251,7 +263,15 @@ impl Worker {
             return false;
         }
 
+        if let Err(error) = parse_public_key(self.feed.public_key_hex.as_deref()) {
+            self.emit(Event::InstallFailed(error));
+            return false;
+        }
         if let Err(error) = validate_url(&asset.url, self.feed.allow_insecure_local) {
+            self.emit(Event::InstallFailed(error));
+            return false;
+        }
+        if let Err(error) = validate_url(&info.release_url, self.feed.allow_insecure_local) {
             self.emit(Event::InstallFailed(error));
             return false;
         }
@@ -259,6 +279,7 @@ impl Worker {
             self.feed.public_key_hex.as_deref(),
             &info.version,
             &platform,
+            &info.release_url,
             &asset,
         ) {
             self.emit(Event::InstallFailed(error));
@@ -377,12 +398,21 @@ impl Worker {
     }
 }
 
-fn build_http_client() -> Result<reqwest::Client, UpdateError> {
+fn build_http_client(allow_insecure_local: bool) -> Result<reqwest::Client, UpdateError> {
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("update request exceeded the redirect limit".to_owned());
+        }
+        match check_redirect(attempt.previous(), attempt.url(), allow_insecure_local) {
+            Ok(()) => attempt.follow(),
+            Err(error) => attempt.error(error.to_string()),
+        }
+    });
     reqwest::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .connect_timeout(REQUEST_TIMEOUT)
         .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(redirect)
         .build()
         .map_err(|error| UpdateError::Transport(error.to_string()))
 }

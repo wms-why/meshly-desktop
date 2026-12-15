@@ -62,7 +62,9 @@ fn main() {
     // (and tests) can call it again safely.
     let _ = meshly_engine::logs::install();
     // Chain the process's panic hook so a crash is recorded with the same scrubber every other
-    // free-text field goes through (diagnostics only; the previous hook still runs).
+    // free-text field goes through; `meshly-store` owns the local `crash.log` write and registers
+    // its sink before the hook captures anything (the previous hook still runs).
+    meshly_store::install_crash_log_sink();
     meshly_telemetry::install_panic_hook();
     // Start the GPU/shader work before the event loop builds the first window (macOS: the
     // precompiled Metal shaders). A no-op elsewhere.

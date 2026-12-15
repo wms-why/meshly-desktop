@@ -13,8 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use meshly_updater::{
-    AssetFormat, FeedConfig, InstallTarget, PlatformAsset, ReleaseManifest, UpdatePhase, Updater,
-    signing_payload,
+    AssetFormat, DEFAULT_RELEASES_URL, FeedConfig, InstallTarget, PlatformAsset, ReleaseManifest,
+    UpdatePhase, Updater, signing_payload,
 };
 
 struct FakeReleaseServer {
@@ -194,15 +194,26 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+fn test_public_key_hex() -> String {
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    hex::encode(key.verifying_key().to_bytes())
+}
+
 #[test]
 fn check_download_verify_and_install_succeeds_with_ed25519_signature() {
     let archive_bytes = build_app_tarball("0.2.0");
     let digest = sha256_hex(&archive_bytes);
     let signing_key = SigningKey::from_bytes(&[42u8; 32]);
     let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let release_url = "https://github.com/wms-why/meshly-desktop/releases/tag/v0.2.0";
     let sig_hex = hex::encode(
         signing_key
-            .sign(&signing_payload("0.2.0", "macos-aarch64", &digest))
+            .sign(&signing_payload(
+                "0.2.0",
+                "macos-aarch64",
+                &digest,
+                release_url,
+            ))
             .to_bytes(),
     );
 
@@ -262,9 +273,7 @@ fn check_download_verify_and_install_succeeds_with_ed25519_signature() {
         version: "0.2.0".to_owned(),
         tag: "v0.2.0".to_owned(),
         published_at: None,
-        release_url: Some(
-            "https://github.com/wms-why/meshly-desktop/releases/tag/v0.2.0".to_owned(),
-        ),
+        release_url: Some(release_url.to_owned()),
         notes: Some("Faster tunnels".to_owned()),
         platforms,
     });
@@ -315,14 +324,27 @@ fn sha256_mismatch_fails_before_touching_existing_install() {
         },
         archive_bytes.clone(),
     );
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let wrong_digest = "f".repeat(64);
+    let signature = hex::encode(
+        signing_key
+            .sign(&signing_payload(
+                "0.2.0",
+                "macos-aarch64",
+                &wrong_digest,
+                DEFAULT_RELEASES_URL,
+            ))
+            .to_bytes(),
+    );
     platforms.insert(
         "macos-aarch64".to_owned(),
         PlatformAsset {
             url: format!("{}/bundle.tar.gz", placeholder_server.base()),
-            sha256: "f".repeat(64), // wrong digest
+            sha256: wrong_digest, // wrong digest, but correctly signed
             size: Some(archive_bytes.len() as u64),
             format: AssetFormat::MacAppTarGz,
-            signature: None,
+            signature: Some(signature),
         },
     );
     placeholder_server.set_manifest(&ReleaseManifest {
@@ -336,7 +358,7 @@ fn sha256_mismatch_fails_before_touching_existing_install() {
 
     let feed = FeedConfig {
         feed_url: format!("{}/latest.json", placeholder_server.base()),
-        public_key_hex: None,
+        public_key_hex: Some(pub_hex),
         allow_insecure_local: true,
     };
     let mut updater = Updater::with_feed("0.1.0", feed).with_test_target(
@@ -376,7 +398,7 @@ fn a_disabled_updater_never_spawns_a_worker_or_hits_network() {
     );
     let feed = FeedConfig {
         feed_url: format!("{}/latest.json", server.base()),
-        public_key_hex: None,
+        public_key_hex: Some(test_public_key_hex()),
         allow_insecure_local: true,
     };
     let mut updater = Updater::with_feed("0.1.0", feed);
@@ -430,7 +452,7 @@ fn silent_check_failure_stays_idle() {
 
     let feed = FeedConfig {
         feed_url: format!("{}/latest.json", server.base()),
-        public_key_hex: None,
+        public_key_hex: Some(test_public_key_hex()),
         allow_insecure_local: true,
     };
     let mut updater = Updater::with_feed("0.1.0", feed);
@@ -442,5 +464,102 @@ fn silent_check_failure_stays_idle() {
     updater.check();
     wait_until(&mut updater, "manual failure", |u| {
         matches!(u.phase(), UpdatePhase::Failed { .. })
+    });
+}
+
+#[test]
+fn missing_update_public_key_fails_closed() {
+    let server = FakeReleaseServer::start(
+        ReleaseManifest {
+            version: "0.2.0".to_owned(),
+            tag: "v0.2.0".to_owned(),
+            published_at: None,
+            release_url: None,
+            notes: None,
+            platforms: BTreeMap::new(),
+        },
+        Vec::new(),
+    );
+    let feed = FeedConfig {
+        feed_url: format!("{}/latest.json", server.base()),
+        public_key_hex: None,
+        allow_insecure_local: true,
+    };
+    let mut updater = Updater::with_feed("0.1.0", feed);
+    updater.check();
+    wait_until(&mut updater, "missing key failure", |u| {
+        matches!(u.phase(), UpdatePhase::Failed { message, .. }
+            if message.contains("public key") || message.contains("MESHLY_UPDATE_PUBKEY"))
+    });
+    assert_eq!(
+        server.request_count(),
+        0,
+        "a missing update key fails before any network request"
+    );
+}
+
+#[test]
+fn tampered_release_url_is_rejected_by_the_signature() {
+    let archive_bytes = build_app_tarball("0.2.0");
+    let digest = sha256_hex(&archive_bytes);
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    let signed_release_url = "https://github.com/wms-why/meshly-desktop/releases/tag/v0.2.0";
+    let tampered_release_url = "https://evil.example/meshly-desktop/releases/tag/v0.2.0";
+    let sig_hex = hex::encode(
+        signing_key
+            .sign(&signing_payload(
+                "0.2.0",
+                "macos-aarch64",
+                &digest,
+                signed_release_url,
+            ))
+            .to_bytes(),
+    );
+    let mut platforms = BTreeMap::new();
+    let server = FakeReleaseServer::start(
+        ReleaseManifest {
+            version: "0.1.0".to_owned(),
+            tag: "v0.1.0".to_owned(),
+            published_at: None,
+            release_url: None,
+            notes: None,
+            platforms: BTreeMap::new(),
+        },
+        archive_bytes.clone(),
+    );
+    platforms.insert(
+        "macos-aarch64".to_owned(),
+        PlatformAsset {
+            url: format!("{}/bundle.tar.gz", server.base()),
+            sha256: digest,
+            size: Some(archive_bytes.len() as u64),
+            format: AssetFormat::MacAppTarGz,
+            signature: Some(sig_hex),
+        },
+    );
+    server.set_manifest(&ReleaseManifest {
+        version: "0.2.0".to_owned(),
+        tag: "v0.2.0".to_owned(),
+        published_at: None,
+        release_url: Some(tampered_release_url.to_owned()),
+        notes: None,
+        platforms,
+    });
+    let feed = FeedConfig {
+        feed_url: format!("{}/latest.json", server.base()),
+        public_key_hex: Some(pub_hex),
+        allow_insecure_local: true,
+    };
+    let target = InstallTarget::Blocked(meshly_updater::InstallBlockReason::Unbundled);
+    let mut updater = Updater::with_feed("0.1.0", feed).with_test_target(
+        "macos-aarch64",
+        target,
+        false,
+    );
+    updater.check();
+    wait_until(&mut updater, "release_url tamper failure", |u| {
+        matches!(u.phase(), UpdatePhase::Failed { message, .. }
+            if message.contains("signature") || message.contains("verification"))
     });
 }

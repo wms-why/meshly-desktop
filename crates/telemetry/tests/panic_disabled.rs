@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::FakeIngest;
+use common::{FakeIngest, install_test_crash_sink};
 use meshly_telemetry::{AppInfo, Options, Telemetry};
 
 #[test]
@@ -21,10 +21,7 @@ fn a_panic_while_disabled_returns_promptly_and_sends_nothing() {
             .unwrap_or("panic")
     ));
     let _ = std::fs::remove_dir_all(&crash_dir);
-    // SAFETY: this test binary has a single test; no other thread reads the environment yet.
-    unsafe {
-        std::env::set_var("MESHLY_CRASH_LOG_DIR", &crash_dir);
-    }
+    install_test_crash_sink(&crash_dir);
     let server = FakeIngest::start();
     let mut options = Options {
         base_url: server.base_url.clone(),

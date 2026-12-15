@@ -54,9 +54,8 @@ jobs:
           pubkey="${PUBKEY//[[:space:]]/}"
           key="${SIGNING_KEY//[[:space:]]/}"
           if [ -z "${pubkey}" ] && [ -z "${key}" ]; then
-            echo "::warning::neither MESHLY_UPDATE_PUBKEY (repository variable) nor MESHLY_UPDATE_SIGNING_KEY (secret) is set: latest.json is published unsigned and clients fall back to sha256-only verification. Generate a pair with 'cargo run -p meshly-updater --bin meshly-manifest -- --keygen'."
-            echo "signing=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::neither MESHLY_UPDATE_PUBKEY (repository variable) nor MESHLY_UPDATE_SIGNING_KEY (secret) is set: release builds and update verification fail closed without a key. Generate a pair with 'cargo run -p meshly-updater --bin meshly-manifest -- --keygen'."
+            exit 1
           fi
           if [ -z "${pubkey}" ] || [ -z "${key}" ]; then
             echo "::error::MESHLY_UPDATE_PUBKEY and MESHLY_UPDATE_SIGNING_KEY must be set together (public key as a repository *variable*, signing key as a *secret*). Only one is set, which publishes releases no client will install."
@@ -139,6 +138,7 @@ jobs:
       - name: Build binary
         env:
           MESHLY_UPDATE_PUBKEY: ${{ vars.MESHLY_UPDATE_PUBKEY }}
+          MESHLY_MACOS_TEAM_ID: ${{ vars.MESHLY_MACOS_TEAM_ID }}
         run: cargo build --locked --release --target ${{ matrix.target }} --bin meshly
 
       # `option_env!` bakes the key in at compile time, and a build that missed it (a typo in the
@@ -226,6 +226,7 @@ jobs:
 
       - name: Generate latest.json and checksums
         env:
+          MESHLY_UPDATE_PUBKEY: ${{ vars.MESHLY_UPDATE_PUBKEY }}
           MESHLY_UPDATE_SIGNING_KEY: ${{ secrets.MESHLY_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail

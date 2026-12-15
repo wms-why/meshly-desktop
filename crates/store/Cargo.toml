@@ -10,6 +10,10 @@ description = "Local persistence for the meshly desktop app: one JSON document p
 # no new third-party code to the build.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The platform config directory (`dirs::config_dir()`), already in `Cargo.lock` through
+# `meshly-core`, so this adds no new crate. Using the same resolver as `meshly-core` keeps both
+# halves on one directory on Windows and matches macOS/Linux behaviour.
+dirs = "5"
 # Atomic owner-only writes: a named temp file in the config directory, fsynced before the rename.
 # Version 3 is already in `Cargo.lock` (through `meshly-updater`), so this adds no new crate.
 tempfile = "3"

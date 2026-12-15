@@ -18,12 +18,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use rune::Waker;
 
 pub use install::{
-    InstallBlockReason, InstallTarget, detect_install_target, install_archive, spawn_relaunch,
+    EMBEDDED_MACOS_TEAM_ID, InstallBlockReason, InstallTarget, detect_install_target,
+    install_archive, spawn_relaunch,
 };
 pub use manifest::{
     AssetFormat, DEFAULT_FEED_URL, DEFAULT_RELEASES_URL, EMBEDDED_PUBLIC_KEY_HEX, FeedConfig,
-    PlatformAsset, ReleaseManifest, current_platform, is_newer_version, normalize_sha256,
-    parse_version, signing_payload, verify_asset_signature,
+    PlatformAsset, ReleaseManifest, check_redirect, current_platform, is_newer_version,
+    normalize_sha256, parse_public_key, parse_version, signing_payload, verify_asset_signature,
 };
 
 /// Why an update check, download, or installation failed.
@@ -244,6 +245,10 @@ impl Updater {
     }
 
     /// Test seam: overrides platform detection and install target (and optional codesign check).
+    ///
+    /// Only compiled in debug/test builds — release binaries never expose a way to turn off the
+    /// macOS codesign check.
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub fn with_test_target(
         mut self,

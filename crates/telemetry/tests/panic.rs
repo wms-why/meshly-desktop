@@ -7,7 +7,7 @@ mod common;
 use meshly_telemetry::kinds::usage;
 use serde_json::Value;
 
-use common::{FakeIngest, telemetry};
+use common::{FakeIngest, install_test_crash_sink, telemetry};
 
 #[test]
 fn a_panic_is_scrubbed_and_flushed_synchronously() {
@@ -20,10 +20,7 @@ fn a_panic_is_scrubbed_and_flushed_synchronously() {
             .unwrap_or("panic")
     ));
     let _ = std::fs::remove_dir_all(&crash_dir);
-    // SAFETY: this test binary has a single test; no other thread reads the environment yet.
-    unsafe {
-        std::env::set_var("MESHLY_CRASH_LOG_DIR", &crash_dir);
-    }
+    install_test_crash_sink(&crash_dir);
     let server = FakeIngest::start();
     let mut telemetry = telemetry(&server);
     // Keep the handle (and therefore the process-wide sink) alive across the panic.

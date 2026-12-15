@@ -21,8 +21,7 @@
 //! items only when one of those changed — and, for the same reason, the labels follow the catalog
 //! when the language is switched.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use rune::login_item::{self, LoginItemStatus};
@@ -346,16 +345,17 @@ impl System {
     /// The answer — the path, or the OS's own error — arrives through the inbox tagged with `tag`
     /// and is read by [`System::take_saved`] on a later frame, exactly like the login item's.
     ///
-    /// The write itself is atomic and private: a sibling temp file at `0o600` is renamed over the
-    /// target, so a QR PNG (a credential: it is a way into the service) is never readable by another
-    /// local account and never exists half-written.
+    /// The write itself goes through `meshly-store` (the one crate that writes user files): atomic
+    /// and private, a sibling temp file at `0o600` renamed over the target, so a QR PNG (a
+    /// credential: it is a way into the service) is never readable by another local account and
+    /// never exists half-written.
     pub fn write_file(&mut self, path: PathBuf, bytes: Vec<u8>, tag: SavedShare) {
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker);
         // A copy for the failure path: the closure takes the original.
         let failed_tag = tag.clone();
         let spawned = rune::task::spawn("meshly-save-file", move || {
-            let result = write_private(&path, &bytes)
+            let result = meshly_store::write_private_file(&path, &bytes)
                 .map(|()| path.clone())
                 .map_err(|error| format!("{}: {error}", path.display()));
             report(&inbox, &waker, Message::Saved((tag, result)));
@@ -487,48 +487,6 @@ impl System {
             tracing::warn!("could not start the notification cleanup task: {error}");
         }
     }
-}
-
-/// Writes `bytes` to `path` atomically and with restrictive permissions.
-///
-/// A QR PNG is a credential — it is a way into the published service — so it is written the way a
-/// secret file is: a sibling temp file created `0o600` (a rename is only atomic on one filesystem,
-/// and a temp name a concurrent save cannot collide with), then renamed over the target. A failed
-/// write removes the temp file rather than leaving a partial image behind.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().map_or_else(
-        || "share.png".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
-    // The pid keeps two processes apart; the nanosecond keeps two saves in one process apart.
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.subsec_nanos());
-    let temp = dir.join(format!(".{name}.{}.{nonce}.tmp", std::process::id()));
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Nothing is readable until the rename lands, and what lands is 0600.
-        options.mode(0o600);
-    }
-    let written = (|| {
-        let mut file = options.open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    written
 }
 
 /// Queues one answer and asks for a frame. The waker is cloned out before it is called: it belongs

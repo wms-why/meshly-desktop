@@ -38,8 +38,10 @@
 //! If another subscriber already owns `tracing`, [`capture_error`] reports why instead of
 //! panicking, while the engine's direct lines and the file writer still work.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _, SeekFrom};
+#[cfg(test)]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
@@ -204,7 +206,7 @@ const FILE_DISABLED: &str = "file logging is disabled in this run";
 /// early, before `app().run()`, and `State::setup` calls it again safely.
 pub fn install() -> Result<(), String> {
     let normal = !rune::is_headless() && !cfg!(test);
-    let dir = if normal { default_log_dir() } else { None };
+    let dir = if normal { meshly_store::default_log_dir() } else { None };
     install_with(dir, default_filter_for_mode())
 }
 
@@ -737,7 +739,7 @@ struct ActiveViewer {
 
 struct Actor {
     dir: Option<PathBuf>,
-    file: Option<File>,
+    log: Option<meshly_store::RollingLogFile>,
     current_day: Option<i64>,
     current_offset: u64,
     /// Persistent write-path failure surfaced to the UI after repeated consecutive failures.
@@ -812,7 +814,7 @@ impl LogActor {
 fn actor_loop(rx: Receiver<LogCommand>, dir: Option<PathBuf>, pending: Arc<PendingControls>) {
     let mut actor = Actor {
         dir,
-        file: None,
+        log: None,
         current_day: None,
         current_offset: 0,
         file_error: None,
@@ -891,10 +893,10 @@ impl Actor {
     }
 
     fn apply_pending(&mut self, pending: &PendingControls) {
-        if let Ok(mut slot) = pending.dir.lock() {
-            if let Some(dir) = slot.take() {
-                self.set_dir(dir);
-            }
+        if let Ok(mut slot) = pending.dir.lock()
+            && let Some(dir) = slot.take()
+        {
+            self.set_dir(dir);
         }
         if pending.clear.swap(false, Ordering::AcqRel) {
             self.clear();
@@ -907,7 +909,7 @@ impl Actor {
     fn set_dir(&mut self, dir: PathBuf) {
         if self.dir.as_deref() != Some(dir.as_path()) {
             self.flush();
-            self.file = None;
+            self.log = None;
             self.current_day = None;
             self.current_offset = 0;
             self.file_error = None;
@@ -918,8 +920,8 @@ impl Actor {
     }
 
     fn flush(&mut self) {
-        if let Some(file) = self.file.as_mut() {
-            let _ = file.flush();
+        if let Some(log) = self.log.as_mut() {
+            log.flush();
         }
     }
 
@@ -937,28 +939,10 @@ impl Actor {
         let Some(dir) = self.dir.clone() else {
             return;
         };
-        let (day, date) = date_of(record.at);
-        if self.current_day != Some(day) || self.file.is_none() {
-            self.flush();
-            self.file = None;
-            let path = dir.join(format!("meshly-{date}.log"));
-            match open_file(&dir, &path) {
-                Ok((opened, len)) => {
-                    self.file = Some(opened);
-                    self.current_day = Some(day);
-                    self.current_offset = len;
-                    self.retry_in = 0;
-                    cleanup_old(&dir, day);
-                }
-                Err(error) => {
-                    self.record_write_failure(format!(
-                        "could not open {}: {error}",
-                        path.display()
-                    ));
-                    return;
-                }
-            }
+        if self.log.is_none() {
+            self.log = Some(meshly_store::RollingLogFile::new(dir));
         }
+        let (day, date) = date_of(record.at);
         let fallback;
         let line = if let Some(line) = formatted {
             line
@@ -966,27 +950,28 @@ impl Actor {
             fallback = format_file_line(record);
             &fallback
         };
-        let result = match self.file.as_mut() {
-            Some(file) => file.write_all(line.as_bytes()),
-            None => return,
+        let result = {
+            let log = self.log.as_mut().expect("rolling log initialized");
+            log.write_line(day, &date, line).map(|()| log.offset())
         };
         match result {
-            Ok(()) => {
-                self.current_offset += line.len() as u64;
+            Ok(offset) => {
+                self.current_day = Some(day);
+                self.current_offset = offset;
+                self.retry_in = 0;
                 self.write_failures = 0;
                 self.file_error = None;
             }
             Err(error) => {
-                self.file = None;
+                self.log = None;
                 self.record_write_failure(format!("could not write the log file: {error}"));
             }
         }
     }
-
     /// Counts one failure, schedules the next open retry a few records later, and only surfaces
     /// the reason after repeated consecutive failures.
     fn record_write_failure(&mut self, reason: String) {
-        self.file = None;
+        self.log = None;
         self.retry_in = WRITE_RETRY_RECORDS;
         self.write_failures = self.write_failures.saturating_add(1);
         if self.write_failures >= WRITE_ERROR_THRESHOLD {
@@ -1078,7 +1063,7 @@ impl Actor {
             .current_day
             .or_else(|| self.dir.as_ref().and_then(|dir| latest_log_day(dir)))
             .unwrap_or_else(|| date_of(SystemTime::now()).0);
-        let offset = if self.current_day == Some(day) && self.file.is_some() {
+        let offset = if self.current_day == Some(day) && self.log.is_some() {
             self.current_offset
         } else if let Some(dir) = &self.dir {
             let date = date_of_day(day);
@@ -1093,57 +1078,6 @@ impl Actor {
             offset,
             seq: self.max_live_seq,
         });
-    }
-}
-
-fn open_file(dir: &Path, path: &Path) -> io::Result<(File, u64)> {
-    #[cfg(unix)]
-    let mut dir_builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        dir_builder.recursive(true).mode(0o700);
-        // `mode` applies only to directories this call creates; an existing directory keeps its
-        // permissions.
-        dir_builder.create(dir)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(dir)?;
-
-    let mut options = OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        options.mode(0o600);
-        let file = options.open(path)?;
-        // A log file left by an older build was created 0644; tighten it on every open so the
-        // record of what this process did is owner-only even after an upgrade.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        let len = file.metadata()?.len();
-        return Ok((file, len));
-    }
-    #[cfg(not(unix))]
-    {
-        let file = options.open(path)?;
-        let len = file.metadata()?.len();
-        Ok((file, len))
-    }
-}
-
-/// Removes files older than the seven days ending today (today plus the previous six). Only our
-/// own `meshly-YYYY-MM-DD.log` names are touched.
-fn cleanup_old(dir: &Path, today: i64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(day) = entry.file_name().to_str().and_then(parse_log_day) else {
-            continue;
-        };
-        if day < today - 6 {
-            let _ = std::fs::remove_file(entry.path());
-        }
     }
 }
 
@@ -1238,10 +1172,10 @@ fn parse_tail_records(buf: &[u8], starts_at_boundary: bool, limit: usize) -> Vec
         if !raw.is_empty() {
             let line = String::from_utf8_lossy(raw);
             let line = line.trim_end_matches('\r');
-            if !line.is_empty() {
-                if let Some(record) = parse_file_line(line) {
-                    records.push(record);
-                }
+            if !line.is_empty()
+                && let Some(record) = parse_file_line(line)
+            {
+                records.push(record);
             }
         }
         cursor = next_cursor;
@@ -1293,7 +1227,7 @@ fn read_history(
             Some((day, entry.path()))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let mut newest_first = Vec::new();
     let mut skipped_files = Vec::new();
@@ -1582,21 +1516,6 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let doy = (153 * mp + 2) / 5 + day as u64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe as i64 - 719_468
-}
-
-/// `<config_dir>/meshly-desktop/logs`, mirroring the platform directory `meshly-store` uses for
-/// `settings.json`.
-fn default_log_dir() -> Option<PathBuf> {
-    let config_dir = if cfg!(target_os = "macos") {
-        PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support")
-    } else if cfg!(target_os = "windows") {
-        PathBuf::from(std::env::var_os("APPDATA")?)
-    } else {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?
-    };
-    Some(config_dir.join("meshly-desktop").join("logs"))
 }
 
 #[cfg(test)]
@@ -1913,7 +1832,7 @@ mod tests {
 
         let mut actor = Actor {
             dir: Some(dir.clone()),
-            file: None,
+            log: None,
             current_day: None,
             current_offset: 0,
             file_error: None,
@@ -2285,7 +2204,7 @@ mod tests {
         let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600, "new log file");
 
-        // Existing permissions are never chmod-ed by opening or appending.
+        // An existing directory keeps its mode; an existing log file is tightened to 0600.
         let existing = root.join("existing-logs");
         std::fs::create_dir_all(&existing).expect("existing dir");
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))
@@ -2306,8 +2225,8 @@ mod tests {
         );
         assert_eq!(
             std::fs::metadata(&existing_file).unwrap().permissions().mode() & 0o777,
-            0o644,
-            "existing file keeps its mode"
+            0o600,
+            "an existing log file is tightened to owner-only"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2380,12 +2299,17 @@ mod tests {
     }
     #[test]
     fn a_uuid_is_redacted_from_every_record() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let actor = LogActor::start(None);
+        let mut actor = LogActor::start(None);
         let viewer = actor.open_viewer(noop_waker(), 100);
         let _ = wait_snapshot(&viewer);
         let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
-        engine(LogLevel::Info, format!("serving https://{uuid}.meshly.example"));
+        actor.publish(record(
+            next_seq(),
+            SystemTime::now(),
+            LogLevel::Info,
+            LogSource::App,
+            &format!("serving https://{uuid}.meshly.example"),
+        ));
         let live = wait_live(&viewer, 1);
         let record = live
             .iter()

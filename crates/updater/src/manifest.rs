@@ -17,10 +17,16 @@ pub const DEFAULT_RELEASES_URL: &str = "https://github.com/wms-why/meshly-deskto
 
 /// Optional build-time Ed25519 verifying key (64 lowercase hex characters).
 ///
-/// When present at compile time, every downloaded asset MUST carry a valid `signature` for
-/// [`signing_payload`]. When unset (local development builds or unsigned pipelines), SHA-256
-/// verification still runs on every downloaded archive.
+/// Every downloaded asset MUST carry a valid `signature` for [`signing_payload`]. A build with no
+/// key fails closed when verification is attempted (there is no silent SHA-256-only fallback); a
+/// release build without the key is a compile error, so a shipped binary cannot degrade silently.
 pub const EMBEDDED_PUBLIC_KEY_HEX: Option<&str> = option_env!("MESHLY_UPDATE_PUBKEY");
+
+#[cfg(not(debug_assertions))]
+const _: () = match EMBEDDED_PUBLIC_KEY_HEX {
+    Some(key) if !key.is_empty() => (),
+    _ => panic!("MESHLY_UPDATE_PUBKEY must be set to a 64-hex Ed25519 public key for release builds"),
+};
 
 /// Maximum accepted archive size (256 MiB) to bound disk/memory use on malformed responses.
 pub const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -149,40 +155,60 @@ pub fn normalize_sha256(raw: &str) -> Result<String, UpdateError> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-/// Canonical message signed by the release pipeline and verified by the client.
-///
-/// Binding `(version, platform, sha256)` prevents downgrade and cross-platform substitution attacks
-/// even if a mirror URL changes.
-pub fn signing_payload(version: &str, platform: &str, sha256_hex: &str) -> Vec<u8> {
-    let normalized = version.trim().trim_start_matches(['v', 'V']);
-    format!(
-        "meshly-desktop-v1\n{normalized}\n{platform}\n{}\n",
-        sha256_hex.to_ascii_lowercase()
-    )
-    .into_bytes()
-}
-
-/// Verifies the optional Ed25519 signature for an asset against `public_key_hex`.
-///
-/// When `public_key_hex` is `Some`, a missing or invalid signature is a hard error.
-pub fn verify_asset_signature(
-    public_key_hex: Option<&str>,
-    version: &str,
-    platform: &str,
-    asset: &PlatformAsset,
-) -> Result<(), UpdateError> {
-    let sha256 = normalize_sha256(&asset.sha256)?;
-    let Some(key_hex) = public_key_hex.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
+/// Parses the configured update public key, failing closed when it is missing, empty or malformed.
+pub fn parse_public_key(public_key_hex: Option<&str>) -> Result<VerifyingKey, UpdateError> {
+    let key_hex = public_key_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            UpdateError::Security(
+                "no update public key configured (MESHLY_UPDATE_PUBKEY); refusing an unsigned update"
+                    .to_owned(),
+            )
+        })?;
     let key_bytes = hex::decode(key_hex).map_err(|error| {
         UpdateError::Security(format!("invalid embedded public key hex: {error}"))
     })?;
     let key_array: [u8; 32] = key_bytes
         .try_into()
         .map_err(|_| UpdateError::Security("embedded public key must be 32 bytes".to_owned()))?;
-    let verifying_key = VerifyingKey::from_bytes(&key_array)
-        .map_err(|error| UpdateError::Security(format!("invalid Ed25519 public key: {error}")))?;
+    VerifyingKey::from_bytes(&key_array)
+        .map_err(|error| UpdateError::Security(format!("invalid Ed25519 public key: {error}")))
+}
+
+/// Canonical message signed by the release pipeline and verified by the client.
+///
+/// Binding `(version, platform, sha256, release_url)` prevents downgrade, cross-platform
+/// substitution and release-page tampering even if a mirror URL changes.
+pub fn signing_payload(
+    version: &str,
+    platform: &str,
+    sha256_hex: &str,
+    release_url: &str,
+) -> Vec<u8> {
+    let normalized = version.trim().trim_start_matches(['v', 'V']);
+    format!(
+        "meshly-desktop-v2\n{normalized}\n{platform}\n{}\n{}\n",
+        sha256_hex.to_ascii_lowercase(),
+        release_url.trim(),
+    )
+    .into_bytes()
+}
+
+/// Verifies the Ed25519 signature for an asset against `public_key_hex`.
+///
+/// A missing public key, a missing signature or an invalid signature is a hard error: there is no
+/// unsigned fallback. `release_url` is part of the signed payload, so a manifest whose release
+/// link was tampered with fails verification.
+pub fn verify_asset_signature(
+    public_key_hex: Option<&str>,
+    version: &str,
+    platform: &str,
+    release_url: &str,
+    asset: &PlatformAsset,
+) -> Result<(), UpdateError> {
+    let sha256 = normalize_sha256(&asset.sha256)?;
+    let verifying_key = parse_public_key(public_key_hex)?;
 
     let sig_hex = asset
         .signature
@@ -200,10 +226,26 @@ pub fn verify_asset_signature(
         .map_err(|_| UpdateError::Security("Ed25519 signature must be 64 bytes".to_owned()))?;
     let signature = Signature::from_bytes(&sig_array);
 
-    let payload = signing_payload(version, platform, &sha256);
+    let payload = signing_payload(version, platform, &sha256, release_url);
     verifying_key.verify(&payload, &signature).map_err(|error| {
         UpdateError::Security(format!("Ed25519 signature verification failed: {error}"))
     })
+}
+
+/// Rejects an insecure redirect, in particular an HTTPS -> HTTP downgrade on a manifest or download
+/// request. Loopback HTTP is still allowed only when `allow_insecure_local` is set for a test server.
+pub fn check_redirect(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+    allow_insecure_local: bool,
+) -> Result<(), UpdateError> {
+    if previous.iter().any(|url| url.scheme() == "https") && next.scheme() != "https" {
+        return Err(UpdateError::Security(format!(
+            "refused redirect downgrade from HTTPS to {}",
+            next.scheme()
+        )));
+    }
+    validate_url(next.as_str(), allow_insecure_local).map(|_| ())
 }
 
 #[cfg(test)]
@@ -236,7 +278,8 @@ mod tests {
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
         let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
         let sha256 = "a".repeat(64);
-        let payload = signing_payload("0.2.0", "macos-aarch64", &sha256);
+        let release_url = "https://github.com/wms-why/meshly-desktop/releases/tag/v0.2.0";
+        let payload = signing_payload("0.2.0", "macos-aarch64", &sha256, release_url);
         let signature = hex::encode(signing_key.sign(&payload).to_bytes());
 
         let asset = PlatformAsset {
@@ -248,20 +291,83 @@ mod tests {
             signature: Some(signature),
         };
 
-        verify_asset_signature(Some(&pub_hex), "0.2.0", "macos-aarch64", &asset)
+        verify_asset_signature(Some(&pub_hex), "0.2.0", "macos-aarch64", release_url, &asset)
             .expect("valid signature");
 
         // Downgrade/version mismatch fails.
-        assert!(verify_asset_signature(Some(&pub_hex), "0.1.9", "macos-aarch64", &asset).is_err());
+        assert!(verify_asset_signature(
+            Some(&pub_hex),
+            "0.1.9",
+            "macos-aarch64",
+            release_url,
+            &asset
+        )
+        .is_err());
         // Cross-platform substitution fails.
-        assert!(verify_asset_signature(Some(&pub_hex), "0.2.0", "linux-x86_64", &asset).is_err());
+        assert!(verify_asset_signature(
+            Some(&pub_hex),
+            "0.2.0",
+            "linux-x86_64",
+            release_url,
+            &asset
+        )
+        .is_err());
+        // release_url is part of the signed payload: a tampered link fails.
+        assert!(verify_asset_signature(
+            Some(&pub_hex),
+            "0.2.0",
+            "macos-aarch64",
+            "https://evil.example/releases/tag/v0.2.0",
+            &asset
+        )
+        .is_err());
         // Missing signature fails when key is configured.
         let mut unsigned = asset.clone();
         unsigned.signature = None;
+        assert!(verify_asset_signature(
+            Some(&pub_hex),
+            "0.2.0",
+            "macos-aarch64",
+            release_url,
+            &unsigned
+        )
+        .is_err());
+        // Missing public key fails closed: there is no silent unsigned fallback.
+        assert!(verify_asset_signature(
+            None,
+            "0.2.0",
+            "macos-aarch64",
+            release_url,
+            &unsigned
+        )
+        .is_err());
+        assert!(verify_asset_signature(
+            Some("   "),
+            "0.2.0",
+            "macos-aarch64",
+            release_url,
+            &asset
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn redirects_cannot_downgrade_https_to_http() {
+        let https = |raw: &str| reqwest::Url::parse(raw).expect("url");
+        let previous = [https("https://github.com/wms-why/meshly-desktop/latest.json")];
+        let downgrade = https("http://github.com/wms-why/meshly-desktop/latest.json");
+        assert!(check_redirect(&previous, &downgrade, false).is_err());
         assert!(
-            verify_asset_signature(Some(&pub_hex), "0.2.0", "macos-aarch64", &unsigned).is_err()
+            check_redirect(&previous, &downgrade, true).is_err(),
+            "HTTPS -> HTTP is rejected even when loopback HTTP is enabled"
         );
-        // Without a configured public key, SHA-256 format is still checked and unsigned passes.
-        assert!(verify_asset_signature(None, "0.2.0", "macos-aarch64", &unsigned).is_ok());
+        let secure = https("https://objects.githubusercontent.com/latest.json");
+        assert!(check_redirect(&previous, &secure, false).is_ok());
+
+        let loopback_previous = [https("http://127.0.0.1:8080/latest.json")];
+        let loopback_next = https("http://127.0.0.1:8080/next.json");
+        assert!(check_redirect(&loopback_previous, &loopback_next, true).is_ok());
+        let public_http = https("http://example.com/latest.json");
+        assert!(check_redirect(&loopback_previous, &public_http, true).is_err());
     }
 }

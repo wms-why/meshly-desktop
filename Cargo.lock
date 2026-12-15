@@ -3242,6 +3242,7 @@ dependencies = [
  "image",
  "meshly-core-client",
  "meshly-core-common",
+ "meshly-store",
  "qrcode",
  "rune",
  "tokio",
@@ -3266,6 +3267,7 @@ dependencies = [
 name = "meshly-store"
 version = "0.1.3"
 dependencies = [
+ "dirs",
  "ed25519-dalek",
  "getrandom 0.4.3",
  "meshly-telemetry",

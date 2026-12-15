@@ -19,7 +19,10 @@ use std::process::ExitCode;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 
-use meshly_updater::{AssetFormat, PlatformAsset, ReleaseManifest, signing_payload, verify_asset_signature};
+use meshly_updater::{
+    AssetFormat, DEFAULT_RELEASES_URL, PlatformAsset, ReleaseManifest, signing_payload,
+    verify_asset_signature,
+};
 
 fn main() -> ExitCode {
     if let Err(message) = run(std::env::args().skip(1).collect()) {
@@ -107,6 +110,9 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let out = out.ok_or("--out is required")?;
 
     let signing_key = load_signing_key()?;
+    let effective_release_url = release_url
+        .clone()
+        .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_owned());
     let mut platforms = BTreeMap::new();
 
     for (platform, format, path) in assets {
@@ -116,7 +122,8 @@ fn run(args: Vec<String>) -> Result<(), String> {
             .ok_or_else(|| format!("invalid file name {}", path.display()))?;
         let (sha256, size) = hash_file(&path)?;
         let signature = signing_key.as_ref().map(|key| {
-            let payload = signing_payload(&clean_version, &platform, &sha256);
+            let payload =
+                signing_payload(&clean_version, &platform, &sha256, &effective_release_url);
             hex::encode(key.sign(&payload).to_bytes())
         });
         platforms.insert(
@@ -212,8 +219,12 @@ fn verify_manifest(path: &PathBuf, expected: &[String]) -> Result<(), String> {
         return Err("manifest lists no platforms".to_owned());
     }
 
+    let release_url = manifest
+        .release_url
+        .as_deref()
+        .unwrap_or(DEFAULT_RELEASES_URL);
     for (platform, asset) in &manifest.platforms {
-        verify_asset_signature(Some(key), &manifest.version, platform, asset)
+        verify_asset_signature(Some(key), &manifest.version, platform, release_url, asset)
             .map_err(|e| format!("{platform}: {e}"))?;
         println!("signature: {platform} verified (version {})", manifest.version);
     }

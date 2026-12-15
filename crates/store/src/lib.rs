@@ -50,7 +50,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -699,20 +700,11 @@ impl std::error::Error for StoreError {}
 
 impl Store {
     /// The platform config directory this client's document lives in.
+    ///
+    /// Resolved with `dirs::config_dir()`, the same call `meshly-core` makes, so the desktop app and
+    /// the engine can never disagree on Windows (`%APPDATA%` versus the Known Folder API).
     pub fn config_dir() -> Option<PathBuf> {
-        if cfg!(target_os = "macos") {
-            let home = std::env::var_os("HOME")?;
-            Some(PathBuf::from(home).join("Library/Application Support"))
-        } else if cfg!(target_os = "windows") {
-            Some(PathBuf::from(std::env::var_os("APPDATA")?))
-        } else {
-            let base = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
-                })?;
-            Some(base)
-        }
+        config_dir()
     }
 
     /// The document's absolute path (`None` when the platform has no config directory).
@@ -897,6 +889,248 @@ impl Store {
     pub fn is_default(&self) -> bool {
         *self == Store::default()
     }
+}
+
+// --- Config directory and user config files ---------------------------------------------------
+
+/// The platform config directory (`dirs::config_dir()`): the single resolver for every desktop
+/// config path. `meshly-core` uses the same crate, so Windows agrees with the engine.
+pub fn config_dir() -> Option<PathBuf> {
+    dirs::config_dir()
+}
+
+/// `<config_dir>/meshly-desktop/logs`, the rolling log directory the engine's bus writes into.
+pub fn default_log_dir() -> Option<PathBuf> {
+    Some(config_dir()?.join("meshly-desktop").join("logs"))
+}
+
+/// `<config_dir>/meshly-desktop/crash.log`, or the test-only `MESHLY_CRASH_LOG_DIR` redirect so a
+/// test binary never writes into the developer's real config directory.
+pub fn crash_log_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("MESHLY_CRASH_LOG_DIR") {
+        return Some(PathBuf::from(dir).join("crash.log"));
+    }
+    Some(config_dir()?.join("meshly-desktop").join("crash.log"))
+}
+
+/// Writes one scrubbed crash line to the local crash log, created owner-only (`0600`).
+///
+/// The panic hook runs while the process may be dying, so every error is swallowed: a crash log
+/// that cannot be written must never replace the panic the user is actually seeing.
+pub fn write_crash_record(message: &str, location: &str, thread: &str) {
+    let _ = append_crash_record(message, location, thread);
+}
+
+/// Registers [`write_crash_record`] as the telemetry panic hook's crash-log sink. The panic hook
+/// lives in `meshly-telemetry` (which `store` already depends on for timing reports), so the file
+/// I/O stays here where every user-config write lives.
+pub fn install_crash_log_sink() {
+    meshly_telemetry::set_crash_record_sink(write_crash_record);
+}
+
+fn append_crash_record(
+    scrubbed_message: &str,
+    location: &str,
+    thread: &str,
+) -> io::Result<()> {
+    let path = crash_log_path()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no config directory"))?;
+    append_crash_record_at(&path, scrubbed_message, location, thread)
+}
+
+fn append_crash_record_at(
+    path: &Path,
+    scrubbed_message: &str,
+    location: &str,
+    thread: &str,
+) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let line = format!("{now} thread={thread} location={location} message={scrubbed_message}\n");
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let mut file = options.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = options.open(path)?;
+        file.write_all(line.as_bytes())?;
+        file.sync_all()
+    }
+}
+
+/// Writes `bytes` to `path` atomically and privately (a sibling temp file created `0600`, synced,
+/// then renamed over the target). A QR PNG is a credential, so it is written the way a secret file
+/// is: never readable by another local account and never half-written.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().map_or_else(
+        || "share.png".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    // The pid keeps two processes apart; the nanosecond keeps two saves in one process apart.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    let temp = dir.join(format!(".{name}.{}.{nonce}.tmp", std::process::id()));
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Nothing is readable until the rename lands, and what lands is 0600.
+        options.mode(0o600);
+    }
+    let written = (|| {
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// Owns the open file for the engine's rolling log sink. Every daily file is opened owner-only and
+/// old `meshly-YYYY-MM-DD.log` files beyond the newest seven days are pruned here, so the engine
+/// never calls a filesystem write API itself.
+pub struct RollingLogFile {
+    dir: PathBuf,
+    current_day: Option<i64>,
+    file: Option<File>,
+    offset: u64,
+}
+
+impl RollingLogFile {
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            current_day: None,
+            file: None,
+            offset: 0,
+        }
+    }
+
+    /// Bytes already written (or present in the opened file when first opened). Used by the
+    /// engine to record its clear watermark.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Best-effort flush of the currently open daily file.
+    pub fn flush(&mut self) {
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.flush();
+        }
+    }
+
+    /// Appends `line` to that day's log file, rotating and pruning on a day change. Blocking.
+    pub fn write_line(&mut self, day: i64, date: &str, line: &str) -> io::Result<()> {
+        if self.current_day != Some(day) || self.file.is_none() {
+            let path = self.dir.join(format!("meshly-{date}.log"));
+            let (opened, len) = open_log_file(&self.dir, &path)?;
+            self.file = Some(opened);
+            self.current_day = Some(day);
+            self.offset = len;
+            cleanup_old_log_files(&self.dir, day);
+        }
+        match self.file.as_mut() {
+            Some(file) => {
+                file.write_all(line.as_bytes())?;
+                self.offset += line.len() as u64;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+fn open_log_file(dir: &Path, path: &Path) -> io::Result<(File, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let file = options.open(path)?;
+        // A log file left by an older build was created 0644; tighten it on every open so the
+        // record of what this process did is owner-only even after an upgrade.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let len = file.metadata()?.len();
+        Ok((file, len))
+    }
+    #[cfg(not(unix))]
+    {
+        let file = options.open(path)?;
+        let len = file.metadata()?.len();
+        Ok((file, len))
+    }
+}
+
+/// Removes files older than the seven days ending today (today plus the previous six). Only our
+/// own `meshly-YYYY-MM-DD.log` names are touched.
+fn cleanup_old_log_files(dir: &Path, today: i64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(day) = entry.file_name().to_str().and_then(parse_log_day) else {
+            continue;
+        };
+        if day < today - 6 {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn parse_log_day(name: &str) -> Option<i64> {
+    let date = name.strip_prefix("meshly-")?.strip_suffix(".log")?;
+    let mut parts = date.split('-');
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let month = parts.next()?.parse::<u32>().ok()?;
+    let day = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + day as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 /// The plaintext secrets a Tauri-era document still carries, in this client's own references.
@@ -2484,6 +2718,80 @@ mod tests {
         };
         let debug = format!("{store:?}");
         assert!(!debug.contains(uuid), "{debug}");
+    }
+
+    #[test]
+    fn config_dir_uses_the_same_platform_resolver_as_meshly_core() {
+        assert_eq!(Store::config_dir(), dirs::config_dir());
+        let expected = dirs::config_dir().map(|dir| dir.join("meshly-desktop").join("logs"));
+        assert_eq!(default_log_dir(), expected);
+        let crash = dirs::config_dir().map(|dir| dir.join("meshly-desktop").join("crash.log"));
+        if std::env::var_os("MESHLY_CRASH_LOG_DIR").is_none() {
+            assert_eq!(crash_log_path(), crash);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crash_log_record_is_owner_only_and_formatted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("crash-log");
+        let path = dir.join("crash.log");
+        append_crash_record_at(&path, "scrubbed message", "lib.rs:7", "main").expect("write");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.contains("thread=main location=lib.rs:7 message=scrubbed message"), "{text}");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "crash.log is readable only by its owner");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_write_is_atomic_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private-file");
+        let path = dir.join("share.png");
+        write_private_file(&path, b"png-bytes").expect("write");
+        assert_eq!(std::fs::read(&path).expect("read"), b"png-bytes");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "a saved QR PNG is owner-only");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rolling_log_file_rotates_owner_only_and_prunes_old_days() {
+        let dir = temp_dir("rolling-log");
+        let today = days_from_civil(2026, 1, 8);
+        let old = dir.join("meshly-2026-01-01.log");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(&old, "old").expect("write old");
+        let mut log = RollingLogFile::new(dir.clone());
+        log.write_line(today, "2026-01-08", "today\n").expect("write");
+        assert!(!old.exists(), "a file older than seven days is pruned");
+        let current = dir.join("meshly-2026-01-08.log");
+        assert_eq!(std::fs::read_to_string(&current).expect("read"), "today\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&current)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "a log file is owner-only");
+        }
+        assert_eq!(parse_log_day("meshly-2024-02-29.log"), Some(days_from_civil(2024, 2, 29)));
+        assert_eq!(parse_log_day("other.log"), None);
+        assert_eq!(parse_log_day("meshly-2024-13-01.log"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

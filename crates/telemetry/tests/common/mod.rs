@@ -171,3 +171,27 @@ pub fn telemetry(server: &FakeIngest) -> Telemetry {
     telemetry.session();
     telemetry
 }
+
+/// Registers a test-local crash-log sink. Production registers `meshly-store`'s writer instead;
+/// this keeps telemetry's own panic tests off the developer's config directory.
+pub fn install_test_crash_sink(crash_dir: &std::path::Path) {
+    use std::io::Write as _;
+    use std::sync::OnceLock;
+
+    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+    let _ = DIR.set(crash_dir.to_path_buf());
+    fn sink(message: &str, location: &str, thread: &str) {
+        let Some(dir) = DIR.get() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("crash.log"))
+        {
+            let _ = writeln!(file, "thread={thread} location={location} message={message}");
+        }
+    }
+    meshly_telemetry::set_crash_record_sink(sink);
+}

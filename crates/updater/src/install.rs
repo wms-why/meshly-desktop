@@ -8,6 +8,12 @@ use std::process::{Command as ProcessCommand, Stdio};
 use crate::UpdateError;
 use crate::manifest::AssetFormat;
 
+/// The Team ID the downloaded macOS bundle must be signed with. It is embedded at compile time
+/// (`MESHLY_MACOS_TEAM_ID`, the team half of the Developer ID identity). Missing means fail closed:
+/// an update is never accepted on a bare `codesign --verify` that an arbitrary ad-hoc signature
+/// also passes.
+pub const EMBEDDED_MACOS_TEAM_ID: Option<&str> = option_env!("MESHLY_MACOS_TEAM_ID");
+
 /// Why automatic in-place installation is unavailable for the running process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallBlockReason {
@@ -239,9 +245,18 @@ pub(crate) fn install_archive_with_options(
     }
 }
 
+const WINDOWS_REPLACE_ATTEMPTS: usize = 5;
+const WINDOWS_REPLACE_BACKOFF_MS: u64 = 200;
+
 fn windows_pending_path(exe_path: &Path) -> PathBuf {
     let mut os = exe_path.as_os_str().to_os_string();
     os.push(".new");
+    PathBuf::from(os)
+}
+
+fn windows_backup_path(exe_path: &Path) -> PathBuf {
+    let mut os = exe_path.as_os_str().to_os_string();
+    os.push(".old");
     PathBuf::from(os)
 }
 
@@ -339,6 +354,83 @@ fn validate_mac_app(app_path: &Path, verify_codesign: bool) -> Result<(), Update
                 stderr.trim()
             )));
         }
+        let details = ProcessCommand::new("codesign")
+            .args(["-dv", "--verbose=4"])
+            .arg(app_path)
+            .output()
+            .map_err(|error| UpdateError::Install(format!("failed to inspect codesign: {error}")))?;
+        if !details.status.success() {
+            let stderr = String::from_utf8_lossy(&details.stderr);
+            return Err(UpdateError::Security(format!(
+                "could not inspect downloaded app bundle signature: {}",
+                stderr.trim()
+            )));
+        }
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&details.stdout),
+            String::from_utf8_lossy(&details.stderr)
+        );
+        verify_codesign_details(&combined, EMBEDDED_MACOS_TEAM_ID)?;
+    }
+    Ok(())
+}
+
+/// Verifies the signer identity from `codesign -dv --verbose=4` output. Ad-hoc signatures (empty
+/// `TeamIdentifier`, `Signature=adhoc`) and bundles signed by another team are rejected; no expected
+/// team configured also fails closed.
+fn verify_codesign_details(
+    details: &str,
+    expected_team: Option<&str>,
+) -> Result<(), UpdateError> {
+    let expected_team = expected_team
+        .map(str::trim)
+        .filter(|team| !team.is_empty())
+        .ok_or_else(|| {
+            UpdateError::Security(
+                "no expected macOS signing team configured (MESHLY_MACOS_TEAM_ID); refusing an unverified update bundle"
+                    .to_owned(),
+            )
+        })?;
+    let mut team: Option<&str> = None;
+    let mut has_developer_id = false;
+    let mut is_adhoc = false;
+    for line in details.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("TeamIdentifier=") {
+            team = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("Authority=") {
+            if value.trim().starts_with("Developer ID Application") {
+                has_developer_id = true;
+            }
+        } else if let Some(value) = line.strip_prefix("Signature=")
+            && value.trim().eq_ignore_ascii_case("adhoc")
+        {
+            is_adhoc = true;
+        }
+    }
+    if is_adhoc {
+        return Err(UpdateError::Security(
+            "downloaded app bundle is ad-hoc signed, not a Developer ID release".to_owned(),
+        ));
+    }
+    match team {
+        Some(actual) if actual == expected_team => {}
+        Some(actual) => {
+            return Err(UpdateError::Security(format!(
+                "downloaded app bundle is signed by unexpected team {actual:?} (expected {expected_team:?})"
+            )));
+        }
+        None => {
+            return Err(UpdateError::Security(
+                "downloaded app bundle has no signing team".to_owned(),
+            ));
+        }
+    }
+    if !has_developer_id {
+        return Err(UpdateError::Security(
+            "downloaded app bundle is not signed with a Developer ID Application certificate".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -470,13 +562,7 @@ pub fn spawn_relaunch(target: &InstallTarget, pid: u32) -> Result<(), UpdateErro
         }
         InstallTarget::WindowsExe(exe_path) => {
             let pending = windows_pending_path(exe_path);
-            let exe = escape_ps(exe_path);
-            let new_exe = escape_ps(&pending);
-            let command = format!(
-                "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
-                 Move-Item -Force -Path '{new_exe}' -Destination '{exe}'; \
-                 Start-Process -FilePath '{exe}'"
-            );
+            let command = windows_replace_script(exe_path, &pending, pid);
             ProcessCommand::new("powershell")
                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &command])
                 .stdin(Stdio::null())
@@ -492,6 +578,43 @@ pub fn spawn_relaunch(target: &InstallTarget, pid: u32) -> Result<(), UpdateErro
             "cannot relaunch an unbundled installation".to_owned(),
         )),
     }
+}
+
+/// The detached PowerShell replacement: keep a `.old` backup, retry the swap with a short
+/// backoff, roll the old executable back if the swap never lands, and only then start the new one.
+fn windows_replace_script(exe_path: &Path, pending_path: &Path, pid: u32) -> String {
+    let exe = escape_ps(exe_path);
+    let new_exe = escape_ps(pending_path);
+    let old_exe = escape_ps(&windows_backup_path(exe_path));
+    let attempts = WINDOWS_REPLACE_ATTEMPTS;
+    let backoff = WINDOWS_REPLACE_BACKOFF_MS;
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
+         $src = '{new_exe}'; $dst = '{exe}'; $old = '{old_exe}'; $ok = $false; \
+         for ($attempt = 0; $attempt -lt {attempts}; $attempt++) {{ \
+           try {{ \
+             if (Test-Path -LiteralPath $dst) {{ \
+               if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}; \
+               Move-Item -LiteralPath $dst -Destination $old -Force \
+             }}; \
+             Move-Item -LiteralPath $src -Destination $dst -Force; \
+             $ok = $true; break \
+           }} catch {{ \
+             if ((Test-Path -LiteralPath $old) -and (-not (Test-Path -LiteralPath $dst))) {{ \
+               try {{ Move-Item -LiteralPath $old -Destination $dst -Force }} catch {{}} \
+             }}; \
+             Start-Sleep -Milliseconds {backoff} \
+           }} \
+         }}; \
+         if ($ok) {{ Start-Process -FilePath $dst }} \
+         else {{ \
+           if ((Test-Path -LiteralPath $old) -and (-not (Test-Path -LiteralPath $dst))) {{ \
+             try {{ Move-Item -LiteralPath $old -Destination $dst -Force }} catch {{}} \
+           }}; \
+           exit 1 \
+         }}"
+    )
 }
 
 fn escape_ps(path: &Path) -> String {
@@ -579,6 +702,93 @@ mod tests {
             fs::read_to_string(existing_app.join("Contents/MacOS/meshly")).unwrap(),
             "new-bin"
         );
+    }
+
+    fn model_windows_replace(
+        exe: &Path,
+        pending: &Path,
+        fail_first: usize,
+    ) -> Result<(), String> {
+        let old = windows_backup_path(exe);
+        let mut remaining_failures = fail_first;
+        for attempt in 0..WINDOWS_REPLACE_ATTEMPTS {
+            let had_existing = exe.exists();
+            if had_existing {
+                if old.exists() {
+                    let _ = fs::remove_file(&old);
+                }
+                fs::rename(exe, &old).map_err(|error| format!("backup: {error}"))?;
+            }
+            if remaining_failures > 0 {
+                remaining_failures -= 1;
+                if had_existing {
+                    let _ = fs::rename(&old, exe);
+                }
+                if attempt + 1 == WINDOWS_REPLACE_ATTEMPTS {
+                    return Err("swap failed".to_owned());
+                }
+                continue;
+            }
+            fs::rename(pending, exe).map_err(|error| format!("swap: {error}"))?;
+            return Ok(());
+        }
+        Err("swap failed".to_owned())
+    }
+
+    #[test]
+    fn windows_replace_script_retries_with_backup_and_rolls_back() {
+        let exe = PathBuf::from(r"C:\Program Files\meshly\meshly.exe");
+        let pending = windows_pending_path(&exe);
+        let script = windows_replace_script(&exe, &pending, 1234);
+        assert!(script.contains("for ($attempt = 0; $attempt -lt 5; $attempt++)"), "{script}");
+        assert!(script.contains("Start-Sleep -Milliseconds 200"), "{script}");
+        assert!(script.contains(r"meshly.exe.old"), "{script}");
+        assert!(
+            script.contains("Move-Item -LiteralPath $old -Destination $dst -Force"),
+            "the script rolls the .old backup back: {script}"
+        );
+        assert!(script.contains("exit 1"), "{script}");
+    }
+
+    #[test]
+    fn windows_replace_model_retries_then_succeeds_and_rolls_back_at_the_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("meshly.exe");
+        let pending = windows_pending_path(&exe);
+        fs::write(&exe, "old").unwrap();
+        fs::write(&pending, "new").unwrap();
+
+        model_windows_replace(&exe, &pending, 2).expect("retries succeed");
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+        assert_eq!(
+            fs::read_to_string(windows_backup_path(&exe)).unwrap(),
+            "old",
+            "the .old backup is kept after a successful swap"
+        );
+
+        let exe = dir.path().join("rollback.exe");
+        let pending = windows_pending_path(&exe);
+        fs::write(&exe, "old").unwrap();
+        fs::write(&pending, "new").unwrap();
+        assert!(model_windows_replace(&exe, &pending, WINDOWS_REPLACE_ATTEMPTS).is_err());
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old", "failed swap rolls back");
+        assert_eq!(fs::read_to_string(&pending).unwrap(), "new");
+    }
+
+    #[test]
+    fn mac_codesign_rejects_ad_hoc_and_unexpected_teams() {
+        let adhoc = "Identifier=link.meshly.client\nSignature=adhoc\nTeamIdentifier=not set\n";
+        assert!(verify_codesign_details(adhoc, Some("TEAM123456")).is_err());
+
+        let trusted = "Identifier=link.meshly.client\nAuthority=Developer ID Application: Meshly (TEAM123456)\nAuthority=Developer ID Certification Authority\nTeamIdentifier=TEAM123456\n";
+        verify_codesign_details(trusted, Some("TEAM123456")).expect("expected team accepted");
+        assert!(verify_codesign_details(trusted, Some("OTHERTEAM1")).is_err());
+        assert!(
+            verify_codesign_details(trusted, None).is_err(),
+            "a missing expected team fails closed"
+        );
+        let self_signed = "Signature=adhoc\nTeamIdentifier=TEAM123456\nAuthority=Developer ID Application: Fake (TEAM123456)\n";
+        assert!(verify_codesign_details(self_signed, Some("TEAM123456")).is_err());
     }
 
     #[test]

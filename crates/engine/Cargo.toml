@@ -38,3 +38,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # its only user; the share PNG is shipped code, so it moves up with the same version and features.
 qrcode = { version = "0.14.1", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+# The config directory and rolling log file I/O live in `meshly-store` (AGENTS.md: store owns every
+# file call); the engine only formats log records and hands lines to its `RollingLogFile`.
+meshly-store = { workspace = true }

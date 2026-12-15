@@ -9,8 +9,9 @@
 #   D4  no local meshly-core path patch in the root Cargo.toml
 #   D5  NodeID normaliser and reserved service names exist once; contract fixtures present
 #   D6  telemetry limits fixture present and telemetry caps come from it, not hard-coded
+#   D7  config-dir resolution and user-config writes live only in crates/store
 #
-# All six are hard gates: any hit exits non-zero.
+# All seven are hard gates: any hit exits non-zero.
 #
 # Works on macOS (BSD userland, Python 3.9+) and Ubuntu. Uses python3 only for
 # parsing (no `tomllib`, which needs Python 3.11+); no third-party packages.
@@ -22,7 +23,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
@@ -774,12 +775,70 @@ def gate_d6():
         )
 
 
+# --- D7: config-dir SSOT and store-only user-config writes ------------------
+
+def gate_d7():
+    problems = []
+    config_env_re = re.compile(r'"(APPDATA|XDG_CONFIG_HOME|HOME)"')
+    config_hardcoded_re = re.compile(r'Library/Application Support|dirs::config_dir\s*\(')
+    write_call_re = re.compile(
+        r'\b(?:std::fs|fs)::(?:write|create_dir_all|create_dir|rename|remove_file|remove_dir_all|hard_link|copy|set_permissions)\s*\('
+        r'|\b(?:(?:std::)?fs::)?(?:OpenOptions\s*::\s*new|File\s*::\s*create)\s*\('
+    )
+    # Update artifacts are not user config: the updater stages archives/downloads and installs a
+    # binary or .app, and meshly-manifest writes the release manifest the pipeline passes in --out.
+    # They are still subject to the config-path ban above.
+    write_allowlist = {
+        "crates/updater/src/install.rs",
+        "crates/updater/src/worker.rs",
+        "crates/updater/src/bin/meshly-manifest.rs",
+    }
+
+    for path in sorted((ROOT / "crates").rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        parts = rel.split("/")
+        if path.name == "build.rs" or rel == "crates/app/src/tests.rs":
+            continue
+        if len(parts) >= 3 and parts[0] == "crates" and parts[2] == "tests":
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        text = mask_cfg_test_blocks(strip_rust_comments(raw))
+        in_store = rel.startswith("crates/store/src/")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if not in_store:
+                if config_env_re.search(line) or config_hardcoded_re.search(line):
+                    problems.append(
+                        "%s:%d: hand-rolled config-directory resolution outside crates/store"
+                        % (rel, lineno)
+                    )
+            if not in_store and rel not in write_allowlist:
+                if write_call_re.search(line):
+                    problems.append(
+                        "%s:%d: filesystem write outside crates/store" % (rel, lineno)
+                    )
+
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        fail(
+            "FAIL: D7 config paths and user-config writes must live in crates/store — "
+            "resolve the config dir there with dirs::config_dir() and route user file writes "
+            "through it (updater install artifacts are the documented write allowlist)"
+        )
+    else:
+        print("ok: D7 config-dir resolution and user-config writes live only in crates/store")
+
+
 gate_d1()
 gate_d2()
 gate_d3()
 gate_d4()
 gate_d5()
 gate_d6()
+gate_d7()
 
 sys.exit(1 if failures else 0)
 PY
