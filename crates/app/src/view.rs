@@ -31,18 +31,20 @@
 //! * **Theme switching goes through Rune.** `Tx::set_color_scheme` is what repaints native window
 //!   chrome; the three-state preference is resolved with `meshly_theme::resolve`.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use rune::{
-    Align, ClipboardImage, ClipboardOffer, Color, Cx, El, FileDialogOptions, Icon, ImageFilter,
-    ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
+    Align, ClipboardImage, ClipboardOffer, Color, Cx, El, FileDialogOptions, GrowthSpec, Icon,
+    ImageFilter, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{Sidebar, SidebarToggle, SplitView};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, Switch,
     TextInput,
 };
 
+use meshly_engine::logs::{LogSource, format_clock};
 use meshly_engine::{
     ConsumerPhase, ControlPhase, ImportedInvite, LogLevel, Phase, Transport,
 };
@@ -54,9 +56,9 @@ use meshly_net::{Device, EndpointError, Session, SignInPhase};
 
 use crate::i18n::{self, t, tf, tn};
 use crate::state::{
-    Candidate, ImportKind, LOG_CAPACITY, OnboardingStatus, PairImage, PairState, PublishKind,
-    RowSource, SharePanel, ShareUnavailable, State, Tab, WorkerUrlState, consumer_open_url,
-    consumer_ssh_command, format_day, is_web_url, level_label,
+    Candidate, ImportKind, LOG_CAPACITY, LOGS_DIALOG_SIZE, OnboardingStatus, PairImage, PairState,
+    PublishKind, RowSource, SharePanel, ShareUnavailable, State, Tab, WorkerUrlState,
+    consumer_open_url, consumer_ssh_command, format_day, is_web_url, level_label,
 };
 use crate::system::SavedShare;
 
@@ -84,7 +86,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     // No window toolbar: a page names itself where its content starts (`page_header`), so the
     // shell is the sidebar and the page and nothing else.
-    SplitView::new(content)
+    let base = SplitView::new(content)
         .sidebar(&s.sidebar, |s: &mut State| &mut s.sidebar, sidebar(s, k))
         .titlebar_inset(cx.titlebar_inset())
         .frame_inset(8.0)
@@ -100,7 +102,28 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         )
         .grip_labels(t!("shell.resize_sidebar"), t!("shell.resize_sidebar"))
         .reduced_motion(cx.is_reduced_motion())
-        .build(k)
+        .build(k);
+    let mut layer = Vec::new();
+    if s.logs_open {
+        let body = log_dialog_body(s, k);
+        let footer = log_dialog_footer(s, k);
+        // Non-modal on purpose: the log is something to watch while using the rest of the app.
+        Dialog::new("logs", t!("logs.title"))
+            .open(s.logs_open)
+            .modal(false)
+            .width(LOGS_DIALOG_SIZE[0])
+            .height(LOGS_DIALOG_SIZE[1])
+            .movable(s.logs_offset, |s: &mut State, at| s.logs_offset = at)
+            .resizable(s.logs_size, |s: &mut State, next| {
+                s.logs_size = clamp_logs_size(next);
+                s.logs_size
+            })
+            .on_close(|s: &mut State| s.logs_open = false)
+            .child(body)
+            .footer(footer)
+            .build(k, &mut layer);
+    }
+    rune_kit::root(base, layer)
 }
 
 // --- Sidebar ----------------------------------------------------------------------------------
@@ -3526,7 +3549,7 @@ fn preferences(s: &State, k: &Kit) -> El {
 
     let connection = connection_surface(s, k);
     let groups = joined_groups_surface(s, k);
-    let logs = surface(log_pane(s, k), k).key("preferences-logs");
+    let logs = log_card(s, k);
 
     let mut sections = vec![page_header(s, Tab::Preferences, t!("preferences.subtitle"), k)];
     if let Some(card) = tofu_card(s, k) {
@@ -3545,96 +3568,165 @@ fn preferences(s: &State, k: &Kit) -> El {
 }
 
 
-/// The log section: the header, the last lines the engine logged, and what to do with them.
-///
-/// The pane shows the tail, not everything: the ring holds [`LOG_CAPACITY`] lines and copy hands
-/// over all of them, so a long run is readable by scrolling the copied text rather than by growing
-/// the page.
-fn log_pane(s: &State, k: &Kit) -> Vec<El> {
-    const VISIBLE: usize = 10;
-    let mut out = vec![
-        text(t!("preferences.logs.title"))
-            .font(meshly_theme::SECTION_TITLE)
-            .color(k.c.text_base),
-        text(t!("preferences.logs.help"))
-            .font(k.ty.caption())
-            .color(k.c.text_muted)
-            .wrap()
-            .w_full(),
-    ];
+/// The Preferences entry: a title, one sentence, and the button that opens the log dialog. No
+/// log lines are drawn on the page itself.
+fn log_card(_s: &State, k: &Kit) -> El {
+    surface(
+        vec![
+            text(t!("preferences.logs.title"))
+                .font(meshly_theme::SECTION_TITLE)
+                .color(k.c.text_base),
+            text(t!("preferences.logs.help"))
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+            Button::new(t!("preferences.logs.open"))
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| s.logs_open = true)
+                .build(k)
+                .key("logs-open"),
+        ],
+        k,
+    )
+    .key("preferences-logs-card")
+}
+
+/// The dialog body: a stick-to-bottom, virtualized tail. Opening it lands on the newest line
+/// immediately; rows are keyed by the record's `seq`, so an append never rekeys the list.
+fn log_dialog_body(s: &State, k: &'static Kit) -> El {
+    let mut body = col()
+        .key("logs-body")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .px(16.0)
+        .gap(8.0);
+    if let Some(reason) = meshly_engine::logs::capture_error() {
+        body = body.child(
+            text(tf!("logs.capture_error", "reason" => reason))
+                .key("logs-capture-error")
+                .font(k.ty.caption())
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full(),
+        );
+    }
     if s.logs.is_empty() {
-        out.push(
-            text(t!("preferences.logs.empty"))
+        body = body.child(
+            text(t!("logs.empty"))
                 .key("logs-empty")
                 .font(k.ty.caption())
                 .color(k.c.text_faint)
                 .wrap()
                 .w_full(),
         );
-    } else {
-        let skip = s.logs.len().saturating_sub(VISIBLE);
-        if skip > 0 {
-            out.push(
-                text(tn!("preferences.logs.earlier", skip as u64))
-                    .key("logs-earlier")
-                    .font(k.ty.caption())
-                    .color(k.c.text_faint),
-            );
-        }
-        let mut pane = col()
-            .key("logs-lines")
-            .w_full()
-            .gap(2.0)
-            .clip_rounded(k.radius.sm)
-            .child(
-                col()
-                    .w_full()
-                    .gap(2.0)
-                    .padding(8.0)
-                    .fill(k.c.bg_deep)
-                    .radius(k.radius.sm),
-            );
-        for entry in s.logs.iter().skip(skip) {
-            pane = pane.child(
-                text(format!("{:<5} {}", level_label(entry.level), entry.line))
-                    .font(k.ty.mono)
-                    .color(match entry.level {
-                        LogLevel::Error => k.c.danger.fg,
-                        LogLevel::Warn => k.c.warning.fg,
-                        LogLevel::Info | LogLevel::Debug => k.c.text_muted,
-                    })
-                    .wrap()
-                    .w_full(),
-            );
-        }
-        out.push(pane);
     }
+    let row_height = k.ty.mono.line_height.max(1.0);
+    let rows = col()
+        .key("logs-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            s.logs.len(),
+            row_height,
+            |s: &State, i| Cow::Owned(s.logs.get(i).map_or(i as u64, |record| record.seq).to_string()),
+            move |s: &State, i| log_row(s, i, k),
+        )
+        .virtual_rows_version(s.logs_version)
+        .virtual_rows_append_only();
+    body.child(
+        col()
+            .key("logs-scroll")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .scroll(ScrollSpec::stick_bottom())
+            .child(rows),
+    )
+}
+
+fn log_row(s: &State, i: usize, k: &'static Kit) -> El {
+    let Some(record) = s.logs.get(i) else {
+        return el();
+    };
+    let source = match record.source {
+        LogSource::App => "app",
+        LogSource::Engine => "engine",
+        LogSource::Core => "core",
+    };
+    text(format!(
+        "{}  {}  [{}]  {}: {}",
+        format_clock(record.at),
+        level_label(record.level),
+        source,
+        record.target,
+        record.message,
+    ))
+    .key(format!("log-{}", record.seq))
+    .font(k.ty.mono)
+    .color(match record.level {
+        LogLevel::Error => k.c.danger.fg,
+        LogLevel::Warn => k.c.warning.fg,
+        LogLevel::Info | LogLevel::Debug => k.c.text_muted,
+    })
+    .wrap()
+    .w_full()
+}
+
+fn log_dialog_footer(s: &State, k: &Kit) -> El {
     let log_text = s.logs_text();
-    let mut buttons = row().w_full().gap(12.0).center_y().child(
-        Button::new(t!("preferences.logs.copy"))
-            .variant(ButtonVariant::Neutral)
-            .disabled(s.logs.is_empty())
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(log_text.clone()))
-            .build(k)
-            .key("logs-copy"),
-    );
-    buttons = buttons.child(
-        Button::new(t!("preferences.logs.clear"))
-            .variant(ButtonVariant::Ghost)
-            .disabled(s.logs.is_empty())
-            .on_press(|s: &mut State| s.clear_logs())
-            .build(k)
-            .key("logs-clear"),
-    );
-    out.push(
-        buttons.child(el().grow(1.0).a11y_hidden()).child(
-            text(tf!("preferences.logs.kept", "count" => LOG_CAPACITY.to_string()))
+    row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(tf!("logs.kept", "count" => LOG_CAPACITY.to_string()))
                 .key("logs-kept")
                 .font(k.ty.caption())
                 .color(k.c.text_faint),
-        ),
-    );
-    out
+        )
+        .child(
+            text(t!("logs.utc"))
+                .key("logs-utc")
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        )
+        .child(el().grow(1.0).a11y_hidden())
+        .child(
+            Button::new(t!("logs.copy"))
+                .variant(ButtonVariant::Neutral)
+                .disabled(s.logs.is_empty())
+                .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(log_text.clone()))
+                .build(k)
+                .key("logs-copy"),
+        )
+        .child(
+            Button::new(t!("logs.clear"))
+                .variant(ButtonVariant::Ghost)
+                .disabled(s.logs.is_empty())
+                .on_press(|s: &mut State| s.clear_logs())
+                .build(k)
+                .key("logs-clear"),
+        )
+}
+
+/// Keeps a dragged resize inside a sensible range, with a non-finite proposal falling back to the
+/// opening size instead of collapsing the panel to zero.
+fn clamp_logs_size(next: [f32; 2]) -> [f32; 2] {
+    let width = if next[0].is_finite() {
+        next[0].clamp(520.0, 1200.0)
+    } else {
+        LOGS_DIALOG_SIZE[0]
+    };
+    let height = if next[1].is_finite() {
+        next[1].clamp(320.0, 900.0)
+    } else {
+        LOGS_DIALOG_SIZE[1]
+    };
+    [width, height]
 }
 
 /// The About and Software Update block on Preferences.

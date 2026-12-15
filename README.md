@@ -15,7 +15,7 @@ signs and notarises `meshly.app`. No dsh feature, no camera capture — both are
 decisions, see the umbrella plan.
 
 M5–M6 added what surrounds it: the login item, the tray, notifications and the single-instance guard
-(`crates/app/src/system.rs`), the log pane fed by the engine's own `tracing` lines, and a signed
+(`crates/app/src/system.rs`), the log dialog fed by the process-wide `tracing` bus, and a signed
 bundle with an icon. [`docs/parity-checklist.md`](docs/parity-checklist.md) is the row-by-row
 account of what is real.
 
@@ -215,11 +215,13 @@ Preferences holds what this build talks to and what it is doing.
   reconnect**.
 * **Account** — who is signed in, sign out, and the handoff's controls while a browser round-trip
   is in flight (the same block the Devices tab draws).
-* **Log** — the engine's own lines, newest last. In process there is no stderr to read, so
-  `crates/engine/src/logs.rs` installs the `tracing` subscriber meshly-core's libraries log
-  through, and forwards each line as an `EngineEvent::Log`; the engine adds its own lifecycle
-  lines (identity loaded, apply refused, stopped) so the pane is never empty-but-silent. The app
-  keeps the last 400, draws the tail, and copies all of them as `LEVEL text`.
+* **Log** — a small card with **Open log**, which opens a non-modal dialog showing the live tail
+  of a process-wide log bus. In process there is no stderr to read, so `crates/engine/src/logs.rs`
+  installs one `tracing` subscriber for meshly-core's libraries, the engine's lifecycle lines and
+  the app's own page logs (classified `app` / `engine` / `core`). The app keeps the last 2000
+  records in a virtualized, stick-to-bottom list, copies them as `LEVEL target: message`, and clears
+  them; production also appends to a daily rolling file under `<config_dir>/meshly-desktop/logs/`
+  kept for seven days.
 * **System** — launch at login, as the OS reports it: the switch shows the OS's answer (including
   "waiting for approval in System Settings", with a button that opens that pane), and an unbundled
   debug build says only a built `.app` can register rather than flipping a switch that does nothing.
@@ -318,7 +320,7 @@ cargo run -- --list-scenes                    # every named scene
 ```
 
 Named scenes: `overview`, `services`, `services-preview`, `share-preview`, `devices`,
-`devices-account`, `devices-preview`, `preferences`, `preferences-waiting`, `preferences-log`,
+`devices-account`, `devices-preview`, `preferences`, `preferences-waiting`, `logs`,
 `preferences-update`, `light`, `dark`, `en`, `zh`. (`en`/`zh` matter on a machine whose language is
 the other one: the app follows the OS on first launch.)
 

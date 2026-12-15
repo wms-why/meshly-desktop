@@ -19,3 +19,5 @@ uuid = { version = "1", features = ["v4"] }
 # Diagnostics durations (`store.load` / `store.save`) are reported through this crate's
 # process-wide helpers, so a save on the worker thread needs no handle on the app's `State`.
 meshly-telemetry = { workspace = true }
+# Save and keychain failures are logged through the process-wide bus `meshly-engine` installs.
+tracing = "0.1"

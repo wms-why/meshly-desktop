@@ -187,7 +187,7 @@ fn a_failed_batch_is_dropped_and_counted_as_a_flush_failure() {
     telemetry.flush();
     assert!(server.wait_for(1));
 
-    // The failure is reported to the app (log pane) and counted as telemetry/flush_failed, which
+    // The failure is reported to the app (log) and counted as telemetry/flush_failed, which
     // goes out with the next batch.
     server.set_status(204);
     let deadline = Instant::now() + Duration::from_secs(3);

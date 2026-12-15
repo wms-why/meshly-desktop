@@ -116,7 +116,7 @@ impl Default for Options {
     }
 }
 
-/// What the worker tells the app (for the log pane only — never a dialog).
+/// What the worker tells the app (for the log only — never a dialog).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// A batch landed.

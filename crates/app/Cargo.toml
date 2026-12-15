@@ -28,6 +28,8 @@ embed-resource = "3.0"
 [dev-dependencies]
 # Only the headless tests read the accessibility snapshot the way `--tree` writes it.
 serde_json = "1"
+# The log bus is process-global; in tests only the test's own thread may publish to it.
+meshly-engine = { workspace = true, features = ["test-support"] }
 
 [dependencies]
 meshly-engine = { workspace = true }
@@ -42,6 +44,8 @@ rune-kit = { workspace = true }
 # System notifications (a failed tunnel). Same repo and rev as Rune itself, so the workspace keeps
 # one copy of its platform crates.
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }
+# Page logs go through the process-wide bus `meshly-engine` installs; same version as its tracing.
+tracing = "0.1"
 # macOS window-frame autosave: `main` opens where the last launch left the window, `poll` files the
 # frame. No-ops off macOS.
 rune-mac = { git = "https://github.com/anomalyco/rune", rev = "af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6" }

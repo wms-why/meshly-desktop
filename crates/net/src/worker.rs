@@ -135,6 +135,7 @@ impl Worker {
         }
         match command {
             Command::SetEndpoint(endpoint) => {
+                tracing::info!("web origin set to {}", endpoint.normalized());
                 self.endpoint = endpoint;
                 // A cookie for one origin is not a cookie for another: the jar goes, and the app is
                 // told to forget the one it persisted.
@@ -142,16 +143,19 @@ impl Worker {
                 self.refresh();
             }
             Command::RestoreCookie(cookie) => {
+                tracing::info!("restoring stored session cookie");
                 restore_cookie(&self.jar, &self.endpoint, &cookie);
                 self.refresh();
             }
             Command::SignIn => self.sign_in(),
             Command::CancelSignIn => {
+                tracing::info!("sign-in handoff cancelled");
                 self.abort_handoff();
                 self.shared.set_login_url(None);
                 self.shared.emit(Event::SignIn(SignInPhase::Idle));
             }
             Command::Reopen => {
+                tracing::info!("reopening the sign-in browser");
                 if let Some(url) = self.shared.login_url() {
                     self.open(&url);
                 }
@@ -179,6 +183,10 @@ impl Worker {
             return;
         }
         self.enabled = enabled;
+        tracing::info!(
+            "official traffic {}",
+            if enabled { "enabled" } else { "disabled (self-hosted)" }
+        );
         if enabled {
             return;
         }
@@ -221,6 +229,7 @@ impl Worker {
         };
         match outcome {
             Ok(Some((account, services, devices, groups))) => {
+                tracing::info!("session probe: signed in");
                 self.shared.emit(Event::Session(Session::SignedIn(account)));
                 self.shared
                     .emit_cookie(export_cookie(&self.jar, &self.endpoint));
@@ -229,6 +238,7 @@ impl Worker {
                 self.shared.emit(Event::Groups(groups));
             }
             Ok(None) => {
+                tracing::info!("session probe: signed out");
                 self.forget_jar();
                 self.shared.emit(Event::Session(Session::SignedOut));
                 self.shared.emit_cookie(None);
@@ -237,13 +247,17 @@ impl Worker {
                 self.shared.emit(Event::Groups(Vec::new()));
                 self.shared.emit(Event::Entitlement(None));
             }
-            Err(error) => self.shared.emit(Event::Failed(error)),
+            Err(error) => {
+                tracing::warn!("session probe failed: {error}");
+                self.shared.emit(Event::Failed(error))
+            }
         }
     }
 
     // --- Sign-in ------------------------------------------------------------------------------
 
     fn sign_in(&mut self) {
+        tracing::info!("starting sign-in handoff");
         self.abort_handoff();
         let shared = self.shared.clone();
         let endpoint = self.endpoint.clone();
@@ -255,6 +269,7 @@ impl Worker {
         let runtime = match self.runtime() {
             Ok(runtime) => runtime.handle().clone(),
             Err(error) => {
+                tracing::warn!("could not start the sign-in handoff: {error}");
                 self.shared
                     .emit(Event::SignIn(SignInPhase::Failed(error.to_string())));
                 self.shared.emit(Event::Failed(error));
@@ -271,6 +286,7 @@ impl Worker {
     fn open(&self, url: &str) {
         if let Err(error) = self.opener.open(url) {
             let reason = format!("could not open the browser: {error}");
+            tracing::warn!("{reason}");
             self.shared
                 .emit(Event::SignIn(SignInPhase::Failed(reason.clone())));
             self.shared.emit(Event::Failed(ApiError::Transport(reason)));
@@ -286,6 +302,7 @@ impl Worker {
     // --- Sign-out -----------------------------------------------------------------------------
 
     fn sign_out(&mut self) {
+        tracing::info!("signing out and clearing the session");
         self.abort_handoff();
         self.shared.set_login_url(None);
         let http = self.http.clone();
@@ -452,6 +469,7 @@ impl Worker {
     /// token into no token. The attempt still settles, so the app's retry cooldown starts instead
     /// of it asking again on the next frame.
     fn mint_failed(&mut self, error: ApiError) {
+        tracing::warn!("entitlement token mint failed: {error}");
         self.shared.emit(Event::MintSettled);
         self.shared.emit(Event::Failed(error));
     }
@@ -463,6 +481,7 @@ impl Worker {
     /// [`Event::SessionExpired`] rather than a generic failure: a banner saying "the server did not
     /// answer" would be wrong about what happened and about what to do next.
     fn session_expired(&mut self) {
+        tracing::warn!("session expired");
         self.forget_jar();
         self.shared.emit_cookie(None);
         self.shared.emit(Event::Session(Session::SignedOut));
@@ -546,6 +565,10 @@ async fn handoff(
         "{}/login?client=meshly-client&callback_port={port}&state={state}",
         endpoint.normalized()
     );
+    tracing::info!(
+        "sign-in handoff listening on 127.0.0.1:{port}; opening {}",
+        endpoint.normalized()
+    );
     shared.set_login_url(Some(url.clone()));
     shared.emit(Event::SignIn(SignInPhase::Waiting { url: url.clone() }));
 
@@ -565,8 +588,10 @@ async fn handoff(
         Ok(Ok(token)) => token,
     };
 
+    tracing::info!("browser returned; exchanging the handoff token");
     shared.emit(Event::SignIn(SignInPhase::Exchanging));
     if let Err(error) = api::exchange(&http, &endpoint, &token).await {
+        tracing::warn!("handoff exchange failed: {error}");
         shared.emit(Event::SignIn(SignInPhase::Failed(error.to_string())));
         shared.emit(Event::Failed(error));
         return;
@@ -576,6 +601,7 @@ async fn handoff(
     // `Refresh` would, so a sign-in ends in the same state a launch does.
     match api::probe(&http, &endpoint).await {
         Ok(Some(account)) => {
+            tracing::info!("sign-in completed");
             shared.set_login_url(None);
             shared.emit_cookie(export_cookie(&jar, &endpoint));
             shared.emit(Event::Session(Session::SignedIn(account)));
@@ -592,6 +618,7 @@ async fn handoff(
             );
         }
         Err(error) => {
+            tracing::warn!("session probe after sign-in failed: {error}");
             shared.set_login_url(None);
             shared.emit(Event::SignIn(SignInPhase::Failed(error.to_string())));
             shared.emit(Event::Failed(error));
@@ -615,6 +642,7 @@ async fn fetch_lists(shared: &Shared, http: &reqwest::Client, endpoint: &Endpoin
 }
 
 fn fail(shared: &Shared, message: String) {
+    tracing::warn!("sign-in failed: {message}");
     shared.set_login_url(None);
     shared.emit(Event::SignIn(SignInPhase::Failed(message)));
 }

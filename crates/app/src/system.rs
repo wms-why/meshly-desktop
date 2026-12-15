@@ -234,6 +234,7 @@ impl System {
             }
         });
         if let Err(error) = spawned {
+            tracing::warn!("could not open login settings: {error}");
             self.login.error = Some(error.to_string());
         }
     }
@@ -246,7 +247,10 @@ impl System {
                 self.login.status = Some(status);
                 self.login.error = None;
             }
-            Err(error) => self.login.error = Some(error),
+            Err(error) => {
+                tracing::warn!("login item failed: {error}");
+                self.login.error = Some(error)
+            }
         }
     }
 
@@ -307,6 +311,7 @@ impl System {
             report(&inbox, &waker, Message::Saved((tag, result)));
         });
         if let Err(error) = spawned {
+            tracing::warn!("could not write the saved file: {error}");
             // The tag still matches, so the panel that asked gets the reason instead of silence.
             self.saved = Some((failed_tag, Err(error.to_string())));
         }
@@ -371,13 +376,19 @@ impl System {
             return;
         }
         let notification = rune_notify::Notification::new(id, title).body(body);
-        let _ = rune::task::spawn("meshly-notify", move || {
+        if let Err(error) = rune::task::spawn("meshly-notify", move || {
             if !rune_notify::available() {
                 return;
             }
-            rune_notify::register(&rune_notify::Identity::new(APP_ID, "meshly")).ok();
-            rune_notify::post(&notification);
-        });
+            if let Err(error) = rune_notify::register(&rune_notify::Identity::new(APP_ID, "meshly")) {
+                tracing::warn!("could not register notifications: {error}");
+            }
+            if !rune_notify::post(&notification) {
+                tracing::warn!("the system did not post the notification");
+            }
+        }) {
+            tracing::warn!("could not start the notification task: {error}");
+        }
     }
 
     /// Takes back the notification for `id`: the tunnel it complained about is live again, so the
@@ -386,7 +397,9 @@ impl System {
         if !self.notify || rune::is_headless() {
             return;
         }
-        let _ = rune::task::spawn("meshly-notify", move || rune_notify::remove(&[id.as_str()]));
+        if let Err(error) = rune::task::spawn("meshly-notify", move || rune_notify::remove(&[id.as_str()])) {
+            tracing::warn!("could not start the notification cleanup task: {error}");
+        }
     }
 }
 
@@ -472,7 +485,13 @@ fn menu_items(status: &str, running: bool, live: usize) -> Vec<TrayItem> {
 fn install_tray(actions: Arc<Mutex<Vec<TrayAction>>>, waker: Arc<Mutex<Option<Waker>>>) -> Option<Tray> {
     // The app's own icon, the same PNG the bundle will use (`meshly-client`'s canonical
     // `128x128.png`, copied here because the tray needs bytes at compile time).
-    let icon = TrayIcon::from_png_resized(include_bytes!("../assets/tray.png"), 22).ok()?;
+    let icon = match TrayIcon::from_png_resized(include_bytes!("../assets/tray.png"), 22) {
+        Ok(icon) => icon,
+        Err(error) => {
+            tracing::warn!("tray icon unavailable: {error}");
+            return None;
+        }
+    };
     let handler = move |event: TrayEvent| {
         let action = match event {
             // A plain click on the icon opens the window; the menu is the secondary click, which
@@ -510,7 +529,13 @@ fn install_tray(actions: Arc<Mutex<Vec<TrayAction>>>, waker: Arc<Mutex<Option<Wa
             TrayItem::Separator,
             TrayItem::action("quit", t!("tray.quit")),
         ]);
-    Tray::new(spec, handler).ok()
+    match Tray::new(spec, handler) {
+        Ok(tray) => Some(tray),
+        Err(error) => {
+            tracing::warn!("tray unavailable: {error}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

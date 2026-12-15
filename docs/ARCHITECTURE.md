@@ -280,12 +280,19 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
 ## What M5 added
 
 - **Logs without stderr.** The engine runs the core in process, so the Tauri client's "read the
-  sidecar's stdout/stderr" has no equivalent. `crates/engine/src/logs.rs` installs the process's one
-  `tracing` subscriber (meshly-core's libraries log through `tracing`; only its binaries ever
-  installed a subscriber) and points its writer at the running engine's inbox — a slot rather than a
-  subscriber per run, because a global subscriber can only be set once. Lines are `target: message`;
-  the engine prefixes its own with `meshly_engine:`. `State::logs` is a 400-line ring, drained in
-  `poll` (`Engine::take_logs`), drawn as the Preferences log pane, copied as `LEVEL text`.
+  sidecar's stdout/stderr" has no equivalent. `crates/engine/src/logs.rs` is a process-wide log bus:
+  the app installs one `tracing` subscriber at startup (`State::setup`, not engine start), so
+  meshly-core's libraries, the engine's own lifecycle lines (written straight into the same inbox
+  as `target = meshly_engine`) and the app's page logs all land in one ring. Each `LogRecord` carries
+  a monotonic `seq`, the capture time, a `LogSource` (`App` / `Engine` / `Core`, classified from
+  the tracing target), level, target and clean `message`. `State::logs` is a 2000-record ring drained
+  in `poll`; the only UI is the Preferences **Open log** button, which opens a non-modal, movable,
+  resizable dialog with a virtualized stick-to-bottom tail, copy (`LEVEL target: message`) and clear.
+  In production a background thread also appends `RFC3339 LEVEL target: message` to
+  `<config_dir>/meshly-desktop/logs/meshly-YYYY-MM-DD.log`, rotating daily and keeping seven days;
+  headless, tooling and test runs install the bus without the file sink. A process where another
+  subscriber already owns `tracing` says capture is unavailable in the dialog instead of panicking.
+  No page draws log lines by default.
 - **No invented traffic numbers.** `meshly-core` publishes `forwarded_streams`, not bytes, so a live
   consumer row says "N streams" — the same figure the Tauri client showed. The unused
   `EngineEvent::Traffic` variant was removed instead of being kept for a number nothing produces.

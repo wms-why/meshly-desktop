@@ -34,11 +34,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rune::{ColorScheme, TextEdit, Tx, Waker};
 use rune_kit::shell::PaneState;
 
+use meshly_engine::logs::{LogRecord, LogSource};
 use meshly_engine::{
     Command, ConnectionStatus, ConsumeRow, ConsumerPhase, ControlPhase, Engine, EngineConfig,
     ExposeRow, GroupCredential, ImportOutcome, ImportedInvite, JoinedGroup, LogLevel, Phase,
@@ -61,9 +62,12 @@ use meshly_updater::{DEFAULT_RELEASES_URL, Updater};
 use crate::i18n::{self, t, tf};
 use crate::system::{SavedShare, System, TrayAction};
 
-/// How many log lines the pane keeps. A ring, not a file: the pane is for the last few sessions'
-/// worth of "what did the engine just do", and the lines `meshly-core` emits per tunnel are chatty.
-pub const LOG_CAPACITY: usize = 400;
+/// How many log records the in-memory ring keeps. A file sink rolls the full history separately;
+/// the dialog's ring is the live tail a person scrolls and copies.
+pub const LOG_CAPACITY: usize = 2000;
+
+/// The log dialog's opening size (and resizable fallback), in points.
+pub const LOGS_DIALOG_SIZE: [f32; 2] = [860.0, 560.0];
 
 /// How long the `overview` scene waits for the engine to load the identity. `--snap` and `--tree`
 /// capture frame 0, where the read would still be in flight; a scene is startup code, not a frame.
@@ -310,12 +314,6 @@ pub enum WorkerUrlState {
     Invalid(EndpointError),
 }
 
-/// One line in the log pane: the level, and the engine's own `target: message` text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogLine {
-    pub level: LogLevel,
-    pub line: String,
-}
 
 /// Where a pairing image came from. The clipboard hands bytes; a picker or a drop hands a path, and
 /// the engine reads those bytes itself so no frame does file I/O.
@@ -573,8 +571,17 @@ pub struct State {
     /// Whether this launch's engine start has been decided: auto-started once, or taken over by
     /// the user. A manual start, stop or Apply sets it, so auto-start never overrides a person.
     pub auto_start_done: bool,
-    /// The engine's log lines, oldest first, capped at [`LOG_CAPACITY`].
-    pub logs: VecDeque<LogLine>,
+    /// The captured log records, oldest first, capped at [`LOG_CAPACITY`].
+    pub logs: VecDeque<LogRecord>,
+    /// Bumped on every append and on clear, so the virtual list rekeys only when the list really
+    /// changed (an append-only growth reads only the new tail).
+    pub logs_version: u64,
+    /// Whether the log dialog is open. Closed by default so no page draws log lines.
+    pub logs_open: bool,
+    /// The dialog's dragged offset from centred, owned by the state so it survives a frame.
+    pub logs_offset: [f32; 2],
+    /// The dialog's resized size, owned by the state so it survives a frame.
+    pub logs_size: [f32; 2],
     /// Everything outside the window: the launch-at-login registration, the tray, notifications.
     pub system: System,
     /// GitHub Releases self-updater: checks, downloads, verifies, and swaps the bundle/binary.
@@ -587,7 +594,7 @@ pub struct State {
     /// in [`State::effective_diagnostics`]. `pub(crate)` so a test can model a build that may send.
     pub(crate) diagnostics_allowed: bool,
     /// Diagnostics telemetry: a closed set of counters, durations and scrubbed crash reports on
-    /// its own thread. Silent by construction — its failures reach the log pane, never a dialog.
+    /// its own thread. Silent by construction — its failures reach the log, never a dialog.
     pub telemetry: Telemetry,
     /// Start instants for the durations telemetry reports, plus the consumer successes already
     /// counted. In memory only; nothing here is persisted or sent.
@@ -752,6 +759,10 @@ impl State {
             auto_start_done: false,
             worker: WorkerUrlState::Quiet,
             logs: VecDeque::new(),
+            logs_version: 0,
+            logs_open: false,
+            logs_offset: [0.0, 0.0],
+            logs_size: LOGS_DIALOG_SIZE,
             system: System::new(),
             updater: Updater::new(crate::VERSION),
             telemetry,
@@ -849,6 +860,10 @@ impl State {
         if self.telemetry.is_enabled() == on {
             return;
         }
+        tracing::info!(
+            "diagnostics telemetry {}",
+            if on { "enabled" } else { "disabled" }
+        );
         self.telemetry.set_enabled(on);
         if on {
             self.telemetry.session();
@@ -869,12 +884,14 @@ impl State {
 
     /// Starts an interactive update check against GitHub Releases.
     pub fn check_updates(&mut self) {
+        tracing::info!("checking for updates");
         self.telemetry.usage(usage::UPDATE_CHECK);
         self.updater.check();
     }
 
     /// Downloads, verifies, and installs the available update.
     pub fn install_update(&mut self) {
+        tracing::info!("installing the available update");
         self.telemetry.usage(usage::UPDATE_INSTALL);
         self.updater.install();
     }
@@ -886,7 +903,9 @@ impl State {
             .available()
             .map(|info| info.release_url.as_str())
             .unwrap_or(DEFAULT_RELEASES_URL);
-        let _ = meshly_net::open_browser(url);
+        if let Err(error) = meshly_net::open_browser(url) {
+            tracing::warn!("could not open the release page: {error}");
+        }
     }
 
     // --- Persistence --------------------------------------------------------------------------
@@ -900,6 +919,13 @@ impl State {
             return;
         }
         self.io.save(&self.store);
+    }
+
+    /// Sets the visible notice and records it as a warning in the log bus.
+    fn set_notice(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        tracing::warn!("{message}");
+        self.notice = Some(message);
     }
 
     /// Marks the engine's running config stale and writes the document.
@@ -1001,11 +1027,11 @@ impl State {
         let node = trimmed(&self.forms.direct_node);
         let kind = ServiceKind::from_index(self.forms.direct_kind);
         if !is_valid_service_name(&service) {
-            self.notice = Some(t!("services.error.service").to_owned());
+            self.set_notice(t!("services.error.service").to_owned());
             return false;
         }
         if !is_valid_node_id(&node) {
-            self.notice = Some(t!("services.error.node").to_owned());
+            self.set_notice(t!("services.error.node").to_owned());
             return false;
         }
         let bind = {
@@ -1017,7 +1043,7 @@ impl State {
             }
         };
         if !is_valid_addr(&bind) {
-            self.notice = Some(t!("services.error.addr").to_owned());
+            self.set_notice(t!("services.error.addr").to_owned());
             return false;
         }
         let user = {
@@ -1026,7 +1052,7 @@ impl State {
         };
         let id = DirectConnection::make_id(&node, &service);
         if self.store.direct.iter().any(|row| row.id == id) {
-            self.notice = Some(t!("services.error.duplicate").to_owned());
+            self.set_notice(t!("services.error.duplicate").to_owned());
             return false;
         }
         let row = DirectConnection {
@@ -1079,15 +1105,15 @@ impl State {
         let name = trimmed(&self.forms.expose_name);
         let addr = trimmed(&self.forms.expose_addr);
         if !is_valid_service_name(&name) {
-            self.notice = Some(t!("services.error.service").to_owned());
+            self.set_notice(t!("services.error.service").to_owned());
             return false;
         }
         if !is_valid_addr(&addr) {
-            self.notice = Some(t!("services.error.addr").to_owned());
+            self.set_notice(t!("services.error.addr").to_owned());
             return false;
         }
         if self.has_published_service(&name) {
-            self.notice = Some(t!("services.error.duplicate").to_owned());
+            self.set_notice(t!("services.error.duplicate").to_owned());
             return false;
         }
         self.store.expose.push(ExposeService {
@@ -1154,15 +1180,15 @@ impl State {
         let name = trimmed(&self.forms.static_name);
         let dir = trimmed(&self.forms.static_dir);
         if !is_valid_service_name(&name) {
-            self.notice = Some(t!("services.error.service").to_owned());
+            self.set_notice(t!("services.error.service").to_owned());
             return false;
         }
         if dir.is_empty() {
-            self.notice = Some(t!("services.error.dir").to_owned());
+            self.set_notice(t!("services.error.dir").to_owned());
             return false;
         }
         if self.has_published_service(&name) {
-            self.notice = Some(t!("services.error.duplicate").to_owned());
+            self.set_notice(t!("services.error.duplicate").to_owned());
             return false;
         }
         let listing = self.forms.static_listing;
@@ -1388,7 +1414,10 @@ impl State {
         }
         panel.save_notice = Some(match result {
             Ok(path) => tf!("services.share.saved", "path" => path.display().to_string()),
-            Err(error) => tf!("services.share.save_failed", "error" => error),
+            Err(error) => {
+                tracing::warn!("could not save the share image: {error}");
+                tf!("services.share.save_failed", "error" => error)
+            }
         });
         true
     }
@@ -1603,15 +1632,15 @@ impl State {
         let name = trimmed(&self.forms.ssh_name);
         let addr = trimmed(&self.forms.ssh_addr);
         if !is_valid_service_name(&name) {
-            self.notice = Some(t!("services.error.service").to_owned());
+            self.set_notice(t!("services.error.service").to_owned());
             return false;
         }
         if !is_valid_addr(&addr) {
-            self.notice = Some(t!("services.error.addr").to_owned());
+            self.set_notice(t!("services.error.addr").to_owned());
             return false;
         }
         if self.has_published_service(&name) {
-            self.notice = Some(t!("services.error.duplicate").to_owned());
+            self.set_notice(t!("services.error.duplicate").to_owned());
             return false;
         }
         let user = {
@@ -1944,6 +1973,15 @@ impl State {
     pub fn sync_tofu(&mut self) -> bool {
         let mut changed = false;
         if let Some((url, cached, candidate)) = self.engine.take_tofu_mismatch() {
+            if self.tofu.as_ref() != Some(&TofuWarning {
+                url: url.clone(),
+                cached: cached.clone(),
+                candidate: candidate.clone(),
+            }) {
+                tracing::warn!(
+                    "control plane identity changed for {url}: pinned {cached}, offered {candidate}"
+                );
+            }
             changed |= self.tofu.as_ref() != Some(&TofuWarning {
                 url: url.clone(),
                 cached: cached.clone(),
@@ -1966,12 +2004,18 @@ impl State {
         let Some(warning) = self.tofu.clone() else {
             return;
         };
+        tracing::info!(
+            "trusting {} pinned to {}",
+            warning.url,
+            warning.candidate
+        );
         self.engine.trust_server(warning.url, warning.candidate);
     }
 
     /// Dismisses the warning without pinning anything. The engine stays stopped, and the next start
     /// reports the mismatch again — the state is unchanged, only the card is out of the way.
     pub fn dismiss_tofu_warning(&mut self) {
+        tracing::info!("dismissed the server identity warning");
         self.tofu = None;
         self.engine.dismiss_tofu_mismatch();
     }
@@ -2011,6 +2055,7 @@ impl State {
     /// Opens the browser and starts the loopback handoff. Nothing in this app draws a password
     /// field: sign-in happens where the password and the OAuth consent live.
     pub fn start_sign_in(&mut self) {
+        tracing::info!("starting browser sign-in");
         self.register_notice = None;
         // A 401 during a renewal arms a cooldown for `(email, node_id)`. Signing in again is the
         // user saying the session is fresh, so the same account must be allowed to mint at once
@@ -2024,6 +2069,7 @@ impl State {
     /// Starts the engine and starts the `engine.start` stopwatch. Every caller (the Apply button,
     /// the tray, the Overview card) goes through these two so the duration is measured once.
     pub fn start_engine(&mut self) {
+        tracing::info!("starting engine");
         // Whatever starts the engine — this button, the tray, Apply & Start, the launch itself —
         // the launch-time decision is now made, so a late `SecretsReady` cannot start it again.
         self.auto_start_done = true;
@@ -2041,6 +2087,7 @@ impl State {
 
     /// Stops the engine.
     pub fn stop_engine(&mut self) {
+        tracing::info!("stopping engine");
         // Stopping before the secrets landed is a decision too: auto-start must not undo it.
         self.auto_start_done = true;
         self.telemetry.usage(usage::ENGINE_STOP);
@@ -2057,11 +2104,13 @@ impl State {
 
     /// Abandons a handoff that is waiting for the browser.
     pub fn cancel_sign_in(&mut self) {
+        tracing::info!("cancelling sign-in");
         self.net.cancel_sign_in();
     }
 
     /// Points the browser at the login URL again (a closed tab, the wrong browser).
     pub fn reopen_sign_in(&mut self) {
+        tracing::info!("reopening the sign-in browser");
         self.net.reopen();
     }
 
@@ -2070,6 +2119,7 @@ impl State {
     /// The cloud rows and the devices list go with the session; the switches in
     /// `enabled-services` stay, keyed by `serviceKey`, so signing back in restores the same rows.
     pub fn sign_out(&mut self) {
+        tracing::info!("signing out");
         self.register_notice = None;
         self.device_notice = None;
         self.close_device_editing();
@@ -2182,12 +2232,16 @@ impl State {
     pub fn register_host(&mut self) -> bool {
         self.register_notice = None;
         let Some(node) = self.engine.node_id().map(|id| id.as_str().to_owned()) else {
-            self.register_notice = Some(t!("devices.register.node.missing").to_owned());
+            let message = t!("devices.register.node.missing").to_owned();
+            tracing::warn!("{message}");
+            self.register_notice = Some(message);
             return false;
         };
         let name = trimmed(&self.forms.register_name);
         if name.is_empty() {
-            self.register_notice = Some(t!("devices.register.name.required").to_owned());
+            let message = t!("devices.register.name.required").to_owned();
+            tracing::warn!("{message}");
+            self.register_notice = Some(message);
             return false;
         }
         self.net.register(name, node);
@@ -2225,7 +2279,9 @@ impl State {
         };
         let name = trimmed(&self.device_rename_input);
         if name.is_empty() || name.chars().count() > Self::DEVICE_NAME_MAX {
-            self.device_notice = Some(t!("devices.rename.invalid").to_owned());
+            let message = t!("devices.rename.invalid").to_owned();
+            tracing::warn!("{message}");
+            self.device_notice = Some(message);
             return false;
         }
         let current = self
@@ -2336,10 +2392,12 @@ impl State {
             let reference = session_reference();
             match cookie {
                 Some(header) => {
+                    tracing::info!("session cookie updated");
                     self.secrets.insert(reference.clone(), header.clone());
                     self.io.write_secret(&reference, &header);
                 }
                 None => {
+                    tracing::info!("session cookie cleared");
                     self.secrets.remove(&reference);
                     self.io.delete_secret(&reference);
                 }
@@ -2356,16 +2414,19 @@ impl State {
             changed = true;
         }
         if let Some(id) = self.net.take_registered() {
+            tracing::info!("device registered: {id}");
             self.register_notice = Some(tf!("devices.register.done", "id" => id));
             self.forms.register_name.text.clear();
             changed = true;
         }
         if let Some((_, name)) = self.net.take_device_renamed() {
+            tracing::info!("device renamed to {name}");
             self.device_pending = false;
             self.device_notice = Some(tf!("devices.rename.done", "name" => name));
             changed = true;
         }
         if self.net.take_device_deleted().is_some() {
+            tracing::info!("device removed");
             self.device_pending = false;
             self.device_notice = Some(t!("devices.delete.done").to_owned());
             changed = true;
@@ -2374,6 +2435,7 @@ impl State {
         // failure is the section's line instead — read from the device call's own channel, so a
         // refresh or a mint that failed meanwhile is not reported as this rename's reason.
         if let Some(error) = self.net.take_device_error() {
+            tracing::warn!("device change failed: {error}");
             self.device_pending = false;
             self.device_notice = Some(error.to_string());
             changed = true;
@@ -2590,7 +2652,7 @@ impl State {
             self.telemetry
                 .error(ErrorSrc::EngineControl, control_code(message), String::new());
         }
-        // Nothing here changes a pixel: the log pane gets a line only when a batch is dropped.
+        // Nothing here changes a pixel: the log gets a line only when a batch is dropped.
         false
     }
 
@@ -2625,28 +2687,37 @@ impl State {
 
     // --- Logs (Preferences) -------------------------------------------------------------------
 
-    /// Appends the engine's lines, keeping the ring at [`LOG_CAPACITY`].
-    pub fn push_logs(&mut self, lines: impl IntoIterator<Item = (LogLevel, String)>) {
-        for (level, line) in lines {
+    /// Appends records to the ring, dropping the oldest past [`LOG_CAPACITY`].
+    ///
+    /// The version bumps only when the front is dropped: a pure append below the cap keeps the
+    /// existing keys in order, so Rune takes the append-only virtual-row fast path.
+    pub fn push_logs(&mut self, records: impl IntoIterator<Item = LogRecord>) {
+        for record in records {
             if self.logs.len() == LOG_CAPACITY {
                 self.logs.pop_front();
+                self.logs_version = self.logs_version.wrapping_add(1);
             }
-            self.logs.push_back(LogLine { level, line });
+            self.logs.push_back(record);
         }
     }
 
     pub fn clear_logs(&mut self) {
         self.logs.clear();
+        self.logs_version = self.logs_version.wrapping_add(1);
     }
 
-    /// Everything the pane holds, as the copy button puts it on the clipboard: the level padded to
-    /// a column, then the engine's own text. Stable, greppable, and the same in both languages.
+    /// Everything the dialog holds, as the copy button puts it on the clipboard: the level padded
+    /// to a column, then `target: message`. Stable, greppable, and the same in both languages.
     pub fn logs_text(&self) -> String {
         let mut out = String::new();
         for entry in &self.logs {
             // A fixed level column so a copied log lines up whatever the face that reads it.
-            out.push_str(&format!("{:<5} {}", level_label(entry.level), entry.line));
-            out.push('\n');
+            out.push_str(&format!(
+                "{:<5} {}: {}\n",
+                level_label(entry.level),
+                entry.target,
+                entry.message
+            ));
         }
         out
     }
@@ -2752,15 +2823,15 @@ impl State {
         let name = trimmed(&self.forms.group_name);
         let secret = trimmed(&self.forms.group_secret);
         if !is_valid_group_name(&name) {
-            self.notice = Some(t!("preferences.groups.error.name").to_owned());
+            self.set_notice(t!("preferences.groups.error.name").to_owned());
             return false;
         }
         if self.store.groups.iter().any(|group| group.name == name) {
-            self.notice = Some(t!("preferences.groups.error.duplicate").to_owned());
+            self.set_notice(t!("preferences.groups.error.duplicate").to_owned());
             return false;
         }
         if secret.is_empty() {
-            self.notice = Some(t!("preferences.groups.error.secret").to_owned());
+            self.set_notice(t!("preferences.groups.error.secret").to_owned());
             return false;
         }
         let kind = if self.forms.group_kind == 1 {
@@ -2809,6 +2880,7 @@ impl State {
         if self.store.connection.mode == mode {
             return false;
         }
+        tracing::info!("connection mode switched to {mode:?}");
         self.store.connection.mode = mode;
         self.notice = None;
         // A session belongs to the official deployment: leaving it drops the entitlement token,
@@ -2856,7 +2928,7 @@ impl State {
                 let web = match self.checked_origin(t!("preferences.connection.error.web"), &web) {
                     Ok(origin) => origin,
                     Err(message) => {
-                        self.notice = Some(message);
+                        self.set_notice(message);
                         self.worker = WorkerUrlState::Quiet;
                         return false;
                     }
@@ -2865,7 +2937,7 @@ impl State {
                 {
                     Ok(origin) => origin,
                     Err(message) => {
-                        self.notice = Some(message);
+                        self.set_notice(message);
                         self.worker = WorkerUrlState::Quiet;
                         return false;
                     }
@@ -2879,18 +2951,18 @@ impl State {
                 let url = match self.checked_origin(t!("preferences.connection.error.server"), &url) {
                     Ok(origin) => origin,
                     Err(message) => {
-                        self.notice = Some(message);
+                        self.set_notice(message);
                         self.worker = WorkerUrlState::Quiet;
                         return false;
                     }
                 };
                 if !node.is_empty() && !is_valid_node_id(&node) {
-                    self.notice = Some(t!("services.error.node").to_owned());
+                    self.set_notice(t!("services.error.node").to_owned());
                     self.worker = WorkerUrlState::Quiet;
                     return false;
                 }
                 if url.is_none() && node.is_empty() {
-                    self.notice = Some(t!("preferences.connection.error.empty").to_owned());
+                    self.set_notice(t!("preferences.connection.error.empty").to_owned());
                     self.worker = WorkerUrlState::Quiet;
                     return false;
                 }
@@ -2900,7 +2972,7 @@ impl State {
                     .filter(|raw| !raw.trim().is_empty())
                 {
                     if !is_valid_addr(raw) {
-                        self.notice = Some(tf!(
+                        self.set_notice(tf!(
                             "preferences.connection.error.addr",
                             "addr" => raw.trim().to_owned()
                         ));
@@ -2914,7 +2986,7 @@ impl State {
                 {
                     Ok(origin) => origin,
                     Err(message) => {
-                        self.notice = Some(message);
+                        self.set_notice(message);
                         self.worker = WorkerUrlState::Quiet;
                         return false;
                     }
@@ -2929,6 +3001,10 @@ impl State {
             }
         }
         self.store.connection = connection;
+        tracing::info!(
+            "control plane saved ({:?})",
+            self.store.connection.mode
+        );
         // The web origin follows the document in the same frame it changes: a different origin is
         // a different session, so the client drops its jar and the stored cookie goes with it.
         let endpoint = match self.store.connection.web_url_override.as_deref() {
@@ -2947,6 +3023,7 @@ impl State {
 
     /// Returns to the official default: no overrides, no self-hosted server.
     pub fn clear_connection(&mut self) {
+        tracing::info!("control plane reset to defaults");
         // A preference about this install, not about any server: switching back to official must
         // not silently re-arm a launch the user switched off.
         let auto_start = self.store.connection.auto_start;
@@ -3073,6 +3150,7 @@ impl State {
     /// running tunnels before it binds anything new, and a config it will not accept comes back
     /// as a message instead of a half-started engine.
     pub fn apply(&mut self) {
+        tracing::info!("applying configuration");
         self.notice = None;
         // Apply & Start is a person deciding what runs: a launch auto-start must not follow it and
         // replace this config with the document's.
@@ -3251,7 +3329,7 @@ fn updater_code(message: &str) -> ErrorCode {
     }
 }
 
-/// The log pane's level column. Not localized: a log line is verbatim, and so is the level a
+/// The log dialog's level column. Not localized: a log line is verbatim, and so is the level a
 /// reader greps for.
 pub fn level_label(level: LogLevel) -> &'static str {
     match level {
@@ -3587,6 +3665,17 @@ pub fn init() -> State {
 /// Runs once before the first frame, and again after a live edit under `rune dev`; attaching
 /// twice only replaces the waker, so the same threads keep running.
 pub fn setup(state: &mut State, waker: Waker) {
+    // The log bus is process-wide and installed here, not on engine start: lines written while
+    // the engine is stopped still belong in the dialog. Tooling, headless and test runs keep the
+    // in-memory bus but never write log files into the developer's config directory.
+    #[cfg(test)]
+    meshly_engine::logs::begin_test_capture();
+    let _ = if cfg!(test) || tooling_run() || rune::is_headless() {
+        meshly_engine::logs::install_without_file()
+    } else {
+        meshly_engine::logs::install()
+    };
+    meshly_engine::logs::attach(waker.clone());
     state.engine.attach(waker.clone());
     state.io.attach(waker.clone());
     state.net.attach(waker.clone());
@@ -3632,14 +3721,25 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     let control_before = state.engine.status().control.phase;
     let signin_before = state.net.sign_in_phase().clone();
     let mut changed = state.engine.poll();
-    notify_transitions(state, &before, failed_before.as_deref());
-    let lines = state.engine.take_logs();
-    if !lines.is_empty() {
-        state.push_logs(lines);
-        // A line that arrived between frames is a repaint, otherwise the pane shows a sequence
-        // that stops at the last thing the user did.
-        changed = true;
+    let phase_after = state.engine.phase().clone();
+    if phase_after != phase_before {
+        match &phase_after {
+            Phase::Starting => tracing::info!("engine starting"),
+            Phase::Running { node_id } => {
+                tracing::info!("engine running: {node_id}")
+            }
+            Phase::Stopping => tracing::info!("engine stopping"),
+            Phase::Stopped => tracing::info!("engine stopped"),
+            Phase::Failed(message) => {
+                tracing::error!("engine failed: {message}")
+            }
+        }
     }
+    let control_after = state.engine.status().control.phase;
+    if control_after != control_before {
+        tracing::info!("control plane: {control_after:?}");
+    }
+    notify_transitions(state, &before, failed_before.as_deref());
     if let Some(outcome) = state.engine.take_imported() {
         changed |= state.apply_import_report(outcome);
     }
@@ -3648,9 +3748,9 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     changed |= state.sync_telemetry(&phase_before, control_before, &signin_before);
     for event in state.telemetry.poll() {
         match event {
-            // Diagnostics never open a dialog: a dropped batch is one line in the log pane.
+            // Diagnostics never open a dialog: a dropped batch is one warning line in the log.
             TelemetryEvent::FlushFailed(reason) => {
-                state.push_logs([(LogLevel::Warn, format!("meshly_telemetry: dropped a batch: {reason}"))]);
+                tracing::warn!(target: "meshly_telemetry", "dropped a batch: {reason}");
                 changed = true;
             }
             TelemetryEvent::Flushed { .. } => {}
@@ -3666,6 +3766,7 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
                     {
                         // The cookie this app persisted last launch goes into a fresh jar, and the
                         // probe it asks for is what turns "we have a cookie" into "signed in".
+                        tracing::info!("restoring stored session");
                         state.session_restored = true;
                         state.net.restore_cookie(secret.clone());
                     }
@@ -3683,7 +3784,7 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             StoreEvent::Failed(message) => {
                 let code = store_error_code(&message);
                 state.telemetry.error(ErrorSrc::Store, code, message.clone());
-                state.notice = Some(message);
+                state.set_notice(message);
                 changed = true;
             }
         }
@@ -3746,6 +3847,13 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         .filter(|row| row.phase == ConsumerPhase::Live)
         .count();
     state.system.sync_menu(&status, running, live);
+    // Drain at the end of the frame so lines written by anything above (the engine, the net,
+    // telemetry, a notice) land in this same poll and ask for the repaint that shows them.
+    let records = meshly_engine::logs::drain();
+    if !records.is_empty() {
+        state.push_logs(records);
+        changed = true;
+    }
     changed
 }
 
@@ -4166,38 +4274,76 @@ fn preferences(s: &mut State) {
     s.system.login.status = Some(rune::login_item::LoginItemStatus::Enabled);
 }
 
-/// Preferences with a running engine's tail in the log pane and a web override already stored: the
-/// state a user running staging against a real tunnel would see.
+/// Preferences with the log dialog open on a running engine's tail and a web override already
+/// stored: the state a user running staging against a real tunnel would see.
 fn preferences_log(s: &mut State) {
     s.tab = Tab::Preferences;
     s.system.login.status = Some(rune::login_item::LoginItemStatus::Enabled);
     s.store.connection.web_url_override = Some("https://staging.meshly.example".to_owned());
     s.forms.connection_web.text = "https://staging.meshly.example".to_owned();
-    s.logs.push_back(LogLine {
-        level: LogLevel::Info,
-        line: "meshly_engine: identity loaded: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-            .to_owned(),
-    });
-    s.logs.push_back(LogLine {
-        level: LogLevel::Info,
-        line: "meshly_engine: control plane: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-            .to_owned(),
-    });
-    for line in [
-        "meshly_core_client::run: registering with the control plane",
-        "meshly_core_client::consume: web -> connected",
-        "meshly_core_client::consume: files listening on 127.0.0.1:19090",
-    ] {
-        s.logs.push_back(LogLine {
-            level: LogLevel::Info,
-            line: line.to_owned(),
-        });
-    }
-    s.logs.push_back(LogLine {
-        level: LogLevel::Warn,
-        line: "meshly_core_client::consume: shell dial failed: direct and relay both timed out"
-            .to_owned(),
-    });
+    let at = UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+    let record = |seq, level, source, target: &str, message: &str| LogRecord {
+        seq,
+        at,
+        source,
+        level,
+        target: target.to_owned(),
+        message: message.to_owned(),
+    };
+    s.push_logs([
+        record(
+            1,
+            LogLevel::Info,
+            LogSource::Engine,
+            "meshly_engine",
+            "identity loaded: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        record(
+            2,
+            LogLevel::Info,
+            LogSource::Engine,
+            "meshly_engine",
+            "control plane: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        record(
+            3,
+            LogLevel::Info,
+            LogSource::Core,
+            "meshly_core_client::run",
+            "registering with the control plane",
+        ),
+        record(
+            4,
+            LogLevel::Info,
+            LogSource::Core,
+            "meshly_core_client::consume",
+            "web -> connected",
+        ),
+        record(
+            5,
+            LogLevel::Info,
+            LogSource::Core,
+            "meshly_core_client::consume",
+            "files listening on 127.0.0.1:19090",
+        ),
+        record(
+            6,
+            LogLevel::Warn,
+            LogSource::Core,
+            "meshly_core_client::consume",
+            "shell dial failed: direct and relay both timed out",
+        ),
+        record(
+            7,
+            LogLevel::Info,
+            LogSource::Core,
+            "meshly_core_client::consume",
+            "a deliberately long diagnostic line to prove the log viewer wraps rather than truncating: the interesting part of a core error is usually at the very end, including the failing peer, the attempted route and the final timeout reason after thirty seconds",
+        ),
+    ]);
+    s.logs_open = true;
+    s.logs_offset = [0.0, 0.0];
+    s.logs_size = LOGS_DIALOG_SIZE;
 }
 
 fn preferences_update(s: &mut State) {
@@ -4256,7 +4402,7 @@ pub static SCENES: &[(&str, fn(&mut State))] = &[
     ("devices-preview", devices_preview),
     ("preferences", preferences),
     ("preferences-waiting", account_waiting),
-    ("preferences-log", preferences_log),
+    ("logs", preferences_log),
     ("preferences-update", preferences_update),
     ("light", light),
     ("dark", dark),

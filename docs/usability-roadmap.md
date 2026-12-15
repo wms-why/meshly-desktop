@@ -84,12 +84,12 @@ The usability batch that closed this file's first draft shipped:
 
 ### 4. Log export and a diagnostic bundle
 
-- **Today:** the Preferences log pane keeps the last 400 lines, copies them to the clipboard and
-  clears them. That is the whole of the support story: no file on disk, no way to open the folder the
-  settings live in, and nothing that gathers the version, the engine phase and the redacted settings
-  into one thing a person can attach to a report.
+- **Today:** the Preferences **Open log** dialog keeps the last 2000 lines, copies them to the
+  clipboard and clears them, and production also appends to a daily rolling file kept for seven
+  days. There is still no Open logs folder action and nothing that gathers the version, the engine
+  phase and the redacted settings into one diagnostic bundle a person can attach to a report.
 - **Gap:** every "it does not work" conversation starts by asking a non-technical user to find the
-  pane, copy it, and paste it somewhere.
+  logs folder or copy the dialog text and paste it somewhere.
 - **Where:** `meshly-desktop` (`crates/app`). The write is already the pattern the QR save uses
   (`System::write_file`, off the frame thread) and the log lines are already in memory. Redaction is
   not optional: no `shared_secret`, no `uuid`, no entitlement token, no cookie — the same fields

@@ -68,7 +68,7 @@ use rune::Waker;
 
 use meshly_core_client as core_client;
 
-mod logs;
+pub mod logs;
 mod share;
 
 pub use share::{
@@ -313,11 +313,6 @@ pub enum EngineEvent {
     Trusted { url: String, node_id: String },
     /// The answer to [`Command::TrustServer`] when the pin was **not** moved; the string is why.
     TrustRefused(String),
-    /// A line for the log pane, already formatted by the engine.
-    Log {
-        level: LogLevel,
-        line: String,
-    },
     /// The worker finished the job numbered `job`. Tooling only ([`Engine::wait_settled`]): the UI
     /// has no use for it, and `poll` reports it as no visual change.
     Done {
@@ -1055,9 +1050,6 @@ pub struct Engine {
     tofu: Option<EngineEvent>,
     /// Why the last [`Command::TrustServer`] was refused, until the next attempt.
     trust_error: Option<String>,
-    /// Log lines since the app last drained them: `meshly-core`'s own, plus the lifecycle lines
-    /// this crate emits (identity loaded, apply refused …).
-    logs: Vec<(LogLevel, String)>,
     /// The number of the last job sent, and the last one the worker finished. Together they are
     /// what [`Engine::wait_settled`] waits for: a job is settled when *it* is done, not when the
     /// phase happens to look quiet (an apply's teardown and its start both move the phase).
@@ -1165,7 +1157,6 @@ impl Engine {
             imported: None,
             tofu: None,
             trust_error: None,
-            logs: Vec::new(),
             next_job: 0,
             done_job: 0,
             spy: None,
@@ -1283,12 +1274,6 @@ impl Engine {
     /// table. The same predicate as the worker's, so the idle badge cannot disagree with it.
     fn dialling(&self) -> bool {
         self.config.has_group()
-    }
-
-    /// Takes the log lines that arrived since the previous call. The app owns the ring buffer and
-    /// the pane; the engine only formats.
-    pub fn take_logs(&mut self) -> Vec<(LogLevel, String)> {
-        std::mem::take(&mut self.logs)
     }
 
     /// Replaces the service tables and refreshes the engine with them. (`Engine::apply` stays
@@ -1545,13 +1530,6 @@ impl Engine {
                 self.done_job = self.done_job.max(job);
                 false
             }
-            EngineEvent::Log { level, line } => {
-                // The pane's own buffer: the engine keeps the lines until the app drains them, so
-                // one that arrives between two frames is not lost. A line is a change: the pane
-                // has to repaint to show it.
-                self.logs.push((level, line));
-                true
-            }
         }
     }
 
@@ -1715,13 +1693,6 @@ impl Worker {
         // is not this run's.
         self.error = None;
         self.warning = None;
-        // From here on `meshly-core`'s own lines land in the inbox, before the first phase event.
-        if let Err(reason) = logs::begin(&self.inbox, &self.waker) {
-            self.log(
-                LogLevel::Warn,
-                format!("logs are not being captured: {reason}"),
-            );
-        }
         self.emit(EngineEvent::Phase(Phase::Starting));
         // Local until a run actually exists. A refused config must not leave the idle status
         // claiming a session the engine never tried to open, so the worker's `connection` and
@@ -2071,7 +2042,6 @@ impl Worker {
             }
             _ => self.log(LogLevel::Info, "engine stopped".to_owned()),
         }
-        logs::end();
         // The phase first, the status last. The handle resets its own idle status when it sees
         // `Stopped` — from the config it is holding, which a refused apply may have replaced — and
         // the run that actually existed has the last word on what it was dialling.
@@ -2101,22 +2071,16 @@ impl Worker {
         deliver(&self.inbox, &self.waker, event);
     }
 
-    /// One of the engine's own lines, in the shape the pane shows its captured ones (`target:
-    /// message`). Not through `tracing`: these are the engine's own account of what it did, and
-    /// they must appear even when `RUST_LOG` silences everything.
+    /// One of the engine's own lines, through the same process-wide bus the dialog drains. Not
+    /// through `tracing`: these are the engine's own account of what it did, and they must appear
+    /// even when `RUST_LOG` silences everything or another subscriber owns the process.
     fn log(&self, level: LogLevel, line: String) {
-        self.emit(EngineEvent::Log {
-            level,
-            line: format!("meshly_engine: {line}"),
-        });
+        logs::engine(level, line);
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // The sink points at this worker's inbox; the next start re-points it. Doing this first
-        // means a line logged mid-teardown is dropped rather than queued for nobody.
-        logs::end();
         let Some(Running::Tunnels {
             cancel,
             driven,
@@ -2890,15 +2854,15 @@ mod tests {
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
         assert!(engine.is_running());
 
-        // The log pane's source: the engine's own lines arrive as events, whether or not anything
-        // installed the tracing subscriber (another test may have taken it).
-        let lines: Vec<String> = engine
-            .take_logs()
+        // The bus's source: the engine's own lines land in the process-wide inbox, whether or not
+        // anything installed the tracing subscriber (another test may have taken it).
+        let lines: Vec<String> = logs::drain()
             .into_iter()
-            .map(|(_, line)| line)
+            .filter(|record| record.target == "meshly_engine")
+            .map(|record| record.message)
             .collect();
         assert!(
-            lines.contains(&format!("meshly_engine: identity loaded: {expected}")),
+            lines.contains(&format!("identity loaded: {expected}")),
             "the identity read is logged: {lines:?}"
         );
 
@@ -2910,13 +2874,13 @@ mod tests {
             Some(expected.as_str())
         );
         assert_eq!(engine.status().control.phase, ControlPhase::NotConfigured);
-        let lines: Vec<String> = engine
-            .take_logs()
+        let lines: Vec<String> = logs::drain()
             .into_iter()
-            .map(|(_, line)| line)
+            .filter(|record| record.target == "meshly_engine")
+            .map(|record| record.message)
             .collect();
         assert!(
-            lines.contains(&"meshly_engine: engine stopped".to_owned()),
+            lines.contains(&"engine stopped".to_owned()),
             "the stop is logged: {lines:?}"
         );
     }

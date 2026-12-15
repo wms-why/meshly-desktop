@@ -1103,7 +1103,10 @@ impl Worker {
                 );
                 match outcome {
                     Ok(()) => self.emit(StoreEvent::Saved),
-                    Err(error) => self.emit(StoreEvent::Failed(error.to_string())),
+                    Err(error) => {
+                        tracing::error!("failed to save settings: {error}");
+                        self.emit(StoreEvent::Failed(error.to_string()));
+                    }
                 }
             }
             Job::ReadSecrets(references) => {
@@ -1111,6 +1114,10 @@ impl Worker {
                     let secret = match self.secrets.read(&reference) {
                         Ok(secret) => secret,
                         Err(error) => {
+                            // Reference name only: the value is a credential and never logged.
+                            tracing::warn!(
+                                "could not read secret {reference}: {error}"
+                            );
                             self.emit(StoreEvent::Failed(error.to_string()));
                             None
                         }
@@ -1123,11 +1130,18 @@ impl Worker {
             }
             Job::WriteSecret { reference, secret } => {
                 if let Err(error) = self.secrets.write(&reference, &secret) {
+                    // Reference name only: never the secret itself.
+                    tracing::warn!(
+                        "could not write secret {reference}: {error}"
+                    );
                     self.emit(StoreEvent::Failed(error.to_string()));
                 }
             }
             Job::DeleteSecret(reference) => {
                 if let Err(error) = self.secrets.delete(&reference) {
+                    tracing::warn!(
+                        "could not delete secret {reference}: {error}"
+                    );
                     self.emit(StoreEvent::Failed(error.to_string()));
                 }
             }

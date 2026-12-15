@@ -24,6 +24,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "sync",
 # Diagnostics durations (`update.check` / `update.install`) are reported through this crate's
 # process-wide helpers, so the worker needs no handle on the app's `State`.
 meshly-telemetry = { workspace = true }
+# Update check, download, verify and install outcomes are logged through the process-wide bus.
+tracing = "0.1"
 
 [dev-dependencies]
 flate2 = "1.1"

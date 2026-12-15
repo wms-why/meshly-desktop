@@ -20,6 +20,8 @@ rune = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
 # The loopback CSRF nonce: 128 bits from the OS CSPRNG, no PRNG fallback.
 getrandom = "0.3"
+# Sign-in phases and handoff outcomes are logged through the process-wide bus.
+tracing = "0.1"
 
 [dev-dependencies]
 # The fake meshly-web in `tests/` is a raw TCP listener: it needs its own runtime to drive it.

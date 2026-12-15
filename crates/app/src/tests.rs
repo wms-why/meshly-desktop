@@ -30,8 +30,9 @@ use serde_json::Value;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use meshly_engine::logs::{LogRecord, LogSource};
 use meshly_engine::{
     AuthStatus, BuiltTables, ConnectionStatus, ConsumerPhase, ConsumerStatus, ControlStatus,
     DiscoveredPeer, DiscoveredService, EngineConfig, EngineEvent, EngineStatus, GroupStatus,
@@ -3634,79 +3635,210 @@ fn the_web_override_saves_refuses_and_resets() {
     );
 }
 
-/// The log pane shows what the engine logged, newest last: `poll` drains the engine's lines into a
-/// capped ring, copy hands over the whole tail (level column included), and clear empties it.
+/// The log dialog: Preferences draws no lines by default, the button opens a live virtual list,
+/// copy hands over the whole ring, clear empties it, and the ring caps at `LOG_CAPACITY`.
 #[test]
-fn the_log_pane_keeps_the_tail_and_copies_it() {
+fn the_log_dialog_keeps_the_tail_and_copies_it() {
     let _guard = lock_locale();
     let mut rt = app_runtime_sized(TALL);
     rt.update(|s, _| s.tab = Tab::Preferences);
     rt.frame(1.0 / 60.0);
+    // The test backend's tray attempt may have logged one setup warning before this frame; the
+    // dialog's empty state is about what the app logged after startup.
+    rt.update(|s, _| s.clear_logs());
 
-    // The empty state says where lines will come from.
-    assert!(node(&nodes(&mut rt), "logs-empty").is_some());
+    // The page offers the entry point and draws no log lines or log controls.
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "logs-open").is_some(), "Preferences offers Open log");
+    for key in [
+        "logs-dialog",
+        "logs-rows",
+        "logs-lines",
+        "logs-empty",
+        "logs-copy",
+        "logs-clear",
+        "logs-kept",
+    ] {
+        assert!(node(&tree, key).is_none(), "Preferences draws no {key} by default");
+    }
+    assert!(
+        !labels(&tree).iter().any(|label| label.contains("identity loaded")),
+        "no log line is drawn on the page: {:?}",
+        labels(&tree)
+    );
 
-    // The engine's own events, applied the way `poll` applies them.
+    click(&mut rt, "logs-open");
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(node(&tree, "logs-dialog").is_some(), "the dialog opened");
+    assert!(node(&tree, "logs-rows").is_some(), "the virtual list is present");
+    assert!(
+        node(&tree, "logs-empty").is_some(),
+        "the empty dialog says so; keys {:?} logs {:?}",
+        tree.iter().filter_map(|node| node.key.as_deref()).collect::<Vec<_>>(),
+        rt.state.logs
+    );
+
+    // New records show up after one frame, including a line written through `tracing`.
     rt.update(|s, _| {
-        s.engine.apply(EngineEvent::Log {
-            level: LogLevel::Info,
-            line: "meshly_engine: identity loaded: 0123".to_owned(),
-        });
-        s.engine.apply(EngineEvent::Log {
-            level: LogLevel::Warn,
-            line: "meshly_core_client::consume: shell dial failed".to_owned(),
-        });
+        s.push_logs([log_record(
+            1,
+            LogLevel::Info,
+            LogSource::Engine,
+            "meshly_engine",
+            "identity loaded: 0123",
+        )]);
     });
     rt.frame(1.0 / 60.0);
     let tree = nodes(&mut rt);
+    assert!(node(&tree, "logs-empty").is_none(), "the empty state gives way");
     assert!(
-        node(&tree, "logs-empty").is_none(),
-        "the empty state gives way to the lines"
-    );
-    assert!(
-        has_label(&tree, "INFO  meshly_engine: identity loaded: 0123"),
-        "{:?}",
+        labels(&tree).iter().any(|label| {
+            label.contains("INFO  [engine]  meshly_engine: identity loaded: 0123")
+        }),
+        "the record's row is drawn: {:?}",
         labels(&tree)
     );
-    assert!(has_label(
-        &tree,
-        "WARN  meshly_core_client::consume: shell dial failed"
-    ));
 
-    // Copy hands over every line, one per row, with the level in a column of its own.
+    tracing::warn!(target: "meshly_app", "bus line after open");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        labels(&nodes(&mut rt))
+            .iter()
+            .any(|label| label.contains("bus line after open")),
+        "a tracing line reaches the open dialog on the next frame"
+    );
+
+    // Copy hands over every line in the ring, with the level in a column of its own.
+    rt.update(|s, _| {
+        s.push_logs([log_record(
+            2,
+            LogLevel::Warn,
+            LogSource::Core,
+            "meshly_core_client::consume",
+            "shell dial failed",
+        )]);
+    });
+    rt.frame(1.0 / 60.0);
+    let expected = rt.state.logs_text();
+    assert!(expected.contains("INFO  meshly_engine: identity loaded: 0123\n"));
+    assert!(expected.contains("WARN  meshly_core_client::consume: shell dial failed\n"));
     rt.use_clipboard(board());
     click(&mut rt, "logs-copy");
     rt.frame(1.0 / 60.0);
     assert_eq!(
         board().text().map(|text| text.to_string()),
-        Some(
-            "INFO  meshly_engine: identity loaded: 0123\nWARN  meshly_core_client::consume: shell dial failed\n"
-                .to_owned()
-        )
+        Some(expected),
+        "copy hands over the whole ring"
     );
+
+    // Clear empties the ring.
+    click(&mut rt, "logs-clear");
+    rt.update(|s, _| assert!(s.logs.is_empty(), "clear emptied the ring"));
 
     // A burst past the cap keeps the newest lines and drops the oldest.
     rt.update(|s, _| {
-        for n in 0..states_cap_extra() {
-            s.push_logs([(LogLevel::Debug, format!("line {n}"))]);
+        let total = states_cap_extra();
+        for n in 0..total {
+            s.push_logs([log_record(
+                100 + n as u64,
+                LogLevel::Debug,
+                LogSource::App,
+                "meshly_app",
+                &format!("line {n}"),
+            )]);
         }
-    });
-    rt.update(|s, _| {
         assert_eq!(s.logs.len(), crate::state::LOG_CAPACITY);
         assert_eq!(
-            s.logs.front().map(|l| l.line.as_str()),
+            s.logs.front().map(|record| record.message.as_str()),
             Some("line 3"),
-            "oldest lines go first"
+            "oldest records go first"
+        );
+        let last = format!("line {}", total - 1);
+        assert_eq!(
+            s.logs.back().map(|record| record.message.as_str()),
+            Some(last.as_str()),
+            "newest record stays"
         );
     });
 
-    click(&mut rt, "logs-clear");
+    // Escape closes the dialog as the header button would.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
     rt.frame(1.0 / 60.0);
-    rt.update(|s, _| assert!(s.logs.is_empty()));
-    assert!(
-        node(&nodes(&mut rt), "logs-empty").is_some(),
-        "clearing brings the empty state back"
+    assert!(!rt.state.logs_open, "Escape closes the log dialog");
+    assert!(node(&nodes(&mut rt), "logs-dialog").is_none());
+}
+
+/// The virtual list's version moves only when the front is dropped or the list is cleared, so a
+/// plain append below the cap keeps Rune's append-only fast path.
+#[test]
+fn the_log_version_moves_only_when_the_ring_drops_or_clears() {
+    let mut state = State::in_memory();
+    let start = state.logs_version;
+    state.push_logs([log_record(
+        1,
+        LogLevel::Info,
+        LogSource::App,
+        "meshly_app::state",
+        "first",
+    )]);
+    assert_eq!(state.logs_version, start, "an append below the cap keeps the version");
+    for n in 1..crate::state::LOG_CAPACITY {
+        state.push_logs([log_record(
+            1 + n as u64,
+            LogLevel::Debug,
+            LogSource::App,
+            "meshly_app::state",
+            "line",
+        )]);
+    }
+    assert_eq!(state.logs.len(), crate::state::LOG_CAPACITY);
+    assert_eq!(
+        state.logs_version, start,
+        "filling the ring without dropping anything still keeps the version"
     );
+
+    state.push_logs([log_record(
+        1 + crate::state::LOG_CAPACITY as u64,
+        LogLevel::Debug,
+        LogSource::App,
+        "meshly_app::state",
+        "drops the front",
+    )]);
+    assert_eq!(
+        state.logs_version,
+        start.wrapping_add(1),
+        "dropping the oldest record bumps the version"
+    );
+
+    let after_drop = state.logs_version;
+    state.clear_logs();
+    assert_eq!(
+        state.logs_version,
+        after_drop.wrapping_add(1),
+        "clearing bumps the version"
+    );
+}
+
+/// One record with a stable timestamp and target, for the dialog tests.
+fn log_record(
+    seq: u64,
+    level: LogLevel,
+    source: LogSource,
+    target: &str,
+    message: &str,
+) -> LogRecord {
+    LogRecord {
+        seq,
+        at: UNIX_EPOCH + Duration::from_secs(1_765_000_000 + seq),
+        source,
+        level,
+        target: target.to_owned(),
+        message: message.to_owned(),
+    }
 }
 
 /// How many extra lines the log test pushes past the cap: enough to prove the ring rolls, few

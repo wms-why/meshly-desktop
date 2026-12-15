@@ -315,10 +315,31 @@ impl Updater {
         match event {
             Event::Phase(phase) => {
                 let changed = self.phase != phase;
+                if std::mem::discriminant(&self.phase) != std::mem::discriminant(&phase) {
+                    match &phase {
+                        UpdatePhase::Checking => {
+                            tracing::info!("checking for updates")
+                        }
+                        UpdatePhase::Downloading { version, .. } => {
+                            tracing::info!("downloading update v{version}")
+                        }
+                        UpdatePhase::Verifying { version } => {
+                            tracing::info!("verifying update v{version}")
+                        }
+                        UpdatePhase::Installing { version } => {
+                            tracing::info!("installing update v{version}")
+                        }
+                        UpdatePhase::ReadyToRelaunch { version } => {
+                            tracing::info!("update v{version} is ready to relaunch")
+                        }
+                        _ => {}
+                    }
+                }
                 self.phase = phase;
                 changed
             }
             Event::UpToDate { version, silent } => {
+                tracing::info!("update check: up to date (v{version})");
                 if silent {
                     false
                 } else {
@@ -329,6 +350,7 @@ impl Updater {
                 }
             }
             Event::Available { info, silent } => {
+                tracing::info!("update available: v{}", info.version);
                 if silent {
                     let already_known = matches!(
                         &self.phase,
@@ -344,6 +366,7 @@ impl Updater {
                 changed
             }
             Event::CheckFailed { error, silent } => {
+                tracing::warn!("update check failed: {error}");
                 if silent {
                     false
                 } else {
@@ -357,6 +380,7 @@ impl Updater {
                 }
             }
             Event::InstallFailed(error) => {
+                tracing::error!("update install failed: {error}");
                 let last_available = self.available().cloned();
                 self.phase = UpdatePhase::Failed {
                     message: error.to_string(),
@@ -365,6 +389,7 @@ impl Updater {
                 true
             }
             Event::ReadyToRelaunch { version, target } => {
+                tracing::info!("update v{version} installed; relaunch requested");
                 self.phase = UpdatePhase::ReadyToRelaunch { version };
                 self.relaunch = Some(target);
                 true
@@ -381,6 +406,7 @@ impl Updater {
             } else {
                 worker::FAILED_CHANNEL
             };
+            tracing::error!("update worker unavailable: {msg}");
             let last_available = self.available().cloned();
             self.phase = UpdatePhase::Failed {
                 message: msg.to_owned(),
