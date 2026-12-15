@@ -24,7 +24,7 @@ the milestones grow into, so M5–M6 add code instead of re-deciding structure.
 | `app` (`meshly` binary) | `State`, `view`, scenes, i18n catalogs, window chrome | real |
 | `theme` | meshly's kit tokens for light/dark, the app's line icons | real |
 | `engine` | the **only** crate that names `meshly-core`: the engine thread, identity, the pairing codec, typed commands and events | real |
-| `net` | `reqwest` + cookie jar, the loopback sign-in handoff | real (M4): session, devices, cloud rows on its own thread |
+| `net` | `reqwest` + cookie jar, the loopback sign-in handoff | real (M4): session, devices, cloud rows and reported manual groups on its own thread |
 | `store` | one JSON document + keychain secrets | real (M2): atomic JSON write, `SecretStore` seam, worker thread |
 | `updater` | cookieless GitHub Releases checker, SHA-256 + optional Ed25519 verifier, atomic bundle/binary swap + `meshly-manifest` CLI | real: non-blocking worker thread, silent launch check + Preferences UI |
 
@@ -267,6 +267,14 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   the NodeID the **engine** loaded plus a typed name. Without a session the page is a sign-in card;
   Preferences carries the account block (who is signed in, the origin, sign-out) and the same handoff
   controls.
+- **Manual groups are reported, not managed.** Manual groups stay local (`name`/`kind` in
+  `settings.json`, password or legacy token in the keychain). After an authenticated refresh or a
+  local add/remove while signed in, the app sends `PUT /api/groups/reported` with
+  `{ groups: [{ name, scopeKeyPrefix }] }` (capped at 200): password groups derive meshly-core's
+  scope key and report only its redacted 10-character prefix; legacy token groups have no derived
+  key and are omitted. `GET /api/groups` answers `{ ok, groups: [{ name, scopeKeyPrefix,
+  updatedAt }] }` and is the read-only set the Devices page draws — no role, members or device
+  counts. Reports are best-effort and never block the frame thread or touch local state.
 - **The web origin is a document key with a control.** Preferences → Connection parses what was
   typed (`Endpoint::try_new`: scheme, host, no query), stores it as `connection.webUrlOverride` and
   hands it to `Client::set_endpoint`, which drops the jar and tells the app to erase the persisted

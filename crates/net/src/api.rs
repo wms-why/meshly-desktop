@@ -1,4 +1,5 @@
-//! The wire: better-auth's session endpoints and the four `/api` calls the UI needs.
+//! The wire: better-auth's session endpoints and the `/api` calls the UI needs, including the
+//! read-only reported-group list and the desktop's best-effort local-group report.
 //!
 //! Every function here is `async` and takes the `reqwest::Client` (whose cookie jar *is* the
 //! session) plus the origin, so the worker and the handoff task can share them without either
@@ -17,7 +18,10 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{Account, ApiError, Device, Endpoint, Entitlement, GroupRow, ServiceRow};
+use crate::{Account, ApiError, Device, Endpoint, Entitlement, GroupRow, ReportedGroup, ServiceRow};
+
+/// The web keeps at most this many reported manual groups per account.
+const MAX_REPORTED_GROUPS: usize = 200;
 
 /// How long one API call may take. A sign-in that is going to work answers in well under a second;
 /// the rest is a bad network, and the UI would rather say so than spin.
@@ -85,31 +89,68 @@ pub async fn devices(http: &reqwest::Client, endpoint: &Endpoint) -> Result<Vec<
         .collect())
 }
 
-/// `GET /api/groups` → the cloud groups this account belongs to.
+/// `GET /api/groups` → the local manual groups this account has reported, read-only.
 ///
-/// Older web deployments do not have the route yet; a 404 is "no cloud groups", not an error.
+/// The route answers `{ ok, groups: [{ name, scopeKeyPrefix, updatedAt }] }`. Older web deployments
+/// do not have the route yet; a 404 is "no reported groups", not an error.
 pub async fn groups(
     http: &reqwest::Client,
     endpoint: &Endpoint,
 ) -> Result<Vec<GroupRow>, ApiError> {
-    let rows: Vec<WireGroup> = match get_json(http, endpoint, "/api/groups").await {
-        Ok(rows) => rows,
+    let answer: WireGroupsAnswer = match get_json(http, endpoint, "/api/groups").await {
+        Ok(answer) => answer,
         Err(ApiError::Status(404)) | Err(ApiError::Refused { status: 404, .. }) => {
             return Ok(Vec::new());
         }
         Err(error) => return Err(error),
     };
-    Ok(rows
+    if !answer.ok {
+        return Err(ApiError::Decode("groups answered ok=false".into()));
+    }
+    Ok(answer
+        .groups
         .into_iter()
         .map(|row| GroupRow {
-            id: row.id,
             name: row.name,
-            role: row.role,
             scope_key_prefix: row.scope_key_prefix,
-            device_count: row.device_count,
-            created_at: row.created_at,
+            updated_at: row.updated_at,
         })
         .collect())
+}
+
+/// `PUT /api/groups/reported` → replace the read-only reported manual-group set for this account.
+///
+/// Only `(name, scopeKeyPrefix)` leaves the client: no password, no membership, no full scope key.
+/// The web caps an account at 200 groups, so anything past the 200th is dropped here too. A 401 is
+/// [`ApiError::Unauthorized`]; a 404 from an older deployment is "not supported" and ignored.
+pub async fn report_groups(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    groups: &[ReportedGroup],
+) -> Result<(), ApiError> {
+    let rows: Vec<WireReportedGroup<'_>> = groups
+        .iter()
+        .take(MAX_REPORTED_GROUPS)
+        .map(|group| WireReportedGroup {
+            name: &group.name,
+            scope_key_prefix: &group.scope_key_prefix,
+        })
+        .collect();
+    let body = WireReportGroups { groups: &rows };
+    let (status, bytes) = send_method(
+        http,
+        endpoint,
+        reqwest::Method::PUT,
+        "/api/groups/reported",
+        Some(&body),
+    )
+    .await?;
+    match status {
+        401 | 403 => Err(ApiError::Unauthorized),
+        404 => Ok(()),
+        code if (200..300).contains(&code) => Ok(()),
+        code => Err(status_error(code, &bytes)),
+    }
 }
 
 /// `POST /api/mesh/token` → the entitlement token bound to `node_id`.
@@ -381,18 +422,32 @@ struct WireService {
 }
 
 #[derive(serde::Deserialize)]
+struct WireGroupsAnswer {
+    ok: bool,
+    #[serde(default)]
+    groups: Vec<WireGroup>,
+}
+
+#[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireGroup {
-    id: String,
     name: String,
-    #[serde(default)]
-    role: String,
     #[serde(default)]
     scope_key_prefix: String,
     #[serde(default)]
-    device_count: u64,
-    #[serde(default)]
-    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireReportedGroup<'a> {
+    name: &'a str,
+    scope_key_prefix: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct WireReportGroups<'a> {
+    groups: &'a [WireReportedGroup<'a>],
 }
 
 #[derive(serde::Deserialize)]

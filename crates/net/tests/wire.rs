@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use meshly_net::{ApiError, Client, Endpoint, SignInPhase};
+use meshly_net::{ApiError, Client, Endpoint, ReportedGroup, SignInPhase};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream as AsyncStream};
 
@@ -309,13 +309,12 @@ fn groups_are_fetched_and_a_404_degrades_to_empty() {
     wait_for(
         &mut client,
         |client| !client.groups().is_empty(),
-        "the cloud groups",
+        "the reported groups",
     );
     let group = &client.groups()[0];
     assert_eq!(group.name, "homelab");
-    assert_eq!(group.role, "owner");
-    assert_eq!(group.scope_key_prefix, "g1:012345678");
-    assert_eq!(group.device_count, 2);
+    assert_eq!(group.scope_key_prefix, "g1:0123456");
+    assert_eq!(group.updated_at, 1_765_000_000_000);
 
     let old = Fake::start_with(404);
     let client = signed_in_client(&old, "good");
@@ -324,6 +323,129 @@ fn groups_are_fetched_and_a_404_degrades_to_empty() {
         "a 404 is compatibility, not a failure"
     );
     assert!(client.groups().is_empty());
+}
+
+#[test]
+fn reporting_local_groups_sends_only_name_and_prefix() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    let _ = take_cookie(&mut client);
+
+    client.report_groups(vec![
+        ReportedGroup {
+            name: "homelab".to_owned(),
+            scope_key_prefix: "g1:0123456".to_owned(),
+        },
+        ReportedGroup {
+            name: "lab".to_owned(),
+            scope_key_prefix: "g1:abcdef0".to_owned(),
+        },
+    ]);
+    wait_for(
+        &mut client,
+        |_| {
+            fake.requests()
+                .iter()
+                .any(|row| row.method == "PUT" && row.path == "/api/groups/reported")
+        },
+        "the local-group report",
+    );
+    let report = fake
+        .requests()
+        .into_iter()
+        .find(|row| row.method == "PUT" && row.path == "/api/groups/reported")
+        .expect("the report was recorded");
+    assert_eq!(
+        report.body,
+        r#"{"groups":[{"name":"homelab","scopeKeyPrefix":"g1:0123456"},{"name":"lab","scopeKeyPrefix":"g1:abcdef0"}]}"#
+    );
+    assert_eq!(report.origin.as_deref(), Some(fake.base().as_str()));
+    assert!(
+        report
+            .cookie
+            .as_deref()
+            .is_some_and(|cookie| cookie.contains(SESSION))
+    );
+    assert!(client.error().is_none());
+}
+
+/// The web caps an account at 200 reported groups: the client drops anything past the cap rather
+/// than asking the server to reject the whole report.
+#[test]
+fn reporting_groups_is_capped_at_two_hundred() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    let groups: Vec<ReportedGroup> = (0..205)
+        .map(|index| ReportedGroup {
+            name: format!("group-{index}"),
+            scope_key_prefix: "g1:0123456".to_owned(),
+        })
+        .collect();
+    client.report_groups(groups);
+    wait_for(
+        &mut client,
+        |_| {
+            fake.requests()
+                .iter()
+                .any(|row| row.method == "PUT" && row.path == "/api/groups/reported")
+        },
+        "the capped local-group report",
+    );
+    let report = fake
+        .requests()
+        .into_iter()
+        .find(|row| row.method == "PUT" && row.path == "/api/groups/reported")
+        .expect("the report was recorded");
+    assert_eq!(report.body.matches("\"scopeKeyPrefix\"").count(), 200);
+}
+
+/// An older deployment without `PUT /api/groups/reported` answers 404; that is compatibility,
+/// not an error banner and not a lost session.
+#[test]
+fn reporting_local_groups_ignores_a_404_from_an_older_deployment() {
+    let old = Fake::start_with(404);
+    let mut client = signed_in_client(&old, "good");
+    let before = old.requests().len();
+    client.report_groups(vec![ReportedGroup {
+        name: "homelab".to_owned(),
+        scope_key_prefix: "g1:0123456".to_owned(),
+    }]);
+    wait_for(
+        &mut client,
+        |_| {
+            old.requests()
+                .iter()
+                .skip(before)
+                .any(|row| row.method == "PUT" && row.path == "/api/groups/reported")
+        },
+        "the report against the old deployment",
+    );
+    for _ in 0..10 {
+        client.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(client.error().is_none(), "404 is not a failure");
+    assert!(client.session().signed_in());
+    assert!(!client.session_expired());
+}
+
+/// A 401 on the report is the one answer the client already knows how to handle: the session is
+/// gone, and the local groups remain untouched in the app's document.
+#[test]
+fn a_401_on_the_group_report_ends_the_session_cleanly() {
+    let fake = Fake::start();
+    let mut client = signed_in_client(&fake, "good");
+    client.report_groups(vec![ReportedGroup {
+        name: "expired".to_owned(),
+        scope_key_prefix: "g1:0123456".to_owned(),
+    }]);
+    wait_for(
+        &mut client,
+        |client| client.session_expired(),
+        "the expired session",
+    );
+    assert!(!client.session().signed_in());
+    assert!(client.error().is_none());
 }
 
 #[test]
@@ -1169,8 +1291,17 @@ fn route(
                 (
                     200,
                     Vec::new(),
-                    r#"[{"id":"grp-1","name":"homelab","role":"owner","scopeKeyPrefix":"g1:012345678","deviceCount":2,"createdAt":1765000000000}]"#.to_owned(),
+                    r#"{"ok":true,"groups":[{"name":"homelab","scopeKeyPrefix":"g1:0123456","updatedAt":1765000000000}]}"#.to_owned(),
                 )
+            }
+        }
+        ("PUT", "/api/groups/reported") if signed_in => {
+            if groups_status == 404 {
+                (404, Vec::new(), r#"{"message":"not found"}"#.to_owned())
+            } else if body.contains("\"name\":\"expired\"") {
+                (401, Vec::new(), r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned())
+            } else {
+                (200, Vec::new(), r#"{"ok":true,"count":1}"#.to_owned())
             }
         }
         ("POST", "/api/mesh/token") if signed_in => {
@@ -1250,7 +1381,7 @@ fn route(
             Vec::new(),
             r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),
         ),
-        ("GET", "/api/groups") => (
+        ("GET", "/api/groups") | ("PUT", "/api/groups/reported") => (
             401,
             Vec::new(),
             r#"{"message":"NOT_AUTHENTICATED"}"#.to_owned(),

@@ -34,6 +34,10 @@ The usability batch that closed this file's first draft shipped:
   "connected", and a dismissal the document remembers.
 - **Device management** — inline rename and a two-press delete (with the this-host warning) on the
   Devices page, backed by `PATCH` / `DELETE /api/devices/$id`.
+- **Reported manual groups** — local password groups are reported to meshly-web as
+  `(name, scopeKeyPrefix)` on sign-in/refresh and on add/remove, and the Devices page lists the
+  read-only reported set. Legacy token groups have no derived prefix and are omitted; passwords
+  never leave the keychain.
 - **Guardrails** — every catalog key needs a distinct Chinese message, and no milestone or phase tag
   can reach user copy.
 
@@ -52,23 +56,7 @@ The usability batch that closed this file's first draft shipped:
 - **Done:** saving a row whose bind is already taken on this machine says so in the form, names the
   row that holds it, and offers a free port — and a row that is fine still saves silently.
 
-### 2. Cloud group management
-
-- **Today:** the desktop lists the account's groups read-only (name, role, device count) on the
-  Devices tab. Creating a group, rotating its password, deleting it, adding a device to it and
-  inviting a member all exist as `meshly-web` API routes (`/api/groups`, `/api/groups/$id`,
-  `/members`, `/devices`) with no page in front of them and no call from the app. Sharing with a
-  second person therefore means hand-writing an HTTP request.
-- **Gap:** the product's core loop — put two machines in one group — is not reachable from either
-  client's UI.
-- **Where:** `meshly-web` first (`/app/groups`: create, rotate, delete, member and device lists).
-  Group management is a web surface by decision — if the desktop grows the same actions it becomes a
-  **client of those routes**, never a second implementation. The password an invite carries must keep
-  going through the keychain (`SecretScope::Group`), never a form value in the document.
-- **Done:** a person creates a group, adds two of their devices and hands a code to a colleague
-  without leaving the app, and the desktop's group list reflects the change on the next refresh.
-
-### 3. Live tunnel observability
+### 2. Live tunnel observability
 
 - **Today:** a live row shows its phase, transport, bound port and `forwarded_streams` — the only
   live figure `meshly-core` publishes. A tunnel that is "live" but moving no data looks exactly like
@@ -82,7 +70,7 @@ The usability batch that closed this file's first draft shipped:
 - **Done:** a live row shows throughput that moves when the tunnel is used, and one press confirms
   the local address actually answers.
 
-### 4. Log export and a diagnostic bundle
+### 3. Log export and a diagnostic bundle
 
 - **Today:** the Preferences **Open log** dialog keeps the last 2000 lines, copies them to the
   clipboard and clears them, and production also appends to a daily rolling file kept for seven
@@ -100,7 +88,7 @@ The usability batch that closed this file's first draft shipped:
 
 ## Priority 2
 
-### 5. Search and filter for Services and Devices
+### 4. Search and filter for Services and Devices
 
 - **Today:** every row is drawn, in insertion order, on both pages. With five rows that is fine; with
   thirty direct connections and a shared account it is a long scroll with no way to narrow it.
@@ -109,7 +97,7 @@ The usability batch that closed this file's first draft shipped:
 - **Done:** a field at the top of each list narrows it as you type (service name, device name,
   NodeID), and a filter that matches nothing says so instead of showing an empty page.
 
-### 6. Settings export / import, and more than one profile
+### 5. Settings export / import, and more than one profile
 
 - **Today:** one settings document, one identity, one set of secrets. Moving a configuration to
   another machine means retyping every row and re-copying every secret by hand.

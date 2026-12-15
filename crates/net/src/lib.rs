@@ -1,7 +1,9 @@
 //! The desktop app's client for meshly-web (`meshly.example`).
 //!
-//! One `reqwest::Client` with a cookie jar, the loopback sign-in handoff, and the four API calls
-//! the UI needs. Everything slow runs on a thread of this crate's own (`rune::task::serve`, with
+//! One `reqwest::Client` with a cookie jar, the loopback sign-in handoff, and the API calls the UI
+//! needs. Manual groups stay local on the desktop: the app reports their display name and redacted
+//! scope-key prefix to `PUT /api/groups/reported`, and `GET /api/groups` is the read-only set the
+//! web shows for the signed-in account. Everything slow runs on a thread of this crate's own (`rune::task::serve`, with
 //! its own tokio runtime): the frame thread sends [`Command`]s and drains [`Event`]s in `poll`,
 //! and never awaits, resolves a name or touches a socket.
 //!
@@ -247,16 +249,24 @@ pub struct ServiceRow {
     pub expires_at: Option<String>,
 }
 
-/// One cloud group the signed-in account belongs to (`GET /api/groups`).
+/// One reported local manual group (`GET /api/groups`), read-only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupRow {
-    pub id: String,
     pub name: String,
-    pub role: String,
-    /// Redacted scope-key prefix, e.g. `g1:012345678` — never the full key.
+    /// Redacted scope-key prefix, e.g. `g1:0123456` — never the full key.
     pub scope_key_prefix: String,
-    pub device_count: u64,
-    pub created_at: i64,
+    /// When the desktop last reported it, unix milliseconds.
+    pub updated_at: i64,
+}
+
+/// One local manual group sent to `PUT /api/groups/reported`.
+///
+/// Only the display name and the redacted scope-key prefix leave the client; passwords, tokens and
+/// full scope keys are never part of this shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedGroup {
+    pub name: String,
+    pub scope_key_prefix: String,
 }
 
 /// A minted P6 entitlement token. `Debug` redacts the token.
@@ -356,10 +366,12 @@ pub enum Command {
     Register { name: String, node_id: String },
     /// `PATCH /api/devices/{id}`: rename one of this account's devices.
     RenameDevice { id: String, name: String },
-    /// `DELETE /api/devices/{id}`: remove a device and its group memberships and grants.
+    /// `DELETE /api/devices/{id}`: remove a device and its grants.
     DeleteDevice { id: String },
     /// `POST /api/mesh/token` for the local NodeID.
     MintToken { node_id: String },
+    /// `PUT /api/groups/reported`: replace the read-only reported manual-group list.
+    ReportGroups { groups: Vec<ReportedGroup> },
 }
 
 impl fmt::Debug for Command {
@@ -389,6 +401,10 @@ impl fmt::Debug for Command {
                 .debug_struct("MintToken")
                 .field("node_id", node_id)
                 .finish(),
+            Command::ReportGroups { groups } => f
+                .debug_struct("ReportGroups")
+                .field("groups", &groups.len())
+                .finish(),
         }
     }
 }
@@ -408,7 +424,8 @@ pub enum Event {
     Services(Vec<ServiceRow>),
     /// `/api/me/devices`, in full.
     Devices(Vec<Device>),
-    /// `/api/groups`, in full. Older web deployments answer 404 and this is empty.
+    /// `GET /api/groups` (the read-only reported set), in full. Older web deployments answer 404
+    /// and this is empty.
     Groups(Vec<GroupRow>),
     /// A minted entitlement token, or `None` when cleared/signing is unconfigured.
     Entitlement(Option<Entitlement>),
@@ -416,7 +433,7 @@ pub enum Event {
     Registered(String),
     /// A rename landed: the device's id and the name the server stored (already trimmed).
     DeviceRenamed { id: String, name: String },
-    /// A device — and its group memberships and grants — was removed. The id it was.
+    /// A device — and its grants — was removed. The id it was.
     DeviceDeleted(String),
     /// The handoff changed phase.
     SignIn(SignInPhase),
@@ -548,6 +565,12 @@ pub struct Client {
     services: Vec<ServiceRow>,
     devices: Vec<Device>,
     groups: Vec<GroupRow>,
+    /// The last local-group report handed to this client. A test seam so app tests can assert what
+    /// was queued without a network; never drawn.
+    last_reported_groups: Vec<ReportedGroup>,
+    /// Whether a signed-in session event arrived since the app last drained it (a probe, handoff
+    /// or refresh). The app reports local manual groups after an authenticated refresh.
+    signed_in_event: bool,
     entitlement: Option<Entitlement>,
     /// The last registration's device id, until the UI says it showed it.
     registered: Option<String>,
@@ -612,6 +635,8 @@ impl Client {
             services: Vec::new(),
             devices: Vec::new(),
             groups: Vec::new(),
+            last_reported_groups: Vec::new(),
+            signed_in_event: false,
             entitlement: None,
             registered: None,
             device_renamed: None,
@@ -651,6 +676,19 @@ impl Client {
 
     pub fn groups(&self) -> &[GroupRow] {
         &self.groups
+    }
+
+    /// The last local-group report the app handed to this client (a test seam).
+    #[doc(hidden)]
+    pub fn last_reported_groups(&self) -> &[ReportedGroup] {
+        &self.last_reported_groups
+    }
+
+    /// Whether a signed-in session event arrived since the last call. A handoff, a restored cookie
+    /// probe and every periodic/manual refresh emit one; the app uses it to send the local-group
+    /// report after an authenticated refresh.
+    pub fn take_signed_in_event(&mut self) -> bool {
+        std::mem::take(&mut self.signed_in_event)
     }
 
     /// Whether the session the cookie stands for is gone (401 on a call that needs it).
@@ -735,6 +773,8 @@ impl Client {
             self.services.clear();
             self.devices.clear();
             self.groups.clear();
+            self.last_reported_groups.clear();
+            self.signed_in_event = false;
             self.error = None;
             self.device_error = None;
             // The token is the account's: self-hosted mode has no account, so it goes with the
@@ -783,6 +823,8 @@ impl Client {
         self.services.clear();
         self.devices.clear();
         self.groups.clear();
+        self.last_reported_groups.clear();
+        self.signed_in_event = false;
         self.entitlement = None;
         // A client that has never talked to the network holds no jar and no session, so there is
         // nothing to drop: the new endpoint is simply the one the first command will use. (The app
@@ -841,7 +883,7 @@ impl Client {
         });
     }
 
-    /// Removes one of this account's devices, with its group memberships and grants.
+    /// Removes one of this account's devices, with its grants.
     pub fn delete_device(&mut self, id: impl Into<String>) {
         self.send(Command::DeleteDevice { id: id.into() });
     }
@@ -850,6 +892,15 @@ impl Client {
         self.send(Command::MintToken {
             node_id: node_id.into(),
         });
+    }
+
+    /// Hands the local manual group list to the net worker for `PUT /api/groups/reported`.
+    ///
+    /// Best-effort: the command carries only `(name, redacted prefix)`, and the worker never lets a
+    /// failed report block the UI or touch local state.
+    pub fn report_groups(&mut self, groups: Vec<ReportedGroup>) {
+        self.last_reported_groups = groups.clone();
+        self.send(Command::ReportGroups { groups });
     }
 
     /// Takes the registration id once the UI has shown it.
@@ -917,6 +968,7 @@ impl Client {
                     // A real session is the cure for an expired one.
                     self.session_expired = false;
                 }
+                self.signed_in_event = session.signed_in();
                 self.session = session;
                 // A probe that answers "signed out" is not a failure, and it is not something
                 // the account block should keep showing as one.
@@ -1139,6 +1191,10 @@ mod tests {
         client.refresh();
         client.register("macbook", "0".repeat(64));
         client.mint_token("0".repeat(64));
+        client.report_groups(vec![ReportedGroup {
+            name: "homelab".to_owned(),
+            scope_key_prefix: "g1:0123456".to_owned(),
+        }]);
         client.restore_cookie("better-auth.session_token=stale");
         client.sign_out();
         client.attach(Arc::new(|| {}));

@@ -38,7 +38,9 @@ use meshly_engine::{
     DiscoveredPeer, DiscoveredService, EngineConfig, EngineEvent, EngineStatus, GroupStatus,
     ImportOutcome, ImportedInvite, InvitedServer, LogLevel, Phase, ServiceInviteRow, Transport,
 };
-use meshly_net::{Account, Device, Entitlement, Event, GroupRow, ServiceRow, Session, SignInPhase};
+use meshly_net::{
+    Account, Device, Entitlement, Event, GroupRow, ReportedGroup, ServiceRow, Session, SignInPhase,
+};
 use meshly_store::{
     GroupSecretKind, MemorySecrets, SecretScope, SecretStore, StaticFolder, Store, StoredGroup,
     secret_reference,
@@ -3423,7 +3425,7 @@ fn removing_a_device_asks_first_and_warns_about_this_machine() {
         "{labels}"
     );
     assert!(
-        labels.contains("Its group memberships and the services it shares are removed with it."),
+        labels.contains("Its services and grants are removed with it."),
         "{labels}"
     );
     assert!(labels.contains("This is this machine."), "{labels}");
@@ -4845,7 +4847,7 @@ fn signed_out_still_renders_every_tab_and_says_mesh_only() {
 }
 
 #[test]
-fn devices_renders_cloud_groups() {
+fn devices_renders_reported_groups() {
     let _guard = lock_locale();
     let mut rt = app_runtime_sized(TALL);
     rt.update(|s, _| {
@@ -4854,27 +4856,179 @@ fn devices_renders_cloud_groups() {
             email: "ada@example.com".to_owned(),
         })));
         s.net.inject(Event::Groups(vec![GroupRow {
-            id: "grp-1".to_owned(),
-            name: "homelab-cloud".to_owned(),
-            role: "owner".to_owned(),
-            scope_key_prefix: "g1:012345678".to_owned(),
-            device_count: 2,
-            created_at: 1_765_000_000_000,
+            name: "homelab-manual".to_owned(),
+            scope_key_prefix: "g1:0123456".to_owned(),
+            updated_at: 1_765_000_000_000,
         }]));
         s.tab = Tab::Devices;
     });
     rt.frame(1.0 / 60.0);
-    let labels: String = nodes(&mut rt)
-        .into_iter()
-        .filter_map(|node| node.label)
+    let tree = nodes(&mut rt);
+    let labels: String = tree
+        .iter()
+        .filter_map(|node| node.label.clone())
         .collect::<Vec<_>>()
         .join(" | ");
-    for expected in ["homelab-cloud", "owner", "g1:012345678", "2 devices"] {
+    for expected in ["homelab-manual", "g1:0123456"] {
         assert!(
             labels.contains(expected),
             "the Devices tree shows {expected:?}: {labels}"
         );
     }
+    assert!(
+        !labels.contains("owner"),
+        "managed role is gone from the read-only shape: {labels}"
+    );
+    assert!(
+        !labels.contains("2 devices"),
+        "device count is gone from the read-only shape: {labels}"
+    );
+    assert!(node(&tree, "cloud-group-role").is_none());
+    assert!(node(&tree, "cloud-group-devices").is_none());
+}
+
+/// Local manual groups are reported to the web only while signed in, after an authenticated
+/// refresh and on local changes; legacy token groups are omitted, and a failed/offline report
+/// leaves the local document untouched.
+#[test]
+fn local_manual_groups_are_reported_after_sign_in_on_add_remove_and_refresh() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    offline_net(&mut rt);
+    rt.update(|s, _| s.group_reports_allowed = true);
+
+    // Signed out: adding a manual group changes the document but sends no report.
+    rt.update(|s, _| {
+        s.forms.group_name.text = "homelab".to_owned();
+        s.forms.group_secret.text = "group-password".to_owned();
+        assert!(s.add_group(), "{:?}", s.notice);
+    });
+    assert!(
+        rt.state.net.last_reported_groups().is_empty(),
+        "a signed-out client reports nothing"
+    );
+    let homelab_prefix = rt.state.joined_groups()[0]
+        .reported_scope_key_prefix()
+        .expect("a password group has a prefix");
+    assert!(homelab_prefix.starts_with("g1:"), "{homelab_prefix}");
+    assert_eq!(homelab_prefix.chars().count(), 10);
+
+    // Signing in reports the local set: name + redacted prefix only.
+    rt.update(|s, _| {
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Ada".to_owned(),
+            email: "ada@example.com".to_owned(),
+        })));
+        s.sync_net();
+    });
+    assert_eq!(
+        rt.state.net.last_reported_groups(),
+        &[ReportedGroup {
+            name: "homelab".to_owned(),
+            scope_key_prefix: homelab_prefix.clone(),
+        }]
+    );
+    let debug = format!("{:?}", rt.state.net.last_reported_groups());
+    assert!(!debug.contains("group-password"), "{debug}");
+
+    // Adding another password group reports both.
+    rt.update(|s, _| {
+        s.forms.group_name.text = "lab".to_owned();
+        s.forms.group_secret.text = "lab-password".to_owned();
+        assert!(s.add_group(), "{:?}", s.notice);
+    });
+    let lab_prefix = rt
+        .state
+        .joined_groups()
+        .into_iter()
+        .find(|group| group.name == "lab")
+        .and_then(|group| group.reported_scope_key_prefix())
+        .expect("the added password group has a prefix");
+    assert_eq!(
+        rt.state.net.last_reported_groups(),
+        &[
+            ReportedGroup {
+                name: "homelab".to_owned(),
+                scope_key_prefix: homelab_prefix.clone(),
+            },
+            ReportedGroup {
+                name: "lab".to_owned(),
+                scope_key_prefix: lab_prefix.clone(),
+            },
+        ]
+    );
+
+    // A legacy token group has no derived prefix and is omitted without leaking the token.
+    rt.update(|s, _| {
+        s.forms.group_name.text = "legacy".to_owned();
+        s.forms.group_secret.text = "legacy-token-secret".to_owned();
+        s.forms.group_kind = 1;
+        assert!(s.add_group(), "{:?}", s.notice);
+    });
+    let reported = rt.state.net.last_reported_groups();
+    assert_eq!(reported.len(), 2, "legacy token group is omitted: {reported:?}");
+    assert!(reported.iter().all(|group| group.name != "legacy"));
+    let debug = format!("{reported:?}");
+    assert!(!debug.contains("legacy-token-secret"), "{debug}");
+
+    // A local change that did not go through add/remove is picked up by the next authenticated
+    // refresh (a new session event from the net thread).
+    rt.update(|s, _| {
+        s.store.groups.push(StoredGroup {
+            name: "direct".to_owned(),
+            kind: GroupSecretKind::Password,
+        });
+        s.secrets.insert(
+            secret_reference(SecretScope::Group, "", "direct"),
+            "direct-password".to_owned(),
+        );
+    });
+    let direct_prefix = rt
+        .state
+        .joined_groups()
+        .into_iter()
+        .find(|group| group.name == "direct")
+        .and_then(|group| group.reported_scope_key_prefix())
+        .expect("the direct group has a prefix");
+    rt.update(|s, _| {
+        s.net.inject(Event::Session(Session::SignedIn(Account {
+            name: "Ada".to_owned(),
+            email: "ada@example.com".to_owned(),
+        })));
+        s.sync_net();
+    });
+    assert!(
+        rt.state
+            .net
+            .last_reported_groups()
+            .iter()
+            .any(|group| group.name == "direct" && group.scope_key_prefix == direct_prefix),
+        "an authenticated refresh re-reports the current local set"
+    );
+
+    // Removing a group reports the rest; the token group is still omitted.
+    rt.update(|s, _| s.remove_group(0));
+    let names: Vec<&str> = rt
+        .state
+        .net
+        .last_reported_groups()
+        .iter()
+        .map(|group| group.name.as_str())
+        .collect();
+    assert!(!names.contains(&"homelab"), "{names:?}");
+    assert!(names.contains(&"lab"), "{names:?}");
+    assert!(names.contains(&"direct"), "{names:?}");
+    assert!(!names.contains(&"legacy"), "{names:?}");
+
+    // The report is best-effort: the offline endpoint failed, yet local state is intact and the
+    // frame thread never blocked.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.store.groups.len(), 3);
+    assert!(
+        rt.state
+            .secret(&secret_reference(SecretScope::Group, "", "lab"))
+            .is_some()
+    );
 }
 
 #[test]

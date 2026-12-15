@@ -838,7 +838,7 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Devices: the cloud groups this account belongs to.
+/// Devices: the read-only manual groups this account reported to meshly-web.
 fn cloud_groups(s: &State, k: &Kit) -> El {
     let groups = s.groups();
     let mut body = vec![
@@ -861,10 +861,10 @@ fn cloud_groups(s: &State, k: &Kit) -> El {
                 .w_full(),
         );
     }
-    for group in groups {
+    for (index, group) in groups.iter().enumerate() {
         body.push(
             row()
-                .key(format!("cloud-group-{}", group.id))
+                .key(format!("cloud-group-{index}"))
                 .w_full()
                 .gap(8.0)
                 .center_y()
@@ -873,18 +873,6 @@ fn cloud_groups(s: &State, k: &Kit) -> El {
                         .key("cloud-group-name")
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base),
-                )
-                .child(
-                    Badge::new(group.role.clone())
-                        .variant(BadgeVariant::Subtle)
-                        .build(k)
-                        .key("cloud-group-role"),
-                )
-                .child(
-                    text(tf!("devices.groups.devices", "count" => group.device_count))
-                        .key("cloud-group-devices")
-                        .font(k.ty.caption())
-                        .color(k.c.text_faint),
                 )
                 .child(
                     text(group.scope_key_prefix.clone())

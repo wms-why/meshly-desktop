@@ -47,7 +47,8 @@ use meshly_engine::{
     ShareGroupCredential, SshForwardRow, SshRow, StaticRow,
 };
 use meshly_net::{
-    ApiError, Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase,
+    ApiError, Client, Device, Endpoint, EndpointError, ReportedGroup, ServiceRow, Session,
+    SignInPhase,
 };
 use meshly_store::{
     ConnectionMode, ConnectionSettings, DirectConnection, ExposeService, GroupSecretKind,
@@ -620,6 +621,10 @@ pub struct State {
     /// connection can move — the Preferences toggle and the connection mode — are applied on top
     /// in [`State::effective_diagnostics`]. `pub(crate)` so a test can model a build that may send.
     pub(crate) diagnostics_allowed: bool,
+    /// Whether this build and process may report local manual groups to meshly-web. Fixed at
+    /// construction: a headless run, capture or test never sends, and a test can set it to model a
+    /// real build without opening a socket. `pub(crate)` for that seam.
+    pub(crate) group_reports_allowed: bool,
     /// Diagnostics telemetry: a closed set of counters, durations and scrubbed crash reports on
     /// its own thread. Silent by construction — its failures reach the log, never a dialog.
     pub telemetry: Telemetry,
@@ -803,6 +808,7 @@ impl State {
             updater,
             telemetry,
             diagnostics_allowed,
+            group_reports_allowed: unattended_network_allowed(),
             telemetry_timing: TelemetryTiming::default(),
         }
     }
@@ -2020,6 +2026,7 @@ impl State {
                 kind,
             }),
         }
+        self.report_local_groups();
     }
 
     /// Writes one service invite: its group credential and one direct row. Returns whether the row
@@ -2150,7 +2157,7 @@ impl State {
         self.net.devices()
     }
 
-    /// The cloud groups this account belongs to (P7).
+    /// The read-only manual groups `meshly-web` reports this account reported.
     pub fn groups(&self) -> &[meshly_net::GroupRow] {
         self.net.groups()
     }
@@ -2505,6 +2512,12 @@ impl State {
     /// out as jobs to the store worker.
     pub fn sync_net(&mut self) -> bool {
         let mut changed = self.net.poll();
+        let signed_in_event = self.net.take_signed_in_event();
+        if signed_in_event {
+            // A handoff, a restored cookie or a refresh just answered with a session: the web's
+            // read-only group list is rebuilt from what this desktop reports.
+            self.report_local_groups();
+        }
         // A mint that was on the wire has answered: a token, an empty answer, an expired session or
         // a transient failure each settle exactly one attempt.
         if self.entitlement_in_flight && self.net.mint_settled() != self.entitlement_settled_seen {
@@ -2981,6 +2994,38 @@ impl State {
         self.store.connection.mode
     }
 
+    /// The local manual groups to report to the web: name plus redacted prefix only.
+    ///
+    /// The prefix comes from the engine's own `JoinedGroup` derivation, so this crate never names
+    /// meshly-core. A legacy token group has no derived prefix and is omitted.
+    fn reported_groups(&self) -> Vec<ReportedGroup> {
+        self.joined_groups()
+            .into_iter()
+            .filter_map(|group| {
+                group
+                    .reported_scope_key_prefix()
+                    .map(|prefix| ReportedGroup {
+                        name: group.name,
+                        scope_key_prefix: prefix,
+                    })
+            })
+            .collect()
+    }
+
+    /// Queues the local manual group report when a real signed-in account exists.
+    ///
+    /// Best-effort: an offline network, an unauthenticated session or a failed report never blocks
+    /// the frame thread and never touches the local document or keychain.
+    fn report_local_groups(&mut self) {
+        if !self.group_reports_allowed
+            || !self.store.connection.uses_cloud()
+            || !self.net.session().signed_in()
+        {
+            return;
+        }
+        self.net.report_groups(self.reported_groups());
+    }
+
     /// The joined groups, credentials resolved from the keychain.
     pub fn joined_groups(&self) -> Vec<JoinedGroup> {
         self.store
@@ -3037,6 +3082,7 @@ impl State {
         self.forms.group_name.text.clear();
         self.forms.group_secret.text.clear();
         self.touch();
+        self.report_local_groups();
         true
     }
 
@@ -3050,6 +3096,7 @@ impl State {
         self.secrets.remove(&reference);
         self.io.delete_secret(&reference);
         self.touch();
+        self.report_local_groups();
     }
 
     fn clear_entitlement(&mut self) {

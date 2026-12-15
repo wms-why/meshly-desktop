@@ -23,7 +23,7 @@ use tokio::time::timeout;
 
 use crate::api;
 use crate::browser::Opener;
-use crate::{ApiError, Command, Endpoint, Event, Session, SignInPhase, deliver};
+use crate::{ApiError, Command, Endpoint, Event, ReportedGroup, Session, SignInPhase, deliver};
 
 /// The serve thread's name (visible in a sampling profiler and in `sample`/`spindump`).
 pub(crate) const NET_THREAD: &str = "meshly-net";
@@ -169,6 +169,7 @@ impl Worker {
             Command::RenameDevice { id, name } => self.rename_device(&id, &name),
             Command::DeleteDevice { id } => self.delete_device(&id),
             Command::MintToken { node_id } => self.mint_token(&node_id),
+            Command::ReportGroups { groups } => self.report_groups(&groups),
             // Handled above, before the enabled check: unreachable here, and refused explicitly
             // rather than silently so the compiler keeps this match exhaustive.
             Command::SetEnabled(_) => {}
@@ -410,7 +411,7 @@ impl Worker {
     /// Removes one device and everything hanging off it, then asks for the lists again.
     ///
     /// The delete itself is the server's cascade; the refresh is what takes the row out of the
-    /// device list and the device count out of every group that had it.
+    /// device list.
     fn delete_device(&mut self, id: &str) {
         let target = id.to_owned();
         if self
@@ -423,6 +424,32 @@ impl Worker {
         }
         self.shared.emit(Event::DeviceDeleted(id.to_owned()));
         self.refresh();
+    }
+
+    /// Sends the local manual group list to `PUT /api/groups/reported`.
+    ///
+    /// Best-effort on purpose: a transport failure or an old deployment (404 is folded to `Ok` by
+    /// the API) is only logged, never an account banner. A 401 means the session is gone, which is
+    /// the one answer the rest of the client already knows how to report. Local groups live in the
+    /// app's document, so nothing here can lose them.
+    fn report_groups(&mut self, groups: &[ReportedGroup]) {
+        let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let groups = groups.to_vec();
+        let outcome = match self
+            .block_on(async move { api::report_groups(&http, &endpoint, &groups).await })
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!("local group report failed: {error}");
+                return;
+            }
+        };
+        match outcome {
+            Ok(()) => {}
+            Err(ApiError::Unauthorized) => self.session_expired(),
+            Err(error) => tracing::warn!("local group report failed: {error}"),
+        }
     }
 
     // --- Entitlement --------------------------------------------------------------------------

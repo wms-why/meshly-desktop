@@ -598,6 +598,24 @@ pub struct JoinedGroup {
     pub credential: GroupCredential,
 }
 
+impl JoinedGroup {
+    /// The redacted scope-key prefix this local manual group reports to meshly-web.
+    ///
+    /// A password group derives the same `g1:<64 hex>` scope key meshly-core uses, then redacts it
+    /// with meshly-core-common's own `redact_scope_key` (the first 10 characters, never the full
+    /// key). A legacy token group has no derived key: `redact_scope_key` would collapse it to
+    /// `<redacted>`, which is not a useful group identity, so legacy token groups are omitted
+    /// (`None`) rather than reporting the token or a placeholder. The password and the full key
+    /// never leave this function.
+    pub fn reported_scope_key_prefix(&self) -> Option<String> {
+        let GroupCredential::Password(password) = &self.credential else {
+            return None;
+        };
+        let scope_key = meshly_core_common::derive_scope_key(&self.name, password).ok()?;
+        Some(meshly_core_common::redact_scope_key(&scope_key))
+    }
+}
+
 /// One consumer row's state. Keyed by service name in [`EngineStatus::consumers`]: the control
 /// plane reports a service by name, and M2 joins the `(id, service)` [`ServiceKey`] row onto it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3584,6 +3602,38 @@ mod tests {
         assert_eq!(status.auth.plan.as_deref(), Some("pro"));
         assert_eq!(status.auth.scopes, ["meshly.core.relay"]);
         assert_eq!(status.auth.warning.as_deref(), Some("soon"));
+    }
+
+    #[test]
+    fn a_password_group_reports_only_its_redacted_scope_key_prefix() {
+        let group = JoinedGroup {
+            name: "homelab".to_owned(),
+            credential: GroupCredential::Password("password-secret".to_owned()),
+        };
+        let full = meshly_core_common::derive_scope_key("homelab", "password-secret")
+            .expect("a valid name and password derive");
+        let expected = meshly_core_common::redact_scope_key(&full);
+        let prefix = group
+            .reported_scope_key_prefix()
+            .expect("a derived group has a prefix");
+        assert!(prefix.starts_with("g1:"), "{prefix}");
+        assert_eq!(prefix, expected, "reuses meshly-core's redaction rule");
+        assert_eq!(prefix.chars().count(), 10, "the redacted prefix is short");
+        assert!(prefix.len() < full.len(), "never the full scope key");
+        assert!(!prefix.contains("password-secret"));
+        assert!(!format!("{group:?}").contains("password-secret"));
+        assert!(!format!("{group:?}").contains(&full));
+
+        let legacy = JoinedGroup {
+            name: "old".to_owned(),
+            credential: GroupCredential::Token("legacy-token-secret".to_owned()),
+        };
+        assert_eq!(
+            legacy.reported_scope_key_prefix(),
+            None,
+            "a token group has no derived prefix and is omitted"
+        );
+        assert!(!format!("{legacy:?}").contains("legacy-token-secret"));
     }
 
     #[test]
