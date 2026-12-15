@@ -142,13 +142,10 @@ fn app_runtime() -> Runtime<State> {
 /// has to click a row near its bottom must not depend on a scroll position.
 fn app_runtime_sized(size: (f32, f32)) -> Runtime<State> {
     // A secret written by an earlier test must not decide this one. The seam is process-wide, and
-    // `legacy_group_token` reads the same keychain reference the self-hosted control-plane token is
-    // filed under: a leftover token would make every later test's engine dial a group it never
-    // joined. Wiping here keeps each runtime's keychain its own, without giving each one a seam
-    // the tests cannot assert against.
-    for reference in secrets().references() {
-        let _ = secrets().delete(&reference);
-    }
+    // `legacy_group_token` reads `secret_reference(SecretScope::ControlPlane, "", "")`: a leftover
+    // token would make every later test's engine dial a group it never joined. Only that one
+    // reference is wiped here; tests that need another secret gone remove it themselves.
+    let _ = secrets().delete(&secret_reference(SecretScope::ControlPlane, "", ""));
     let mut rt = crate::app_with(engine_state).headless_runtime(size, Env::new(true, 1.0));
     // `State::new` follows the OS language; these assertions read the English catalog.
     rt.update(|s, _| {
@@ -826,6 +823,11 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     assert_eq!(built.consume, ["web"]);
     assert_eq!(built.ssh_forward, ["shell"]);
 
+    // The restart is asynchronous: the bar says it runs this configuration only once the run is
+    // actually up, so let the new run settle before reading the bar (and before stopping it).
+    wait_for(&mut rt, "the restarted engine to settle", |s| {
+        matches!(s.engine.phase(), Phase::Running { .. })
+    });
     let tree = nodes(&mut rt);
     assert_eq!(
         node(&tree, "services-dirty").and_then(|n| n.label.as_deref()),
@@ -833,10 +835,6 @@ fn the_login_free_services_flow_builds_the_right_engine_tables() {
     );
 
     // Leave nothing running behind this test.
-    // The restart is asynchronous: let the new run settle before asking it to stop.
-    wait_for(&mut rt, "the restarted engine to settle", |s| {
-        matches!(s.engine.phase(), Phase::Running { .. })
-    });
     let started = Instant::now();
     rt.update(|s, _| s.engine.stop());
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -866,7 +864,8 @@ fn a_staged_config_draws_a_warning_not_a_refusal() {
         // The handle's own state machine, so this test does not race a keychain or a thread: the
         // worker's sentence is what the bar renders. The sentence itself is covered end to end in
         // `an_expose_row_is_validated_and_reaches_the_engine_tables`.
-        s.engine.apply(EngineEvent::ConfigWarning(message.to_owned()));
+        s.engine
+            .apply(EngineEvent::ConfigWarning(Some(message.to_owned())));
     });
     rt.frame(1.0 / 60.0);
 
@@ -893,9 +892,9 @@ fn a_refused_apply_says_the_previous_configuration_is_running() {
         s.engine.apply(EngineEvent::Phase(Phase::Running {
             node_id: meshly_engine::NodeId::new(FAKE_NODE),
         }));
-        s.engine.apply(EngineEvent::ConfigError(
+        s.engine.apply(EngineEvent::ConfigError(Some(
             "validation: client config missing group_token or [[join]]".to_owned(),
-        ));
+        )));
     });
     rt.frame(1.0 / 60.0);
 
@@ -908,6 +907,75 @@ fn a_refused_apply_says_the_previous_configuration_is_running() {
     assert_eq!(
         node(&tree, "services-engine-error").and_then(|n| n.label.as_deref()),
         Some("Apply refused: validation: client config missing group_token or [[join]]")
+    );
+}
+
+/// Only a running engine with no refusal may say it runs the configuration shown here: a failed
+/// engine (no config error — an identity or runtime failure) and a start/stop in flight each say
+/// what they are instead.
+#[test]
+fn the_apply_bar_only_claims_clean_while_the_engine_runs() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Services);
+    rt.update(|s, _| {
+        s.engine.apply(EngineEvent::Phase(Phase::Failed(
+            "identity: permission denied".to_owned(),
+        )));
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "services-dirty").and_then(|n| n.label.as_deref()),
+        Some("The engine is not running."),
+        "a failed engine is not running the configuration on screen"
+    );
+
+    rt.update(|s, _| {
+        s.engine.apply(EngineEvent::Phase(Phase::Starting));
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert_eq!(
+        node(&tree, "services-dirty").and_then(|n| n.label.as_deref()),
+        Some("The engine is starting or stopping.")
+    );
+}
+
+/// Editing a row drops the engine's last refusal: the message was about the configuration that
+/// was changed, and showing it under "Configuration changed" would read as if the new edit had
+/// been refused too.
+#[test]
+fn editing_a_row_clears_a_stale_refusal() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| {
+        s.tab = Tab::Services;
+        s.engine.apply(EngineEvent::ConfigError(Some(
+            "validation: client config missing group_token or [[join]]".to_owned(),
+        )));
+        s.engine.apply(EngineEvent::Phase(Phase::Failed(
+            "validation: client config missing group_token or [[join]]".to_owned(),
+        )));
+    });
+    rt.frame(1.0 / 60.0);
+    let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "services-engine-error").is_some(),
+        "the refusal is on screen before the edit"
+    );
+
+    rt.update(|s, _| s.set_enabled("direct:web", true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.engine.config_error(), None);
+    let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "services-engine-error").is_none(),
+        "the old refusal described the document before this edit"
+    );
+    assert_eq!(
+        node(&tree, "services-dirty").and_then(|n| n.label.as_deref()),
+        Some("Configuration changed — apply it to update the engine.")
     );
 }
 

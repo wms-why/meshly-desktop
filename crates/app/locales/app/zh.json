@@ -236,6 +236,7 @@
   "services.apply.clean": "引擎正按此处显示的配置运行。",
   "services.apply.previous": "引擎仍在按上一份配置运行。",
   "services.apply.stopped": "引擎未运行。",
+  "services.apply.starting": "引擎正在启动或停止。",
   "services.apply.error": "应用被拒绝：{{message}}",
   "services.apply.warning": "尚未提供服务：{{message}}",
   "services.error.service": "服务名需为 1–32 个字符：只能包含小写字母、数字和单个连字符。",

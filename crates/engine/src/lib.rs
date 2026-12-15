@@ -279,11 +279,23 @@ pub enum EngineEvent {
     },
     /// The config could not be built or did not validate, so nothing was started. The string is
     /// meshly-core's own message.
-    ConfigError(String),
+    ///
+    /// Carries the worker's authoritative state, mirroring [`EngineEvent::ConfigWarning`]: `Some`
+    /// is the refusal the job ended with, and `None` says the engine holds no refusal (the job
+    /// accepted a config, or the user's edit cleared it). The worker emits it before every
+    /// [`EngineEvent::Done`], so a refusal from an earlier job cannot outlive the job that
+    /// superseded it.
+    ConfigError(Option<String>),
     /// The config was accepted and the engine is running, but part of it cannot act yet: a
     /// service row with no group joined is staged, not registered. An advisory — the phase stays
     /// [`Phase::Running`] — and the string is the engine's own sentence.
-    ConfigWarning(String),
+    ///
+    /// Carries the worker's authoritative state: `Some` is the staging sentence for the run that
+    /// is current, and `None` says there is no staging to report (a grouped run, a refused start,
+    /// or a stopped engine). The worker emits it before every [`EngineEvent::Done`], so a warning
+    /// from an earlier job cannot outlive the run that produced it. A refused apply leaves the
+    /// running config in place, so its staging warning, if any, stays.
+    ConfigWarning(Option<String>),
     /// The answer to a [`Command::PairText`], [`Command::PairImage`] or [`Command::PairFile`]:
     /// the decoded invite, or the codec's own message.
     Imported(ImportOutcome),
@@ -1027,10 +1039,13 @@ pub struct Engine {
     /// still on disk, and the card keeps showing it.
     node_id: Option<NodeId>,
     status: EngineStatus,
-    /// The last config rejection, shown on the Services page until the next apply.
+    /// The last config rejection, shown on the Services page until the next apply or edit. The
+    /// worker is the authority: every job ends with a [`EngineEvent::ConfigError`] carrying its
+    /// current value, `None` included, so a stale refusal cannot survive the job after it.
     config_error: Option<String>,
-    /// The last "running, but not serving" advisory. Cleared when the next start or apply asks
-    /// for a fresh answer, set by the worker when it stages services with no group.
+    /// The last "running, but not serving" advisory. The worker is the authority: every job ends
+    /// with a [`EngineEvent::ConfigWarning`] carrying its current value, `None` included, so a
+    /// stale staged warning cannot survive the run that produced it.
     config_warning: Option<String>,
     /// The last import answer, until [`Engine::take_imported`] hands it to the app. An import
     /// command always produces exactly one, so the field is a slot rather than a queue.
@@ -1083,6 +1098,11 @@ enum Job {
     Stop {
         job: u64,
     },
+    /// The document was edited after a refusal: drop the worker's copy of it, so the authoritative
+    /// `ConfigError(None)` emitted before `Done` does not resurrect the old message.
+    ClearConfigError {
+        job: u64,
+    },
     /// Decode an invite code or image, and answer with [`EngineEvent::Imported`]. Independent of
     /// [`Job::Start`]: decoding needs no engine and no control plane.
     Pair {
@@ -1109,6 +1129,7 @@ impl Job {
             Job::Start { job, .. }
             | Job::Apply { job, .. }
             | Job::Stop { job }
+            | Job::ClearConfigError { job }
             | Job::Pair { job, .. }
             | Job::TrustServer { job, .. } => job,
         }
@@ -1166,6 +1187,21 @@ impl Engine {
     /// The last config rejection, if the last start or apply could not start.
     pub fn config_error(&self) -> Option<&str> {
         self.config_error.as_deref()
+    }
+
+    /// Drops the last rejection. Called when the document is edited: the message was about the
+    /// configuration that was refused, not the one the user is now changing.
+    ///
+    /// The worker owns the refusal it emitted, so the clear has to reach it too — otherwise the
+    /// next job's authoritative `ConfigError` would bring the old message back. When nothing is
+    /// outstanding no job is sent, so an ordinary edit costs nothing.
+    pub fn clear_config_error(&mut self) {
+        if self.config_error.is_none() {
+            return;
+        }
+        self.config_error = None;
+        let job = self.next_job();
+        let _ = self.send_job(Job::ClearConfigError { job });
     }
 
     /// Why part of the accepted config is not acting, if it is not: services staged with no group
@@ -1477,24 +1513,34 @@ impl Engine {
                 self.trust_error = Some(message);
                 changed
             }
-            // The two describe mutually exclusive states — a config that was refused, or one
-            // that is running with part of it staged — so each clears the other. That is also
-            // what keeps a stale event from the job before this one from surviving the handle's
-            // optimistic clear: whichever arrives last is the newer state.
-            EngineEvent::ConfigError(message) => {
-                let changed = self.config_error.as_deref() != Some(message.as_str())
-                    || self.config_warning.is_some();
-                self.config_error = Some(message);
-                self.config_warning = None;
-                changed
-            }
-            EngineEvent::ConfigWarning(message) => {
-                let changed = self.config_warning.as_deref() != Some(message.as_str())
-                    || self.config_error.is_some();
-                self.config_warning = Some(message);
-                self.config_error = None;
-                changed
-            }
+            // The two config events are independent and each carries the worker's authoritative
+            // state for the job that just finished: they never clear each other, because a
+            // refused apply can leave a staged identity-only run in place, and the worker emits
+            // both current values before `Done`.
+            EngineEvent::ConfigError(error) => match error {
+                Some(message) => {
+                    let changed = self.config_error.as_deref() != Some(message.as_str());
+                    self.config_error = Some(message);
+                    changed
+                }
+                None => {
+                    let changed = self.config_error.is_some();
+                    self.config_error = None;
+                    changed
+                }
+            },
+            EngineEvent::ConfigWarning(warning) => match warning {
+                Some(message) => {
+                    let changed = self.config_warning.as_deref() != Some(message.as_str());
+                    self.config_warning = Some(message);
+                    changed
+                }
+                None => {
+                    let changed = self.config_warning.is_some();
+                    self.config_warning = None;
+                    changed
+                }
+            },
             EngineEvent::Done { job } => {
                 self.done_job = self.done_job.max(job);
                 false
@@ -1546,6 +1592,8 @@ impl Engine {
             running: None,
             connection: ConnectionStatus::default(),
             dialling: false,
+            error: None,
+            warning: None,
             config: None,
             node_id: None,
         };
@@ -1584,6 +1632,14 @@ struct Worker {
     /// nothing to join is `NotConfigured` rather than "unregistered", which would claim a session
     /// it never tried to open.
     dialling: bool,
+    /// The refusal the last config job ended with, if any. The worker owns it so every job can
+    /// emit the authoritative value before `Done`: a job that accepts a config clears a refusal an
+    /// earlier job left behind.
+    error: Option<String>,
+    /// The staging advisory for the current run, if any. The worker owns this so every job can
+    /// emit the authoritative value before `Done`: a job that stages nothing clears a warning an
+    /// earlier job left behind.
+    warning: Option<String>,
     /// The config the running (or last) engine was started with, so `TrustServer` can reconnect
     /// without the app resending it.
     config: Option<EngineConfig>,
@@ -1630,6 +1686,7 @@ impl Worker {
                 }
             }
             Job::Stop { .. } => self.stop(),
+            Job::ClearConfigError { .. } => self.error = None,
             Job::Pair { input, .. } => self.emit(EngineEvent::Imported(decode_invite(input))),
             Job::TrustServer {
                 url,
@@ -1638,6 +1695,11 @@ impl Worker {
                 ..
             } => self.trust_server(url, node_id, config),
         }
+        // The authority on both config facts: the job says what the engine now holds, `None`
+        // included, so a refusal or warning from the job before this one cannot be re-applied
+        // forever by the handle.
+        self.emit(EngineEvent::ConfigError(self.error.clone()));
+        self.emit(EngineEvent::ConfigWarning(self.warning.clone()));
         // Last, after every event the job produced: the handle's `wait_settled` is what reads it.
         self.emit(EngineEvent::Done { job: id });
     }
@@ -1649,6 +1711,10 @@ impl Worker {
         if self.running.is_some() {
             return;
         }
+        // This job decides afresh what is refused and what is staged; the previous job's answer
+        // is not this run's.
+        self.error = None;
+        self.warning = None;
         // From here on `meshly-core`'s own lines land in the inbox, before the first phase event.
         if let Err(reason) = logs::begin(&self.inbox, &self.waker) {
             self.log(
@@ -1678,10 +1744,6 @@ impl Worker {
         self.log(LogLevel::Info, format!("identity loaded: {identity}"));
         self.node_id = Some(identity.clone());
         self.emit(EngineEvent::Phase(Phase::Running { node_id: identity }));
-        self.emit(EngineEvent::Status(Box::new(idle_status(
-            connection.clone(),
-            dialling,
-        ))));
 
         if !dialling {
             // Identity-only. The service rows are still this document's configuration: record
@@ -1689,9 +1751,13 @@ impl Worker {
             // nothing is registered yet, instead of refusing the whole start over a missing
             // group.
             self.stage_services(&config);
+            let status = idle_status(connection.clone(), dialling);
             self.connection = connection;
             self.dialling = dialling;
             self.running = Some(Running::IdentityOnly);
+            // Only now is this config's idle status the engine's own: a refused config below
+            // must not leave the handle claiming a session it never tried to open.
+            self.emit(EngineEvent::Status(Box::new(status)));
             return;
         }
 
@@ -1735,13 +1801,11 @@ impl Worker {
                 LogLevel::Info,
                 "headless run: control plane not dialled".to_owned(),
             );
-            self.emit(EngineEvent::Status(Box::new(idle_status(
-                connection.clone(),
-                dialling,
-            ))));
+            let status = idle_status(connection.clone(), dialling);
             self.connection = connection;
             self.dialling = dialling;
             self.running = Some(Running::IdentityOnly);
+            self.emit(EngineEvent::Status(Box::new(status)));
             return;
         }
 
@@ -1769,6 +1833,13 @@ impl Worker {
                 return;
             }
         };
+
+        // The run is accepted and the runtime is up, so this idle status belongs to it; emit it
+        // before anything is spawned so no core event can arrive ahead of it.
+        let status = idle_status(connection.clone(), dialling);
+        self.connection = connection;
+        self.dialling = dialling;
+        self.emit(EngineEvent::Status(Box::new(status)));
 
         let (events, mut received) = tokio::sync::mpsc::channel(CLIENT_EVENT_BUFFER);
         let inbox = Arc::clone(&self.inbox);
@@ -1815,8 +1886,6 @@ impl Worker {
                 }
             }
         });
-        self.connection = connection;
-        self.dialling = dialling;
         self.running = Some(Running::Tunnels {
             cancel,
             driven,
@@ -1855,9 +1924,11 @@ impl Worker {
 
     /// A config the engine would not accept: nothing was started, and the Overview card carries
     /// the reason while the Services page keeps the rows so the user can fix them.
-    fn reject(&self, message: String) {
+    fn reject(&mut self, message: String) {
+        // A refused config stages nothing: the warning belongs to the run this start did not make.
+        self.warning = None;
+        self.error = Some(message.clone());
         self.log(LogLevel::Warn, format!("start refused: {message}"));
-        self.emit(EngineEvent::ConfigError(message.clone()));
         self.emit(EngineEvent::Phase(Phase::Failed(message)));
     }
 
@@ -1901,9 +1972,11 @@ impl Worker {
     /// whole answer, and the phase goes back to what it was — the handle said `Starting` when it
     /// queued the job.
     fn refuse_apply(&mut self, built: BuiltTables, message: String) {
+        // The previous run keeps going untouched, so its staging advisory stays: only the refusal
+        // is new. Both are emitted together before `Done`.
+        self.error = Some(message.clone());
         self.record(built);
         self.log(LogLevel::Warn, format!("apply refused: {message}"));
-        self.emit(EngineEvent::ConfigError(message.clone()));
         match self.node_id.clone() {
             Some(node_id) if self.running.is_some() => {
                 self.emit(EngineEvent::Phase(Phase::Running { node_id }));
@@ -1947,7 +2020,7 @@ impl Worker {
             ),
         };
         self.log(LogLevel::Warn, message.clone());
-        self.emit(EngineEvent::ConfigWarning(message));
+        self.warning = Some(message);
     }
 
     fn record(&self, tables: BuiltTables) {
@@ -1960,6 +2033,8 @@ impl Worker {
     }
 
     fn stop(&mut self) {
+        // A stopped engine stages nothing, whatever the run before it staged.
+        self.warning = None;
         let mut ending = EngineEvent::Phase(Phase::Stopped);
         match self.running.take() {
             None | Some(Running::IdentityOnly) => {}
@@ -3860,6 +3935,49 @@ mod tests {
         assert!(!sink.lock().expect("spy")[0].validated);
     }
 
+    /// A refused start opened no session, so the handle's status cannot claim one: it keeps what
+    /// the last run that actually started reported.
+    #[test]
+    fn a_refused_start_does_not_claim_an_unregistered_session() {
+        let mut engine = Engine::new();
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("refused-start-status")),
+            group_token: Some("group".to_owned()),
+            services: Services {
+                statics: vec![StaticRow {
+                    name: "gone".to_owned(),
+                    root_dir: absent_static_root(),
+                    allow_directory_listing: false,
+                    shared_secret: "s3cret".to_owned(),
+                    groups: Vec::new(),
+                    uuid: None,
+                }],
+                ..Services::default()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+
+        engine.start();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(
+            matches!(engine.phase(), Phase::Failed(message) if message.contains("does not exist")),
+            "the refusal carries the engine's own message: {:?}",
+            engine.phase()
+        );
+        assert!(engine.config_error().is_some());
+        assert_ne!(
+            engine.status().control.phase,
+            ControlPhase::Unregistered,
+            "a refused start never dialled, so no status may say unregistered"
+        );
+        assert_eq!(
+            engine.status().control.phase,
+            ControlPhase::NotConfigured,
+            "nothing has run yet, so the handle keeps the idle status it started with"
+        );
+    }
+
     /// Joining a group replaces the identity-only run: the same tables become a validated run and
     /// the staging warning goes with the state that produced it.
     #[test]
@@ -3890,9 +4008,7 @@ mod tests {
         let mut grouped = engine.config().clone();
         grouped.server = ServerTarget::SelfHosted {
             url: None,
-            node_id: Some(
-                node_id(Some(&temp_identity("staged-server"))).expect("server node id"),
-            ),
+            node_id: Some(node_id(Some(&temp_identity("staged-server"))).expect("server node id")),
             addrs: Vec::new(),
             relay_url: None,
         };
@@ -3908,12 +4024,223 @@ mod tests {
         );
         assert_eq!(engine.config_error(), None);
         assert!(
-            sink.lock().expect("spy").last().expect("a record").validated,
+            sink.lock()
+                .expect("spy")
+                .last()
+                .expect("a record")
+                .validated,
             "the grouped apply records a validated run"
         );
 
         engine.stop();
         assert!(engine.wait_settled(Duration::from_secs(30)));
+    }
+
+    /// The worker owns the warning, not the inbox order: a grouped apply queued before the staged
+    /// job was polled still ends with no warning, even though the staged `ConfigWarning` was
+    /// sitting unread when the grouped job was sent.
+    #[test]
+    fn a_grouped_apply_clears_a_staged_warning_that_was_never_polled() {
+        let mut engine = Engine::new();
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("staged-unpolled")),
+            services: Services {
+                statics: Vec::new(),
+                ..tables()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+        // Job one stages the tables and queues its warning; nothing polls it away yet.
+        engine.apply_services(engine.config().services.clone());
+
+        // Queue the grouped apply while that warning is still in the inbox.
+        let mut grouped = engine.config().clone();
+        grouped.server = ServerTarget::SelfHosted {
+            url: None,
+            node_id: Some(
+                node_id(Some(&temp_identity("unpolled-server"))).expect("server node id"),
+            ),
+            addrs: Vec::new(),
+            relay_url: None,
+        };
+        grouped.group_token = Some("group".to_owned());
+        engine.configure(grouped);
+        engine.apply_services(engine.config().services.clone());
+
+        assert!(engine.wait_settled(Duration::from_secs(30)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        assert_eq!(
+            engine.config_warning(),
+            None,
+            "the grouped run's authoritative 'nothing staged' clears the unpolled warning"
+        );
+        assert_eq!(engine.config_error(), None);
+
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(30)));
+    }
+
+    /// The same authority covers the refusal: a refused start whose events were never polled cannot
+    /// leave "Apply refused" on a grouped run the engine then accepted.
+    #[test]
+    fn a_grouped_apply_clears_a_refusal_that_was_never_polled() {
+        let mut engine = Engine::new();
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("refused-unpolled")),
+            group_token: Some("group".to_owned()),
+            services: Services {
+                statics: vec![StaticRow {
+                    name: "gone".to_owned(),
+                    root_dir: absent_static_root(),
+                    allow_directory_listing: false,
+                    shared_secret: "s3cret".to_owned(),
+                    groups: Vec::new(),
+                    uuid: None,
+                }],
+                ..Services::default()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+        // Job one is refused; its events stay in the inbox because nothing polls yet.
+        engine.start();
+
+        // Queue a grouped run the engine accepts while that refusal is still unread.
+        let mut grouped = engine.config().clone();
+        grouped.services = Services {
+            statics: Vec::new(),
+            ..tables()
+        };
+        grouped.server = ServerTarget::SelfHosted {
+            url: None,
+            node_id: Some(
+                node_id(Some(&temp_identity("unpolled-grouped-server"))).expect("server node id"),
+            ),
+            addrs: Vec::new(),
+            relay_url: None,
+        };
+        engine.configure(grouped);
+        engine.apply_services(engine.config().services.clone());
+
+        assert!(engine.wait_settled(Duration::from_secs(30)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        assert_eq!(
+            engine.config_error(),
+            None,
+            "the grouped run's authoritative 'no refusal' clears the unpolled one"
+        );
+        assert_eq!(engine.config_warning(), None);
+
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(30)));
+    }
+
+    /// A refused apply leaves the previous run untouched, so it leaves that run's staging advisory
+    /// in place too: the user still has to know nothing it configures is being served.
+    #[test]
+    fn a_refused_apply_keeps_the_staging_warning_of_the_running_config() {
+        let mut engine = Engine::new();
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("staged-then-refused")),
+            services: Services {
+                statics: Vec::new(),
+                ..tables()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+        engine.apply_services(engine.config().services.clone());
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        assert!(
+            engine.config_warning().is_some(),
+            "the identity-only run stages its tables"
+        );
+        assert_eq!(engine.config_error(), None);
+
+        // A grouped config that validation refuses, while the identity-only run stays up.
+        let mut refused = engine.config().clone();
+        refused.server = ServerTarget::SelfHosted {
+            url: None,
+            node_id: Some(
+                node_id(Some(&temp_identity("refused-apply-server"))).expect("server node id"),
+            ),
+            addrs: Vec::new(),
+            relay_url: None,
+        };
+        refused.group_token = Some("group".to_owned());
+        refused.services = Services {
+            statics: vec![StaticRow {
+                name: "gone".to_owned(),
+                root_dir: absent_static_root(),
+                allow_directory_listing: false,
+                shared_secret: "s3cret".to_owned(),
+                groups: Vec::new(),
+                uuid: None,
+            }],
+            ..Services::default()
+        };
+        engine.configure(refused);
+        engine.apply_services(engine.config().services.clone());
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(
+            matches!(engine.phase(), Phase::Running { .. }),
+            "the refused apply must leave the previous run in place: {:?}",
+            engine.phase()
+        );
+        assert!(
+            engine
+                .config_error()
+                .is_some_and(|message| message.contains("does not exist")),
+            "{:?}",
+            engine.config_error()
+        );
+        assert!(
+            engine.config_warning().is_some(),
+            "the run that is still up is still staging its services: {:?}",
+            engine.config_warning()
+        );
+
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+    }
+
+    /// Clearing a refusal reaches the worker too: a later job's authoritative `ConfigError` must
+    /// not resurrect a refusal the user already dismissed by editing the document.
+    #[test]
+    fn clearing_a_refusal_clears_the_workers_copy() {
+        let mut engine = Engine::new();
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("cleared-refusal")),
+            group_token: Some("group".to_owned()),
+            services: Services {
+                statics: vec![StaticRow {
+                    name: "gone".to_owned(),
+                    root_dir: absent_static_root(),
+                    allow_directory_listing: false,
+                    shared_secret: "s3cret".to_owned(),
+                    groups: Vec::new(),
+                    uuid: None,
+                }],
+                ..Services::default()
+            },
+            offline: true,
+            ..EngineConfig::default()
+        });
+        engine.start();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(engine.config_error().is_some());
+
+        engine.clear_config_error();
+        assert_eq!(engine.config_error(), None, "the handle drops it at once");
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert_eq!(engine.config_error(), None);
+
+        // Any later job re-emits the worker's state; the cleared refusal stays gone.
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert_eq!(engine.config_error(), None);
     }
 
     // --- M3: pairing ---------------------------------------------------------------------------

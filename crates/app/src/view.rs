@@ -1042,21 +1042,25 @@ fn services(s: &State, k: &Kit) -> El {
 
 /// Apply, what it will do, and whatever the engine or a form last refused or staged.
 fn apply_bar(s: &State, k: &Kit) -> El {
-    // Three different facts, never one: the document moved, a config was refused while the old one
-    // kept running, or the engine is not up at all. Claiming "running the configuration shown here"
-    // while a refused apply left the previous run in place is the one lie this bar must not tell.
+    // Four different facts, never one: the document moved, a config was refused while the old one
+    // kept running, the engine is coming up or going down, or nothing is running at all. Only a
+    // `Running` phase with no refusal may claim "running the configuration shown here" — a failed
+    // start, a runtime failure or a teardown is not that.
+    let phase = s.engine.phase();
     let (note, note_tone) = if s.dirty {
         (t!("services.apply.dirty"), k.c.warning.icon)
     } else if s.engine.config_error().is_some() {
-        if s.engine.is_running() {
+        if matches!(phase, Phase::Running { .. }) {
             (t!("services.apply.previous"), k.c.warning.icon)
         } else {
             (t!("services.apply.stopped"), k.c.text_muted)
         }
-    } else if matches!(s.engine.phase(), Phase::Stopped) {
-        (t!("services.apply.stopped"), k.c.text_muted)
-    } else {
+    } else if matches!(phase, Phase::Running { .. }) {
         (t!("services.apply.clean"), k.c.text_muted)
+    } else if matches!(phase, Phase::Starting | Phase::Stopping) {
+        (t!("services.apply.starting"), k.c.text_muted)
+    } else {
+        (t!("services.apply.stopped"), k.c.text_muted)
     };
     let mut body = vec![
         row()
@@ -1070,11 +1074,11 @@ fn apply_bar(s: &State, k: &Kit) -> El {
                 } else {
                     t!("services.apply.button")
                 })
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State| s.apply_and_start())
-                    .build(k)
-                    .key("services-apply"),
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut State| s.apply_and_start())
+                .build(k)
+                .key("services-apply"),
             )
             .child(
                 text(note)

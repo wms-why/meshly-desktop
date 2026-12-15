@@ -199,7 +199,10 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   **without validation** — with nothing to register there is nothing to refuse, so a malformed row
   is caught by the grouped apply that follows, not by the identity-only start.
   `Engine::apply_services` sends one job that replaces the run (cancel, join, endpoint closed, then
-  the new config).
+  the new config). The worker is the authority for both config events: `ConfigError` and
+  `ConfigWarning` each carry `Some`/`None` and are emitted with their current value before every
+  `Done`, so no refusal or staging warning survives the job that superseded it — a refused apply
+  leaves the running config's staging warning in place.
 - **A test seam that the UI cannot reach.** `Engine::spy` records a `BuiltTables` read back out of
   the `ClientConfig` the engine actually handed to `run`; the app's login-free flow test asserts the
   table shapes through it.

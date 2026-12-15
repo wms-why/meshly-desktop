@@ -905,6 +905,8 @@ impl State {
     /// Marks the engine's running config stale and writes the document.
     fn touch(&mut self) {
         self.dirty = true;
+        // The last refusal was about the configuration that was edited away, not this one.
+        self.engine.clear_config_error();
         self.persist();
     }
 
@@ -957,6 +959,8 @@ impl State {
         self.io.write_secret(reference, &secret);
         self.secrets.insert(reference.to_owned(), secret);
         self.dirty = true;
+        // The refusal on screen was about the document before this secret existed.
+        self.engine.clear_config_error();
     }
 
     // --- Rows ---------------------------------------------------------------------------------

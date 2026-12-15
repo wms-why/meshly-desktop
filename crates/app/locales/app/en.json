@@ -238,6 +238,7 @@
   "services.apply.clean": "The engine is running the configuration shown here.",
   "services.apply.previous": "The engine is running the previous configuration.",
   "services.apply.stopped": "The engine is not running.",
+  "services.apply.starting": "The engine is starting or stopping.",
   "services.apply.error": "Apply refused: {{message}}",
   "services.apply.warning": "Not serving yet: {{message}}",
   "services.error.service": "Service name must be 1–32 characters: lowercase letters, digits and single dashes.",
