@@ -12,6 +12,7 @@ mod manifest;
 mod worker;
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use rune::Waker;
@@ -131,7 +132,9 @@ pub enum Event {
 struct Link {
     jobs: mpsc::Sender<Command>,
     inbox: Arc<Mutex<Vec<Event>>>,
-    waker: Arc<Mutex<Option<Waker>>>,
+    /// This generation's gate. A fresh one is created for every worker, so retiring link #1 can
+    /// never be undone by enabling a later generation.
+    enabled: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -163,6 +166,12 @@ pub struct Updater {
     /// Set once when installation succeeded and the app should stop its engine and relaunch.
     relaunch: Option<InstallTarget>,
     link: Option<Link>,
+    /// The handle-side gate: a self-hosted install has no official traffic, including checks to
+    /// GitHub Releases.
+    enabled: bool,
+    /// The frame waker, kept on the handle so attaching while disabled neither spawns a worker
+    /// nor loses the waker for when the gate is opened again.
+    waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl fmt::Debug for Updater {
@@ -170,6 +179,7 @@ impl fmt::Debug for Updater {
         f.debug_struct("Updater")
             .field("current_version", &self.current_version)
             .field("phase", &self.phase)
+            .field("enabled", &self.enabled)
             .finish_non_exhaustive()
     }
 }
@@ -190,6 +200,8 @@ impl Updater {
             newly_available: None,
             relaunch: None,
             link: None,
+            enabled: true,
+            waker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -209,6 +221,41 @@ impl Updater {
 
     pub fn current_version(&self) -> &str {
         &self.current_version
+    }
+
+    /// Whether official update traffic is allowed (self-hosted mode turns it off).
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Turns every official update check/download off, or back on.
+    ///
+    /// A disabled updater never starts a worker thread and never opens a socket: `attach`,
+    /// `check`, `check_silent`, `install` and the internal send path all drop before `ensure_link`.
+    /// Turning it off while a worker is live drops the link (the shared atomic also stops any
+    /// already-queued job) and resets the visible phase to [`UpdatePhase::Idle`].
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if !enabled {
+            // Retire this worker generation before dropping the sender: the shared gate belongs
+            // to the link, so a later `set_enabled(true)` creates a fresh worker and cannot
+            // resurrect this one's queued or in-flight work.
+            if let Some(link) = self.link.take() {
+                link.enabled.store(false, Ordering::Relaxed);
+            }
+            self.phase = UpdatePhase::Idle;
+            self.newly_available = None;
+            self.relaunch = None;
+        }
+    }
+
+    /// Test seam: whether a worker thread has been linked.
+    #[doc(hidden)]
+    pub fn has_worker(&self) -> bool {
+        self.link.is_some()
     }
 
     pub fn phase(&self) -> &UpdatePhase {
@@ -236,17 +283,17 @@ impl Updater {
 
     /// Attaches Rune's frame waker. Safe to call again after `rune dev` hot-patch.
     pub fn attach(&mut self, waker: Waker) {
-        self.ensure_link();
-        if let Some(link) = self.link.as_ref()
-            && let Ok(mut slot) = link.waker.lock()
-        {
+        if let Ok(mut slot) = self.waker.lock() {
             *slot = Some(waker);
+        }
+        if self.enabled && self.link.is_none() {
+            self.ensure_link();
         }
     }
 
     /// Starts an interactive update check (shows Checking / UpToDate / error in the UI).
     pub fn check(&mut self) {
-        if self.is_busy() {
+        if !self.enabled || self.is_busy() {
             return;
         }
         self.phase = UpdatePhase::Checking;
@@ -255,7 +302,7 @@ impl Updater {
 
     /// Starts a silent launch-time check (offline/errors stay quiet; only a new version surfaces).
     pub fn check_silent(&mut self) {
-        if self.is_busy() {
+        if !self.enabled || self.is_busy() {
             return;
         }
         self.send(Command::Check { silent: true });
@@ -263,7 +310,7 @@ impl Updater {
 
     /// Downloads, verifies, and installs the currently available update.
     pub fn install(&mut self) {
-        if self.is_busy() {
+        if !self.enabled || self.is_busy() {
             return;
         }
         let Some(info) = self.available().cloned() else {
@@ -398,6 +445,9 @@ impl Updater {
     }
 
     fn send(&mut self, command: Command) {
+        if !self.enabled {
+            return;
+        }
         self.ensure_link();
         let ok = self.link.as_ref().is_some_and(|link| link.send(command));
         if !ok {
@@ -416,27 +466,86 @@ impl Updater {
     }
 
     fn ensure_link(&mut self) {
-        if self.link.is_some() {
+        if self.link.is_some() || !self.enabled {
             return;
         }
         let (jobs, jobs_rx) = mpsc::channel();
         let inbox = Arc::new(Mutex::new(Vec::new()));
-        let waker = Arc::new(Mutex::new(None));
-        let mut worker = worker::Worker::new(
-            self.current_version.clone(),
-            self.feed.clone(),
-            self.platform_override.clone(),
-            self.target_override.clone(),
-            self.verify_codesign,
-            Arc::clone(&inbox),
-            Arc::clone(&waker),
-        );
+        let waker = Arc::clone(&self.waker);
+        let enabled = Arc::new(AtomicBool::new(true));
+        let mut worker = worker::Worker::new(worker::WorkerConfig {
+            current_version: self.current_version.clone(),
+            feed: self.feed.clone(),
+            platform_override: self.platform_override.clone(),
+            target_override: self.target_override.clone(),
+            verify_codesign: self.verify_codesign,
+            enabled: Arc::clone(&enabled),
+            inbox: Arc::clone(&inbox),
+            waker: Arc::clone(&waker),
+        });
         let served = rune::task::serve(worker::UPDATER_THREAD, jobs_rx, move |command: Command| {
             worker.handle(command);
             std::ops::ControlFlow::Continue(())
         });
         if served.is_ok() {
-            self.link = Some(Link { jobs, inbox, waker });
+            self.link = Some(Link { jobs, inbox, enabled });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabling_retires_the_worker_generation_and_clears_a_pending_relaunch() {
+        let mut updater = Updater::new("0.1.0");
+        updater.attach(Arc::new(|| {}));
+        let old_gate = Arc::clone(
+            &updater
+                .link
+                .as_ref()
+                .expect("an enabled updater links a worker")
+                .enabled,
+        );
+        assert!(old_gate.load(Ordering::Relaxed));
+
+        let target = InstallTarget::Blocked(InstallBlockReason::Unbundled);
+        updater.inject(Event::ReadyToRelaunch {
+            version: "0.2.0".to_owned(),
+            target: target.clone(),
+        });
+        assert_eq!(updater.relaunch, Some(target));
+
+        updater.set_enabled(false);
+        assert!(updater.link.is_none());
+        assert!(
+            !old_gate.load(Ordering::Relaxed),
+            "the retired worker generation stays disabled"
+        );
+        assert!(
+            updater.relaunch.is_none(),
+            "a pending relaunch from Official mode must not fire after switching away"
+        );
+        assert_eq!(updater.phase(), &UpdatePhase::Idle);
+
+        updater.set_enabled(true);
+        assert!(
+            !old_gate.load(Ordering::Relaxed),
+            "re-enabling must not resurrect the old worker's gate"
+        );
+        updater.attach(Arc::new(|| {}));
+        let new_gate = Arc::clone(
+            &updater
+                .link
+                .as_ref()
+                .expect("re-enabling links a new worker")
+                .enabled,
+        );
+        assert!(new_gate.load(Ordering::Relaxed));
+        assert!(
+            !Arc::ptr_eq(&old_gate, &new_gate),
+            "each worker generation owns a fresh gate"
+        );
     }
 }

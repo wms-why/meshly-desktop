@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ struct FakeReleaseServer {
     addr: String,
     manifest: Arc<Mutex<String>>,
     manifest_status: Arc<Mutex<u16>>,
+    requests: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
 
@@ -30,6 +31,7 @@ impl FakeReleaseServer {
         let manifest_slot = Arc::new(Mutex::new(json));
         let archive_slot = Arc::new(Mutex::new(archive_bytes));
         let status_slot = Arc::new(Mutex::new(200u16));
+        let requests = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -37,6 +39,7 @@ impl FakeReleaseServer {
         let m = Arc::clone(&manifest_slot);
         let a = Arc::clone(&archive_slot);
         let s = Arc::clone(&status_slot);
+        let r = Arc::clone(&requests);
         let stop_flag = Arc::clone(&stop);
 
         std::thread::spawn(move || {
@@ -52,8 +55,9 @@ impl FakeReleaseServer {
                         let m = Arc::clone(&m);
                         let a = Arc::clone(&a);
                         let s = Arc::clone(&s);
+                        let r = Arc::clone(&r);
                         tokio::spawn(async move {
-                            handle(stream, m, a, s).await;
+                            handle(stream, m, a, s, r).await;
                         });
                     }
                 }
@@ -65,12 +69,17 @@ impl FakeReleaseServer {
             addr,
             manifest: manifest_slot,
             manifest_status: status_slot,
+            requests,
             stop,
         }
     }
 
     fn base(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.load(Ordering::Relaxed)
     }
 
     fn set_manifest(&self, manifest: &ReleaseManifest) {
@@ -89,12 +98,14 @@ async fn handle(
     manifest: Arc<Mutex<String>>,
     archive: Arc<Mutex<Vec<u8>>>,
     manifest_status: Arc<Mutex<u16>>,
+    requests: Arc<AtomicUsize>,
 ) {
     let mut buf = [0u8; 4096];
     let n = stream.read(&mut buf).await.unwrap_or(0);
     if n == 0 {
         return;
     }
+    requests.fetch_add(1, Ordering::Relaxed);
     let req = String::from_utf8_lossy(&buf[..n]);
     let path = req
         .lines()
@@ -348,6 +359,58 @@ fn sha256_mismatch_fails_before_touching_existing_install() {
         "bin-0.1.0",
         "existing bundle must remain untouched on hash mismatch"
     );
+}
+
+#[test]
+fn a_disabled_updater_never_spawns_a_worker_or_hits_network() {
+    let server = FakeReleaseServer::start(
+        ReleaseManifest {
+            version: "0.1.0".to_owned(),
+            tag: "v0.1.0".to_owned(),
+            published_at: None,
+            release_url: None,
+            notes: None,
+            platforms: BTreeMap::new(),
+        },
+        Vec::new(),
+    );
+    let feed = FeedConfig {
+        feed_url: format!("{}/latest.json", server.base()),
+        public_key_hex: None,
+        allow_insecure_local: true,
+    };
+    let mut updater = Updater::with_feed("0.1.0", feed);
+    updater.set_enabled(false);
+    assert!(!updater.is_enabled());
+
+    updater.attach(Arc::new(|| {}));
+    updater.check();
+    updater.check_silent();
+    updater.install();
+    assert!(!updater.poll());
+    assert!(!updater.has_worker(), "disabled attach/check must not spawn a worker");
+    assert_eq!(updater.phase(), &UpdatePhase::Idle);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(server.request_count(), 0, "no socket was opened");
+
+    // Enable, run a real check (the worker exists and answers), then disable: the link goes and
+    // the phase resets, and further checks stay idle.
+    updater.set_enabled(true);
+    updater.check();
+    wait_until(&mut updater, "up to date", |u| {
+        matches!(u.phase(), UpdatePhase::UpToDate { .. })
+    });
+    assert!(updater.has_worker());
+    let hits = server.request_count();
+    assert_eq!(hits, 1, "the enabled check hit the server once");
+
+    updater.set_enabled(false);
+    assert!(!updater.has_worker(), "disabling drops the worker link");
+    assert_eq!(updater.phase(), &UpdatePhase::Idle);
+    updater.check();
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(server.request_count(), hits, "no request after disable");
+    assert_eq!(updater.phase(), &UpdatePhase::Idle);
 }
 
 #[test]

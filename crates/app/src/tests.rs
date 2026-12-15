@@ -141,6 +141,28 @@ fn app_runtime() -> Runtime<State> {
 
 /// The same app on a taller virtual display: the Services page is long, and a headless test that
 /// has to click a row near its bottom must not depend on a scroll position.
+/// `AppSpec::init` for the cold self-hosted launch: a real document in self-hosted mode, with no
+/// official deployment to talk to.
+fn self_hosted_state() -> State {
+    let mut state = State::with_store(
+        Store {
+            connection: meshly_store::ConnectionSettings {
+                mode: meshly_store::ConnectionMode::SelfHosted,
+                ..meshly_store::ConnectionSettings::default()
+            },
+            diagnostics: None,
+            ..Store::default()
+        },
+        store_path().with_file_name("self-hosted-settings.json"),
+        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+    );
+    state.engine.configure(EngineConfig {
+        identity_path: Some(identity_path().to_path_buf()),
+        ..EngineConfig::default()
+    });
+    state
+}
+
 fn app_runtime_sized(size: (f32, f32)) -> Runtime<State> {
     // A secret written by an earlier test must not decide this one. The seam is process-wide, and
     // `legacy_group_token` reads `secret_reference(SecretScope::ControlPlane, "", "")`: a leftover
@@ -1268,7 +1290,15 @@ fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
         .secret(&reference)
         .expect("adding a row generates its secret")
         .to_owned();
-    assert_eq!(secret.len(), 16, "16 hex characters, like every other row");
+    assert_eq!(
+        secret.len(),
+        32,
+        "32 lowercase hex characters, like every other row"
+    );
+    assert!(
+        secret.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "generated secrets are lowercase hex"
+    );
 
     // The table the document describes, before anything is applied.
     let services = rt.state.services();
@@ -1429,7 +1459,7 @@ fn the_services_tab_draws_a_local_tcp_row_with_its_controls() {
     assert!(
         node(&tree, "expose-0-value")
             .and_then(|n| n.label.clone())
-            .is_some_and(|label| label.len() == 16),
+            .is_some_and(|label| label.len() == 32),
         "the generated secret is on the row"
     );
 
@@ -2165,8 +2195,12 @@ fn a_generated_secret_reaches_the_keychain_and_the_clipboard_but_never_the_docum
         .to_owned();
     assert_eq!(
         secret.len(),
-        16,
-        "16 hex characters, like the Tauri client's"
+        32,
+        "32 lowercase hex characters, like the Tauri client's"
+    );
+    assert!(
+        secret.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "generated secrets are lowercase hex"
     );
 
     // The copy button hands exactly that value to the clipboard seam.
@@ -5656,6 +5690,80 @@ fn a_self_hosted_launch_starts_with_diagnostics_off() {
     // send in this mode.
     state.diagnostics_allowed = true;
     assert!(!state.effective_diagnostics());
+}
+
+/// A cold self-hosted launch runs `init` + `setup` + `poll` with no cloud worker link at all, and
+/// an update check or release-page press stays a local no-op instead of hitting GitHub.
+#[test]
+fn a_self_hosted_launch_never_links_net_telemetry_or_the_updater() {
+    let _guard = lock_locale();
+    let mut rt = crate::app_with(self_hosted_state).headless_runtime(SIZE, Env::new(true, 1.0));
+    rt.update(|s, _| {
+        if let Some(en) = i18n::index_of("en") {
+            s.set_locale(en);
+        }
+    });
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        assert_eq!(s.connection_mode(), meshly_store::ConnectionMode::SelfHosted);
+        assert!(!s.net.enabled(), "self-hosted mode may not talk to meshly-web");
+        assert!(!s.net.has_worker(), "and it must not have spawned the net worker");
+        assert!(!s.telemetry.is_enabled(), "diagnostics are official traffic too");
+        assert!(
+            !s.telemetry.has_worker(),
+            "a disabled telemetry handle starts no thread"
+        );
+        assert!(!s.updater.is_enabled(), "GitHub Releases is official traffic too");
+        assert!(
+            !s.updater.has_worker(),
+            "a disabled updater starts no worker and opens no socket"
+        );
+
+        // Every entry point a user has: still nothing linked, nothing sent.
+        s.check_updates();
+        s.install_update();
+        s.open_update_release();
+        assert!(!s.updater.has_worker());
+        assert_eq!(s.updater.phase(), &meshly_updater::UpdatePhase::Idle);
+        assert!(!s.telemetry.has_worker());
+        assert!(!s.net.has_worker());
+    });
+
+    // And the same stays true across polls: no delayed worker appears from a frame.
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| {
+        assert!(!s.net.has_worker());
+        assert!(!s.telemetry.has_worker());
+        assert!(!s.updater.has_worker());
+        assert!(!s.net.enabled());
+        assert!(!s.telemetry.is_enabled());
+        assert!(!s.updater.is_enabled());
+    });
+}
+
+/// A mode switch moves all three outbound cloud workers through the same `uses_cloud()` gate.
+#[test]
+fn a_connection_switch_moves_net_telemetry_and_the_updater_together() {
+    let _guard = lock_locale();
+    let mut state = State::in_memory();
+    state.diagnostics_allowed = true;
+    state.store.diagnostics = None;
+    state.telemetry.set_enabled(true);
+
+    assert!(state.set_connection_mode(meshly_store::ConnectionMode::SelfHosted));
+    assert!(!state.net.enabled());
+    assert!(!state.updater.is_enabled());
+    assert!(!state.telemetry.is_enabled());
+    state.check_updates();
+    assert!(!state.updater.has_worker(), "no check may start a worker");
+
+    assert!(state.set_connection_mode(meshly_store::ConnectionMode::Official));
+    assert!(state.net.enabled());
+    assert!(state.updater.is_enabled());
+    assert!(state.telemetry.is_enabled());
 }
 
 // --- Post-review regressions ---------------------------------------------------------------

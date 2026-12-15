@@ -16,6 +16,9 @@ rune = { workspace = true }
 # `uuid` (feature `v4`) is the install id: a random UUID v4, already in the graph through
 # `Cargo.lock`; the `v4` feature adds `getrandom`, which is already present via `rand`/`iroh`.
 uuid = { version = "1", features = ["v4"] }
+# The OS CSPRNG for generated service secrets. Version 0.4 is already in `Cargo.lock` via `uuid`'s
+# `v4` feature, so this adds no second random crate to the graph and supports Windows/macOS/Linux.
+getrandom = "0.4"
 # Diagnostics durations (`store.load` / `store.save`) are reported through this crate's
 # process-wide helpers, so a save on the worker thread needs no handle on the app's `State`.
 meshly-telemetry = { workspace = true }

@@ -1159,36 +1159,23 @@ impl Worker {
     }
 }
 
-/// A best-effort random `shared_secret`: 16 hex characters from the OS CSPRNG, the same shape the
-/// Tauri client generated (8 random bytes).
+/// A random `shared_secret`: 32 lowercase hex characters (16 bytes) from the OS CSPRNG.
+///
+/// The `getrandom` crate reaches the platform's real CSPRNG on Unix and Windows alike (the old
+/// `/dev/urandom`-only helper failed closed on non-Unix and silently fell back to the clock). A
+/// CSPRNG failure is fatal here: handing out a predictable secret would be worse than a panic.
+/// Existing shorter secrets keep working — nothing validates the length on read.
 pub fn generate_secret() -> String {
-    let mut bytes = [0u8; 8];
-    if getrandom(&mut bytes).is_err() {
-        // A CSPRNG failure must not silently hand out a predictable secret: fall back to the
-        // clock plus the address of a stack local, and say so by making the value unique-ish.
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or_default();
-        bytes = seed.to_le_bytes();
-    }
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    generate_secret_with(getrandom::fill)
+        .expect("the OS CSPRNG is unavailable; refusing to generate a predictable shared_secret")
 }
 
-fn getrandom(buffer: &mut [u8]) -> Result<(), ()> {
-    // `std` has no CSPRNG of its own; Rune's `rune::credentials` does not expose one either, so
-    // read the platform's `/dev/urandom` (Unix) or fall back to the caller.
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        let mut file = std::fs::File::open("/dev/urandom").map_err(|_| ())?;
-        file.read_exact(buffer).map_err(|_| ())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = buffer;
-        Err(())
-    }
+fn generate_secret_with(
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 16];
+    fill(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Whether `raw` is a NodeID this client accepts: 64 lowercase hex characters (what
@@ -1909,12 +1896,29 @@ mod tests {
     }
 
     #[test]
-    fn generated_secrets_are_hex_and_differ() {
+    fn generated_secrets_are_32_lowercase_hex_and_differ() {
         let a = generate_secret();
         let b = generate_secret();
-        assert_eq!(a.len(), 16);
-        assert!(a.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(a.len(), 32, "16 random bytes encode to 32 hex characters");
+        assert!(
+            a.bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "generated secrets are lowercase hex"
+        );
         assert_ne!(a, b, "two generated secrets are not the same value");
+        assert!(
+            (0..16).map(|_| generate_secret()).all(|secret| secret.len() == 32),
+            "every call keeps the 32-hex shape"
+        );
+    }
+
+    #[test]
+    fn a_csprng_failure_fails_closed_never_falls_back_to_the_clock() {
+        let result = generate_secret_with(|_| Err(getrandom::Error::UNEXPECTED));
+        assert!(
+            result.is_err(),
+            "a CSPRNG error is returned (and `generate_secret` panics), not replaced by SystemTime"
+        );
     }
 
     #[test]

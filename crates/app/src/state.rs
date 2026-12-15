@@ -692,9 +692,8 @@ impl State {
         // mode are the two movable gates, applied per launch and on every change.
         let diagnostics_allowed =
             !meshly_telemetry::opted_out() && !rune::is_headless() && !cfg!(test);
-        let diagnostics = diagnostics_allowed
-            && store.connection.uses_cloud()
-            && store.diagnostics_enabled();
+        let uses_cloud = store.connection.uses_cloud();
+        let diagnostics = diagnostics_allowed && uses_cloud && store.diagnostics_enabled();
         // The web origin is the user's override (official mode only), else the build's default:
         // both live in `meshly-net`, so no view and no fixture spells a domain. Diagnostics post to
         // the same origin as the rest of the app — a self-hoster's telemetry must not go to the
@@ -737,12 +736,14 @@ impl State {
             .relay_url
             .clone()
             .unwrap_or_default();
-        // Self-hosted mode talks to no official deployment at all, and the net client is the only
-        // thing that could: it is switched off here, before any command, so a launch restores no
-        // cookie and sends no probe.
+        // Self-hosted mode talks to no official deployment at all: every outbound cloud worker
+        // is switched off here, before any command, so a launch restores no cookie, sends no
+        // probe, and opens no update check against GitHub Releases.
         let mut net = Client::new(endpoint);
-        if !store.connection.uses_cloud() {
+        let mut updater = Updater::new(crate::VERSION);
+        if !uses_cloud {
             net.set_enabled(false);
+            updater.set_enabled(false);
         }
         State {
             tab: Tab::Overview,
@@ -790,7 +791,7 @@ impl State {
             logs_offset: [0.0, 0.0],
             logs_size: LOGS_DIALOG_SIZE,
             system: System::new(),
-            updater: Updater::new(crate::VERSION),
+            updater,
             telemetry,
             diagnostics_allowed,
             telemetry_timing: TelemetryTiming::default(),
@@ -896,6 +897,18 @@ impl State {
         }
     }
 
+    /// Applies `connection.uses_cloud()` to every outbound cloud worker in one place.
+    ///
+    /// The launch path, a Preferences mode switch and an adopted self-hosted invite all come
+    /// through here so `net`, telemetry and the updater cannot disagree about whether official
+    /// traffic is allowed.
+    pub fn sync_cloud_gates(&mut self) {
+        let cloud = self.store.connection.uses_cloud();
+        self.net.set_enabled(cloud);
+        self.updater.set_enabled(cloud);
+        self.apply_diagnostics();
+    }
+
     /// The Preferences row "Send crash and error reports". Stored as `Some(false)` only, so a
     /// document that never touched the row and a document that turned it back on are the same.
     ///
@@ -910,6 +923,9 @@ impl State {
 
     /// Starts an interactive update check against GitHub Releases.
     pub fn check_updates(&mut self) {
+        if !self.store.connection.uses_cloud() {
+            return;
+        }
         tracing::info!("checking for updates");
         self.telemetry.usage(usage::UPDATE_CHECK);
         self.updater.check();
@@ -917,6 +933,9 @@ impl State {
 
     /// Downloads, verifies, and installs the available update.
     pub fn install_update(&mut self) {
+        if !self.store.connection.uses_cloud() {
+            return;
+        }
         tracing::info!("installing the available update");
         self.telemetry.usage(usage::UPDATE_INSTALL);
         self.updater.install();
@@ -924,6 +943,9 @@ impl State {
 
     /// Opens the release notes / download page in the system browser.
     pub fn open_update_release(&self) {
+        if !self.store.connection.uses_cloud() {
+            return;
+        }
         let url = self
             .updater
             .available()
@@ -1909,10 +1931,9 @@ impl State {
             .relay_url
             .clone()
             .unwrap_or_default();
-        // Self-hosted means the account service is not used at all, from this instant — and
-        // diagnostics are traffic to the same deployment, so they stop with it.
-        self.net.set_enabled(false);
-        self.apply_diagnostics();
+        // Self-hosted means the account service, diagnostics and the updater are not used at all,
+        // from this instant: every outbound cloud gate follows the connection mode.
+        self.sync_cloud_gates();
         self.reset_entitlement_sync();
         self.session_restored = true;
         adopted
@@ -2981,7 +3002,6 @@ impl State {
         // the cloud rows and the stored cookie. They stay in the keychain only while signed in.
         match mode {
             ConnectionMode::SelfHosted => {
-                self.net.set_enabled(false);
                 self.device_notice = None;
                 self.close_device_editing();
                 self.reset_entitlement_sync();
@@ -2990,21 +3010,22 @@ impl State {
                 self.clear_entitlement();
             }
             ConnectionMode::Official => {
-                self.net.set_enabled(true);
                 self.session_restored = false;
-                // The launch path, again: hand the stored cookie back if there is one, else probe.
-                match self.session_secret().map(str::to_owned) {
-                    Some(cookie) => {
-                        self.session_restored = true;
-                        self.net.restore_cookie(cookie);
-                    }
-                    None => self.net.refresh(),
-                }
             }
         }
-        // Diagnostics are the third thing a mode change moves: a self-hosted install must not
-        // post to the official deployment, whatever the Preferences row says.
-        self.apply_diagnostics();
+        // The whole connection gate moves in one place: net, telemetry and the updater follow
+        // `uses_cloud()`, so a self-hosted install never posts to the official deployment.
+        self.sync_cloud_gates();
+        if mode == ConnectionMode::Official {
+            // The launch path, again: hand the stored cookie back if there is one, else probe.
+            match self.session_secret().map(str::to_owned) {
+                Some(cookie) => {
+                    self.session_restored = true;
+                    self.net.restore_cookie(cookie);
+                }
+                None => self.net.refresh(),
+            }
+        }
         self.worker = WorkerUrlState::Quiet;
         self.touch();
         true
@@ -3131,15 +3152,14 @@ impl State {
         self.forms.connection_node.text.clear();
         self.forms.connection_addrs.text.clear();
         self.forms.connection_relay.text.clear();
-        self.net.set_enabled(true);
         self.telemetry
             .set_base_url(Endpoint::default().normalized().to_owned());
+        // Back to official: net, telemetry and the updater follow the Preferences row again.
+        self.sync_cloud_gates();
         self.net.set_endpoint(Endpoint::default());
         self.reset_entitlement_sync();
         self.worker = WorkerUrlState::Reset;
         self.session_restored = false;
-        // Back to official: diagnostics follow the Preferences row again.
-        self.apply_diagnostics();
         self.touch();
     }
 
@@ -3784,8 +3804,13 @@ pub fn setup(state: &mut State, waker: Waker) {
     // The keychain is read here, on the worker thread — never in `init`, where a prompt would
     // delay the first frame.
     state.io.read_secrets(state.secret_references());
-    // Headless runs (--snap, --tree, --script, cargo test) never hit GitHub on startup.
-    if !rune::is_headless() && !cfg!(test) && state.auto_check_updates() {
+    // Headless runs (--snap, --tree, --script, cargo test) never hit GitHub on startup, and a
+    // self-hosted install never checks the official release feed at all.
+    if !rune::is_headless()
+        && !cfg!(test)
+        && state.store.connection.uses_cloud()
+        && state.auto_check_updates()
+    {
         state.updater.check_silent();
     }
 }

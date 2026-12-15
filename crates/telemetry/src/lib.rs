@@ -162,7 +162,6 @@ struct Link {
     jobs: mpsc::Sender<Command>,
     enabled: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<Event>>>,
-    waker: Arc<Mutex<Option<Waker>>>,
 }
 
 /// The process-wide sink the panic hook and the updater/store workers report through. The first
@@ -203,6 +202,9 @@ pub struct Telemetry {
     /// The ingest origin, shared with the worker so `set_base_url` takes effect on the next flush
     /// without a restart.
     base_url: Arc<Mutex<String>>,
+    /// The frame waker, held on the handle so attaching while disabled stores the waker without
+    /// starting a worker thread.
+    waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl std::fmt::Debug for Telemetry {
@@ -226,6 +228,7 @@ impl Telemetry {
             pending_install: None,
             pending_session: false,
             base_url,
+            waker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -281,6 +284,12 @@ impl Telemetry {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Test seam: whether a worker thread has been linked.
+    #[doc(hidden)]
+    pub fn has_worker(&self) -> bool {
+        self.link.is_some()
     }
 
     /// Turns diagnostics on or off. Off clears the queue and usage accumulator, so nothing
@@ -362,19 +371,28 @@ impl Telemetry {
     }
 
     /// Attaches Rune's frame waker. Safe to call again after a live edit.
+    ///
+    /// A disabled handle stores the waker but starts no thread: an opted-out or self-hosted
+    /// install has no telemetry worker at all until diagnostics are actually enabled and used.
     pub fn attach(&mut self, waker: Waker) {
-        if self.link.is_none() {
-            self.ensure_link();
-        }
-        if let Some(link) = self.link.as_ref()
-            && let Ok(mut slot) = link.waker.lock()
-        {
+        if let Ok(mut slot) = self.waker.lock() {
             *slot = Some(waker);
+        }
+        if self.enabled && self.link.is_none() {
+            self.ensure_link();
         }
     }
 
     fn send(&mut self, command: Command) {
+        // The switch itself must reach a live worker when turning off; everything else is
+        // diagnostics traffic and is dropped before a thread can be created while disabled.
+        if !self.enabled && !matches!(command, Command::SetEnabled(_)) {
+            return;
+        }
         if self.link.is_none() {
+            if !self.enabled {
+                return;
+            }
             self.ensure_link();
         }
         if let Some(link) = self.link.as_ref() {
@@ -383,8 +401,11 @@ impl Telemetry {
     }
 
     fn ensure_link(&mut self) {
+        if self.link.is_some() || !self.enabled {
+            return;
+        }
         let inbox = Arc::new(Mutex::new(Vec::new()));
-        let waker = Arc::new(Mutex::new(None));
+        let waker = Arc::clone(&self.waker);
         let shared = worker::Shared::new(
             self.app.clone(),
             self.options.clone(),
@@ -407,7 +428,6 @@ impl Telemetry {
             jobs,
             enabled,
             inbox,
-            waker,
         });
         if let Ok(mut slot) = SINK.lock() {
             *slot = Some(Arc::downgrade(&link));

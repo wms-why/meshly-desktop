@@ -2,6 +2,7 @@
 //! installation off the UI thread.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,37 +34,55 @@ pub(crate) struct Worker {
     platform_override: Option<String>,
     target_override: Option<InstallTarget>,
     verify_codesign: bool,
+    enabled: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<Event>>>,
     waker: Arc<Mutex<Option<Waker>>>,
     runtime: Option<Runtime>,
-    http: reqwest::Client,
+    /// Built on the worker thread on the first check/install, never on the frame thread.
+    http: Option<reqwest::Client>,
+}
+
+pub(crate) struct WorkerConfig {
+    pub current_version: String,
+    pub feed: FeedConfig,
+    pub platform_override: Option<String>,
+    pub target_override: Option<InstallTarget>,
+    pub verify_codesign: bool,
+    pub enabled: Arc<AtomicBool>,
+    pub inbox: Arc<Mutex<Vec<Event>>>,
+    pub waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl Worker {
-    pub(crate) fn new(
-        current_version: String,
-        feed: FeedConfig,
-        platform_override: Option<String>,
-        target_override: Option<InstallTarget>,
-        verify_codesign: bool,
-        inbox: Arc<Mutex<Vec<Event>>>,
-        waker: Arc<Mutex<Option<Waker>>>,
-    ) -> Worker {
-        let http = build_http_client().expect("a cookieless reqwest client builds");
+    pub(crate) fn new(config: WorkerConfig) -> Worker {
+        let WorkerConfig {
+            current_version,
+            feed,
+            platform_override,
+            target_override,
+            verify_codesign,
+            enabled,
+            inbox,
+            waker,
+        } = config;
         Worker {
             current_version,
             feed,
             platform_override,
             target_override,
             verify_codesign,
+            enabled,
             inbox,
             waker,
             runtime: None,
-            http,
+            http: None,
         }
     }
 
     pub(crate) fn handle(&mut self, command: Command) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
         match command {
             Command::Check { silent } => {
                 let started = Instant::now();
@@ -92,6 +111,13 @@ impl Worker {
         Ok(self.runtime.as_ref().expect("runtime ensured above"))
     }
 
+    fn http(&mut self) -> Result<reqwest::Client, UpdateError> {
+        if self.http.is_none() {
+            self.http = Some(build_http_client()?);
+        }
+        Ok(self.http.as_ref().expect("http ensured above").clone())
+    }
+
     fn check(&mut self, silent: bool) -> bool {
         if !silent {
             self.emit(Event::Phase(UpdatePhase::Checking));
@@ -105,7 +131,16 @@ impl Worker {
             }
         };
 
-        let http = self.http.clone();
+        if !self.enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let http = match self.http() {
+            Ok(http) => http,
+            Err(error) => {
+                self.emit(Event::CheckFailed { error, silent });
+                return false;
+            }
+        };
         let fetched = match self.runtime() {
             Ok(rt) => rt.block_on(async move { fetch_manifest(&http, feed_url).await }),
             Err(error) => Err(error),
@@ -253,7 +288,16 @@ impl Worker {
             total: asset.size,
         }));
 
-        let http = self.http.clone();
+        if !self.enabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        let http = match self.http() {
+            Ok(http) => http,
+            Err(error) => {
+                self.emit(Event::InstallFailed(error));
+                return false;
+            }
+        };
         let url = asset.url.clone();
         let version = info.version.clone();
         let expected_size = asset.size;

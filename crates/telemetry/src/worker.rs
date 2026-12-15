@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::Waker;
@@ -44,7 +44,9 @@ pub(crate) struct Shared {
     base_url: Arc<Mutex<String>>,
     pub enabled: Arc<AtomicBool>,
     pub queue: Mutex<Queue>,
-    pub http: reqwest::Client,
+    /// Built lazily on the worker thread (`Worker::ensure_runtime`), never on the frame thread:
+    /// constructing reqwest's TLS/proxy stack can take hundreds of milliseconds on macOS.
+    http: OnceLock<Result<reqwest::Client, String>>,
     flush_lock: tokio::sync::Mutex<()>,
     inbox: Arc<Mutex<Vec<Event>>>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -60,13 +62,6 @@ impl Shared {
         waker: Arc<Mutex<Option<Waker>>>,
     ) -> Arc<Shared> {
         let now = Instant::now();
-        let http = reqwest::Client::builder()
-            .timeout(options.request_timeout)
-            .user_agent(USER_AGENT)
-            // No `cookie_store`, no `cookies` feature: this client cannot carry the account
-            // session even if one exists in the process.
-            .build()
-            .expect("a cookieless reqwest client builds");
         Arc::new(Shared {
             app,
             options,
@@ -81,7 +76,7 @@ impl Shared {
                 last_flush: now,
                 last_usage: now,
             }),
-            http,
+            http: OnceLock::new(),
             flush_lock: tokio::sync::Mutex::new(()),
             inbox,
             waker,
@@ -232,10 +227,28 @@ async fn flush(shared: Arc<Shared>, wait: bool) {
     };
     let base = shared.ingest_origin();
     let url = format!("{}/api/telemetry", base.trim_end_matches('/'));
+    let client = match shared.http.get() {
+        Some(Ok(client)) => client,
+        Some(Err(error)) => {
+            failed(
+                &shared,
+                &events,
+                format!("telemetry HTTP client unavailable: {error}"),
+            );
+            return;
+        }
+        None => {
+            failed(
+                &shared,
+                &events,
+                "telemetry HTTP client is not initialized".to_owned(),
+            );
+            return;
+        }
+    };
     let response = tokio::time::timeout(
         shared.options.request_timeout,
-        shared
-            .http
+        client
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body)
@@ -303,8 +316,6 @@ impl Worker {
     }
 
     pub(crate) fn handle(&mut self, command: Command) {
-        self.ensure_runtime();
-        let enabled = self.shared.enabled.load(Ordering::Relaxed);
         match command {
             Command::SetEnabled(on) => {
                 self.shared.enabled.store(on, Ordering::Relaxed);
@@ -315,89 +326,118 @@ impl Worker {
                         queue.events.clear();
                         queue.usage.clear();
                     }
-                } else if let Ok(mut queue) = self.shared.queue.lock() {
-                    let now = Instant::now();
-                    queue.last_flush = now;
-                    queue.last_usage = now;
+                } else {
+                    // Enabling builds the runtime/client on this worker thread and resets the
+                    // interval clocks after that slow setup, so the first event is not treated as
+                    // overdue.
+                    self.ensure_runtime();
+                    if let Ok(mut queue) = self.shared.queue.lock() {
+                        let now = Instant::now();
+                        queue.last_flush = now;
+                        queue.last_usage = now;
+                    }
                 }
             }
-            other if !enabled => {
-                // A panic / quit / explicit flush that arrives while diagnostics are off is still
-                // *acknowledged*: the panic hook (or a quit path) must never wait on a worker that
-                // is going to drop the command.
-                if let Command::Panic { ack, .. }
-                | Command::Flush { ack }
-                | Command::Shutdown { ack } = other
-                    && let Some(ack) = ack
-                {
-                    let _ = ack.send(());
-                }
-            }
-            // `at` is always 0: the session event is the process start, by definition.
-            Command::Session => self.shared.push(Record::Session { at: 0 }),
-            Command::Install(id) => {
-                if let Ok(mut slot) = self.shared.install.lock() {
-                    *slot = id;
-                }
-            }
-            Command::Usage(key) => self.shared.add_usage(key),
-            Command::Error { src, code, detail } => {
-                if !code.allows(src) {
+            other => {
+                if !self.shared.enabled.load(Ordering::Relaxed) {
+                    // A panic / quit / explicit flush that arrives while diagnostics are off is
+                    // still *acknowledged*: the panic hook (or a quit path) must never wait on a
+                    // worker that is going to drop the command.
+                    if let Command::Panic { ack, .. }
+                    | Command::Flush { ack }
+                    | Command::Shutdown { ack } = other
+                        && let Some(ack) = ack
+                    {
+                        let _ = ack.send(());
+                    }
                     return;
                 }
-                // `meshly-core` writes names into its error prose ("expose \"photos\": …"), and
-                // a service name is a red line. For the two engine sources the *code* is the whole
-                // signal: no free text travels, scrubbed or not.
-                let detail = match src {
-                    ErrorSrc::EngineControl | ErrorSrc::EngineConsumer => String::new(),
-                    _ => crate::scrub::scrub(&detail),
-                };
-                self.shared.push(Record::Error {
-                    at: self.shared.now_ms(),
-                    src,
-                    code,
-                    n: 1,
-                    detail,
-                });
-                if self.shared.should_flush() {
-                    self.block_flush(false, false, None);
+                self.ensure_runtime();
+                match other {
+                    // Handled above, before this arm; kept exhaustive explicitly.
+                    Command::SetEnabled(_) => {}
+                    // `at` is always 0: the session event is the process start, by definition.
+                    Command::Session => self.shared.push(Record::Session { at: 0 }),
+                    Command::Install(id) => {
+                        if let Ok(mut slot) = self.shared.install.lock() {
+                            *slot = id;
+                        }
+                    }
+                    Command::Usage(key) => self.shared.add_usage(key),
+                    Command::Error { src, code, detail } => {
+                        if !code.allows(src) {
+                            return;
+                        }
+                        // `meshly-core` writes names into its error prose ("expose \"photos\": …"),
+                        // and a service name is a red line. For the two engine sources the *code* is
+                        // the whole signal: no free text travels, scrubbed or not.
+                        let detail = match src {
+                            ErrorSrc::EngineControl | ErrorSrc::EngineConsumer => String::new(),
+                            _ => crate::scrub::scrub(&detail),
+                        };
+                        self.shared.push(Record::Error {
+                            at: self.shared.now_ms(),
+                            src,
+                            code,
+                            n: 1,
+                            detail,
+                        });
+                        if self.shared.should_flush() {
+                            self.spawn_flush();
+                        }
+                    }
+                    Command::Timing { name, ms, ok, via } => {
+                        let via = via.filter(|_| name.allows_via());
+                        self.shared.push(Record::Timing {
+                            at: self.shared.now_ms(),
+                            name,
+                            ms,
+                            ok,
+                            via,
+                        });
+                        if self.shared.should_flush() {
+                            self.spawn_flush();
+                        }
+                    }
+                    Command::Panic {
+                        location,
+                        msg,
+                        thread,
+                        ack,
+                    } => {
+                        // `location` is produced by this crate as `basename:line` — not free text,
+                        // so it is not passed through the scrubber (which would read it as
+                        // `host:port`).
+                        self.shared.push(Record::Panic {
+                            at: self.shared.now_ms(),
+                            location,
+                            msg: crate::scrub::scrub(&msg),
+                            thread,
+                        });
+                        self.block_flush(true, true, ack);
+                    }
+                    Command::Flush { ack } => self.block_flush(true, true, ack),
+                    Command::Shutdown { ack } => {
+                        // On quit the accumulator is flushed even though the 5-minute timer has
+                        // not fired.
+                        self.block_flush(true, true, ack);
+                    }
                 }
-            }
-            Command::Timing { name, ms, ok, via } => {
-                let via = via.filter(|_| name.allows_via());
-                self.shared.push(Record::Timing {
-                    at: self.shared.now_ms(),
-                    name,
-                    ms,
-                    ok,
-                    via,
-                });
-                if self.shared.should_flush() {
-                    self.block_flush(false, false, None);
-                }
-            }
-            Command::Panic {
-                location,
-                msg,
-                thread,
-                ack,
-            } => {
-                // `location` is produced by this crate as `basename:line` — not free text, so it
-                // is not passed through the scrubber (which would read it as `host:port`).
-                self.shared.push(Record::Panic {
-                    at: self.shared.now_ms(),
-                    location,
-                    msg: crate::scrub::scrub(&msg),
-                    thread,
-                });
-                self.block_flush(true, true, ack);
-            }
-            Command::Flush { ack } => self.block_flush(true, true, ack),
-            Command::Shutdown { ack } => {
-                // On quit the accumulator is flushed even though the 5-minute timer has not fired.
-                self.block_flush(true, true, ack);
             }
         }
+    }
+
+    /// Queues a routine batch flush onto the runtime without blocking this command loop. The
+    /// `flush_lock` means a second threshold/ticker tick skips instead of stacking requests, and a
+    /// panic or explicit flush can still run its synchronous path while a routine one is in flight.
+    fn spawn_flush(&mut self) {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        runtime.spawn(async move {
+            flush(shared, false).await;
+        });
     }
 
     fn block_flush(
@@ -431,6 +471,25 @@ impl Worker {
         let Ok(runtime) = Runtime::new() else {
             return;
         };
+        // The HTTP client is built here, on the telemetry worker thread. Doing it in `Shared::new`
+        // ran synchronously inside `Telemetry::attach` on the UI frame thread and also started the
+        // interval clock before TLS/proxy setup finished, so the first event was already overdue
+        // and triggered a synchronous block_flush (splitting batches and starving the inbox).
+        if self.shared.http.get().is_none() {
+            let built = reqwest::Client::builder()
+                .timeout(self.shared.options.request_timeout)
+                .user_agent(USER_AGENT)
+                // No `cookie_store`, no `cookies` feature: this client cannot carry the account
+                // session even if one exists in the process.
+                .build()
+                .map_err(|error| error.to_string());
+            let _ = self.shared.http.set(built);
+        }
+        if let Ok(mut queue) = self.shared.queue.lock() {
+            let now = Instant::now();
+            queue.last_flush = now;
+            queue.last_usage = now;
+        }
         let shared = Arc::clone(&self.shared);
         runtime.spawn(async move {
             let tick = shared

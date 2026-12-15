@@ -452,7 +452,6 @@ impl fmt::Debug for Event {
 struct Link {
     jobs: mpsc::Sender<Command>,
     inbox: Arc<Mutex<Vec<Event>>>,
-    waker: Arc<Mutex<Option<Waker>>>,
 }
 
 impl Link {
@@ -511,6 +510,9 @@ pub struct Client {
     /// done. This is the only event that moves the counter.
     mint_settled: u64,
     link: Option<Link>,
+    /// The handle-side frame waker, kept so `attach` while disabled stores the waker without
+    /// creating a thread; the first link created later shares it.
+    waker: Arc<Mutex<Option<Waker>>>,
     /// Whether this client may talk to the official deployment at all. `false` is self-hosted
     /// mode, where the whole point is that no request is ever sent.
     enabled: bool,
@@ -556,6 +558,7 @@ impl Client {
             session_expired: false,
             mint_settled: 0,
             link: None,
+            waker: Arc::new(Mutex::new(None)),
             enabled: true,
             opener: browser::Opener::default(),
         }
@@ -624,18 +627,27 @@ impl Client {
 
     /// Attaches the waker `AppSpec::setup` hands the app, so a delivered event asks for a frame.
     /// Idempotent: `rune dev` re-runs `setup` after a live edit.
+    ///
+    /// A disabled client stores the waker but starts no worker thread: self-hosted mode is zero
+    /// official traffic *and* zero cloud worker links until the mode is switched back on.
     pub fn attach(&mut self, waker: Waker) {
-        self.ensure_link();
-        if let Some(link) = self.link.as_ref()
-            && let Ok(mut slot) = link.waker.lock()
-        {
+        if let Ok(mut slot) = self.waker.lock() {
             *slot = Some(waker);
+        }
+        if self.enabled && self.link.is_none() {
+            self.ensure_link();
         }
     }
 
     /// Whether official traffic is allowed (self-hosted mode turns it off).
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Test seam: whether a worker thread has been linked.
+    #[doc(hidden)]
+    pub fn has_worker(&self) -> bool {
+        self.link.is_some()
     }
 
     /// Turns every official call off, or back on.
@@ -946,12 +958,12 @@ impl Client {
     }
 
     fn ensure_link(&mut self) {
-        if self.link.is_some() {
+        if self.link.is_some() || !self.enabled {
             return;
         }
         let (jobs, jobs_rx) = mpsc::channel();
         let inbox = Arc::new(Mutex::new(Vec::new()));
-        let waker = Arc::new(Mutex::new(None));
+        let waker = Arc::clone(&self.waker);
         let mut worker = worker::Worker::new(
             self.endpoint.clone(),
             self.opener.clone(),
@@ -963,7 +975,7 @@ impl Client {
             std::ops::ControlFlow::Continue(())
         });
         if served.is_ok() {
-            self.link = Some(Link { jobs, inbox, waker });
+            self.link = Some(Link { jobs, inbox });
         }
     }
 }
@@ -1051,6 +1063,7 @@ mod tests {
         client.mint_token("0".repeat(64));
         client.restore_cookie("better-auth.session_token=stale");
         client.sign_out();
+        client.attach(Arc::new(|| {}));
         assert!(
             client.link.is_none(),
             "a disabled client has no thread, so it has nowhere to send from"
