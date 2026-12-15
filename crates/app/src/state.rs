@@ -53,7 +53,7 @@ use meshly_store::{
     ConnectionMode, ConnectionSettings, DirectConnection, ExposeService, GroupSecretKind,
     MemorySecrets, SecretScope, SecretStore, SelfHostedSettings, ServiceKind, SshServer,
     StaticFolder, Store, StoreEvent, StoreIo, StoredGroup, Theme, generate_secret, is_valid_addr,
-    is_valid_group_name, is_valid_node_id, is_valid_service_name, secret_reference, service_key,
+    is_valid_group_name, is_valid_service_name, normalize_node_id, secret_reference, service_key,
 };
 use meshly_telemetry::kinds::{ErrorCode, ErrorSrc, Timing, Via, usage};
 use meshly_telemetry::{Event as TelemetryEvent, Options as TelemetryOptions, Telemetry};
@@ -1072,16 +1072,15 @@ impl State {
     /// why in `notice` rather than adding a row the engine would reject later.
     pub fn add_direct(&mut self) -> bool {
         let service = trimmed(&self.forms.direct_service);
-        let node = trimmed(&self.forms.direct_node);
         let kind = ServiceKind::from_index(self.forms.direct_kind);
         if !is_valid_service_name(&service) {
             self.set_notice(t!("services.error.service").to_owned());
             return false;
         }
-        if !is_valid_node_id(&node) {
+        let Some(node) = normalize_node_id(&self.forms.direct_node.text) else {
             self.set_notice(t!("services.error.node").to_owned());
             return false;
-        }
+        };
         let bind = {
             let typed = trimmed(&self.forms.direct_bind);
             if typed.is_empty() {
@@ -3071,12 +3070,19 @@ impl State {
                         return false;
                     }
                 };
-                if !node.is_empty() && !is_valid_node_id(&node) {
-                    self.set_notice(t!("services.error.node").to_owned());
-                    self.worker = WorkerUrlState::Quiet;
-                    return false;
-                }
-                if url.is_none() && node.is_empty() {
+                let node = if node.is_empty() {
+                    None
+                } else {
+                    match normalize_node_id(&node) {
+                        Some(node) => Some(node),
+                        None => {
+                            self.set_notice(t!("services.error.node").to_owned());
+                            self.worker = WorkerUrlState::Quiet;
+                            return false;
+                        }
+                    }
+                };
+                if url.is_none() && node.is_none() {
                     self.set_notice(t!("preferences.connection.error.empty").to_owned());
                     self.worker = WorkerUrlState::Quiet;
                     return false;
@@ -3108,7 +3114,7 @@ impl State {
                 };
                 connection.self_hosted = SelfHostedSettings {
                     url,
-                    node_id: (!node.is_empty()).then_some(node),
+                    node_id: node,
                     addrs,
                     relay_url: relay,
                     label: connection.self_hosted.label.clone(),

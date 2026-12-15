@@ -3266,11 +3266,13 @@ dependencies = [
 name = "meshly-store"
 version = "0.1.3"
 dependencies = [
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "meshly-telemetry",
  "rune",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "uuid",
 ]

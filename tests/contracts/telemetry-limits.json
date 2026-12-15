@@ -1,0 +1,7 @@
+{
+  "_doc": "Single source of truth for the /api/telemetry request limits across meshly-web (the ingest route) and meshly-desktop (the telemetry worker). Every repo carries a byte-identical copy at tests/contracts/telemetry-limits.json; scripts/check-umbrella-arch.sh fails when the copies drift. Row mapping, identical on both sides: a session, panic, error or timing event is exactly one row; a usage event is one row per key in its `n` map. The client MUST split a batch so that one request never exceeds max_events_per_request or max_rows_per_request; the server MUST reject (413, never silently truncate) a request that does. platform_rows_per_invocation is the Workers Analytics Engine ceiling (https://developers.cloudflare.com/analytics/analytics-engine/limits/) and is the reason max_rows_per_request leaves headroom: no other code path in the ingest invocation writes data points.",
+  "max_events_per_request": 100,
+  "max_usage_keys_per_event": 30,
+  "max_rows_per_request": 240,
+  "platform_rows_per_invocation": 250
+}

@@ -10,6 +10,9 @@ description = "Local persistence for the meshly desktop app: one JSON document p
 # no new third-party code to the build.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Atomic owner-only writes: a named temp file in the config directory, fsynced before the rename.
+# Version 3 is already in `Cargo.lock` (through `meshly-updater`), so this adds no new crate.
+tempfile = "3"
 # `rune::credentials` (the OS keychain) and `rune::task::serve` / `rune::Waker` (the worker that
 # keeps every file and keychain call off the frame thread).
 rune = { workspace = true }
@@ -19,6 +22,9 @@ uuid = { version = "1", features = ["v4"] }
 # The OS CSPRNG for generated service secrets. Version 0.4 is already in `Cargo.lock` via `uuid`'s
 # `v4` feature, so this adds no second random crate to the graph and supports Windows/macOS/Linux.
 getrandom = "0.4"
+# Verifies NodeIDs are valid Ed25519 public keys, the same rule `meshly-core` applies.
+# Version 3.0.0 is already in `Cargo.lock` (through `meshly-updater`), so this adds no new crate.
+ed25519-dalek = "3.0.0"
 # Diagnostics durations (`store.load` / `store.save`) are reported through this crate's
 # process-wide helpers, so a save on the worker thread needs no handle on the app's `State`.
 meshly-telemetry = { workspace = true }

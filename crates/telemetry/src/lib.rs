@@ -39,7 +39,12 @@
 //! * A free-text field is scrubbed ([`scrub`]) before it is queued, not on the way out.
 //! * Usage keys are compile-time constants ([`kinds::usage`]); anything else is dropped here.
 //! * Telemetry failures are silent: a log-pane [`Event`] at most, never a dialog, never a frame.
-//! * No disk spool, no retry storm: a failed batch is dropped and counted.
+//! * No disk spool, no retry storm: a failed chunk is dropped and counted.
+//! * A queued flush is split into ordered requests within the shared `/api/telemetry` limits
+//!   (`tests/contracts/telemetry-limits.json`): no request exceeds the event cap or the row cap,
+//!   where a `session`, `panic`, `error` or `timing` event is one row and a `usage` event is one
+//!   row per key in its `n` map. An event that alone exceeds a cap is dropped and counted, never
+//!   sent.
 //!
 //! # Wiring
 //!
@@ -52,6 +57,7 @@
 #![forbid(unsafe_code)]
 
 pub mod kinds;
+pub mod limits;
 mod panic_hook;
 pub mod scrub;
 mod wire;
@@ -110,8 +116,8 @@ impl Default for Options {
             flush_interval: Duration::from_secs(30),
             usage_interval: Duration::from_secs(300),
             request_timeout: Duration::from_secs(5),
-            max_events: 100,
-            max_usage_keys: 30,
+            max_events: limits::limits().max_events_per_request,
+            max_usage_keys: limits::limits().max_usage_keys_per_event,
         }
     }
 }
@@ -119,9 +125,9 @@ impl Default for Options {
 /// What the worker tells the app (for the log only — never a dialog).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// A batch landed.
+    /// A request landed.
     Flushed { events: usize },
-    /// A batch was dropped. The message is the transport's own; it has already been scrubbed of
+    /// A request was dropped. The message is the transport's own; it has already been scrubbed of
     /// anything the URL could contain.
     FlushFailed(String),
 }
@@ -254,7 +260,7 @@ impl Telemetry {
     /// Points a *running* worker at another origin: the app calls this when the Preferences
     /// connection changes, so diagnostics follow the same meshly-web the rest of the app talks to
     /// instead of the build's default. The next flush uses it; a custom origin with no
-    /// `/api/telemetry` answers 404 and the batch is dropped, silently.
+    /// `/api/telemetry` answers 404 and the failed chunk is dropped, silently.
     pub fn set_base_url(&mut self, base_url: impl Into<String>) {
         let base_url = base_url.into();
         self.options.base_url = base_url.clone();
@@ -522,8 +528,8 @@ pub fn request_flush() {
     send_global(Command::Flush { ack: None });
 }
 
-/// The panic hook calls this: queue the panic and wait up to two seconds for the batch to land,
-/// because a panicking process may exit before an asynchronous flush would ever run.
+/// The panic hook calls this: queue the panic and wait up to two seconds for the queued batches to
+/// land, because a panicking process may exit before an asynchronous flush would ever run.
 pub(crate) fn record_panic(msg: &str, location: &str, thread: &'static str) {
     // Only wait when there is a live worker that will actually send something. A headless run,
     // `cargo test`, an opted-out install, or a panic before `setup` has no link (or has one that

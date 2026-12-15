@@ -4,10 +4,14 @@
 //! Batching rules:
 //!
 //! * flush when 20 events are queued or every 30 s, whichever comes first;
-//! * one request in flight — a periodic flush that finds the lock taken simply leaves the queue
-//!   for the next one, while a panic's synchronous flush waits for it;
-//! * 5 s timeout; a failed batch is dropped (no disk spool, no retry storm) and counted once as a
-//!   `telemetry/flush_failed` error;
+//! * one flush in flight — a periodic flush that finds the lock taken simply leaves the queue for
+//!   the next one, while a panic's synchronous flush waits for it;
+//! * a flush splits the queue into ordered requests that each respect the shared
+//!   `tests/contracts/telemetry-limits.json` event and row caps (row mapping: a non-usage event is
+//!   one row, a usage event is one row per key in its `n` map); an event that alone exceeds a cap
+//!   is dropped and counted;
+//! * 5 s timeout per request; a failed chunk is dropped (no disk spool, no retry storm) and counted
+//!   once as a `telemetry/flush_failed` error, and the remaining chunks still go out;
 //! * the usage accumulator is flushed as one event every 5 minutes, on quit, and from the panic
 //!   hook, then reset.
 
@@ -171,8 +175,44 @@ impl Shared {
     }
 }
 
-/// Queues one batch. `wait` is the synchronous (panic / shutdown) path: it waits for an in-flight
-/// request, while the periodic path skips this tick instead of stacking requests.
+/// Splits the queued events into ordered request chunks, each within the event and row caps.
+/// Returns `(chunks, oversized)`; an event that alone exceeds a cap is not put in any chunk so the
+/// caller can drop and count it.
+fn chunk_events(
+    events: Vec<Record>,
+    limits: &crate::limits::Limits,
+) -> (Vec<Vec<Record>>, Vec<Record>) {
+    let mut chunks: Vec<Vec<Record>> = Vec::new();
+    let mut chunk: Vec<Record> = Vec::new();
+    let mut chunk_rows = 0usize;
+    let mut oversized: Vec<Record> = Vec::new();
+    for record in events {
+        let rows = crate::limits::event_rows(&record);
+        if rows > limits.max_rows_per_request || limits.max_events_per_request == 0 {
+            oversized.push(record);
+            continue;
+        }
+        let next_events = chunk.len() + 1;
+        let next_rows = chunk_rows + rows;
+        if !chunk.is_empty()
+            && (next_events > limits.max_events_per_request
+                || next_rows > limits.max_rows_per_request)
+        {
+            chunks.push(std::mem::take(&mut chunk));
+            chunk_rows = 0;
+        }
+        chunk.push(record);
+        chunk_rows += rows;
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    (chunks, oversized)
+}
+
+/// Flushes the queue as one or more bounded requests. `wait` is the synchronous (panic / shutdown)
+/// path: it waits for an in-flight flush, while the periodic path skips this tick instead of
+/// stacking flushes.
 async fn flush(shared: Arc<Shared>, wait: bool) {
     let _guard = if wait {
         match shared.flush_lock.try_lock() {
@@ -203,75 +243,96 @@ async fn flush(shared: Arc<Shared>, wait: bool) {
     if events.is_empty() {
         return;
     }
-    let count = events.len();
+    let limits = crate::limits::limits();
+    let (chunks, oversized) = chunk_events(events, limits);
+    for record in oversized {
+        let rows = crate::limits::event_rows(&record);
+        failed(
+            &shared,
+            std::slice::from_ref(&record),
+            format!(
+                "telemetry event of {rows} row(s) exceeds the per-request cap of {}",
+                limits.max_rows_per_request
+            ),
+        );
+    }
+    if chunks.is_empty() {
+        return;
+    }
     let install = shared.install.lock().ok().and_then(|slot| slot.clone());
-    let envelope = Envelope {
-        schema: SCHEMA,
-        install: install.as_deref(),
-        session: &shared.session,
-        app: AppBlock {
-            version: &shared.app.version,
-            os: &shared.app.os,
-            arch: &shared.app.arch,
-        },
-        events: events.iter().map(Payload::from).collect(),
-    };
-    let body = match serde_json::to_vec(&envelope) {
-        Ok(body) => body,
-        Err(error) => {
-            shared.emit(Event::FlushFailed(format!(
-                "could not encode a telemetry batch: {error}"
-            )));
-            return;
-        }
-    };
     let base = shared.ingest_origin();
     let url = format!("{}/api/telemetry", base.trim_end_matches('/'));
     let client = match shared.http.get() {
         Some(Ok(client)) => client,
         Some(Err(error)) => {
+            let dropped: Vec<Record> = chunks.into_iter().flatten().collect();
             failed(
                 &shared,
-                &events,
+                &dropped,
                 format!("telemetry HTTP client unavailable: {error}"),
             );
             return;
         }
         None => {
+            let dropped: Vec<Record> = chunks.into_iter().flatten().collect();
             failed(
                 &shared,
-                &events,
+                &dropped,
                 "telemetry HTTP client is not initialized".to_owned(),
             );
             return;
         }
     };
-    let response = tokio::time::timeout(
-        shared.options.request_timeout,
-        client
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send(),
-    )
-    .await;
-
-    match response {
-        Ok(Ok(response)) if response.status().is_success() => {
-            shared.emit(Event::Flushed { events: count });
+    for chunk in chunks {
+        let count = chunk.len();
+        let envelope = Envelope {
+            schema: SCHEMA,
+            install: install.as_deref(),
+            session: &shared.session,
+            app: AppBlock {
+                version: &shared.app.version,
+                os: &shared.app.os,
+                arch: &shared.app.arch,
+            },
+            events: chunk.iter().map(Payload::from).collect(),
+        };
+        let body = match serde_json::to_vec(&envelope) {
+            Ok(body) => body,
+            Err(error) => {
+                failed(
+                    &shared,
+                    &chunk,
+                    format!("could not encode a telemetry batch: {error}"),
+                );
+                continue;
+            }
+        };
+        let response = tokio::time::timeout(
+            shared.options.request_timeout,
+            client
+                .post(&url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send(),
+        )
+        .await;
+        match response {
+            Ok(Ok(response)) if response.status().is_success() => {
+                shared.emit(Event::Flushed { events: count });
+            }
+            Ok(Ok(response)) => failed(
+                &shared,
+                &chunk,
+                format!("ingest answered HTTP {}", response.status().as_u16()),
+            ),
+            Ok(Err(error)) => failed(&shared, &chunk, error.to_string()),
+            Err(_) => failed(&shared, &chunk, "request timed out".to_owned()),
         }
-        Ok(Ok(response)) => failed(
-            &shared,
-            &events,
-            format!("ingest answered HTTP {}", response.status().as_u16()),
-        ),
-        Ok(Err(error)) => failed(&shared, &events, error.to_string()),
-        Err(_) => failed(&shared, &events, "request timed out".to_owned()),
     }
 }
 
-/// Drops a failed batch and counts one `telemetry/flush_failed`. The batch is *not* requeued: a
-/// telemetry endpoint that is down must not turn into a retry storm. A batch that was nothing but
+/// Drops a failed chunk and counts one `telemetry/flush_failed`. The chunk is *not* requeued: a
+/// telemetry endpoint that is down must not turn into a retry storm. A chunk that was nothing but
 /// a `flush_failed` error is not re-counted, so a permanently broken endpoint cannot feed itself.
 fn failed(shared: &Shared, dropped: &[Record], reason: String) {
     let only_flush_failure = dropped.iter().all(|record| {
@@ -579,5 +640,312 @@ mod tests {
                 .recv_timeout(Duration::from_millis(500))
                 .expect("the ack arrives");
         }
+    }
+
+    use crate::kinds::Timing;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicU16;
+
+    struct FakeIngest {
+        base_url: String,
+        requests: Arc<Mutex<Vec<serde_json::Value>>>,
+        status: Arc<AtomicU16>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl FakeIngest {
+        fn start() -> FakeIngest {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let status = Arc::new(AtomicU16::new(204));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_requests = Arc::clone(&requests);
+            let thread_status = Arc::clone(&status);
+            let thread_stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let requests = Arc::clone(&thread_requests);
+                            let status = thread_status.load(Ordering::Relaxed);
+                            std::thread::spawn(move || {
+                                let mut buffer = Vec::new();
+                                let mut chunk = [0u8; 4096];
+                                let mut head_end = None;
+                                let mut content_len = 0usize;
+                                loop {
+                                    let read = match stream.read(&mut chunk) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(read) => read,
+                                    };
+                                    buffer.extend_from_slice(&chunk[..read]);
+                                    if head_end.is_none()
+                                        && let Some(pos) = buffer
+                                            .windows(4)
+                                            .position(|window| window == b"\r\n\r\n")
+                                    {
+                                        head_end = Some(pos + 4);
+                                        let head = String::from_utf8_lossy(&buffer[..pos]);
+                                        for line in head.lines() {
+                                            if let Some((name, value)) = line.split_once(':')
+                                                && name.eq_ignore_ascii_case("content-length")
+                                            {
+                                                content_len = value.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                    if let Some(end) = head_end
+                                        && buffer.len() >= end + content_len
+                                    {
+                                        break;
+                                    }
+                                }
+                                if let Some(end) = head_end
+                                    && buffer.len() >= end + content_len
+                                    && let Ok(body) = serde_json::from_slice::<serde_json::Value>(
+                                        &buffer[end..end + content_len],
+                                    )
+                                {
+                                    requests.lock().unwrap().push(body);
+                                }
+                                let reason = if status == 204 {
+                                    "No Content"
+                                } else {
+                                    "Server Error"
+                                };
+                                let response = format!(
+                                    "HTTP/1.1 {status} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(response.as_bytes());
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            FakeIngest {
+                base_url: format!("http://{addr}"),
+                requests,
+                status,
+                stop,
+            }
+        }
+
+        fn set_status(&self, status: u16) {
+            self.status.store(status, Ordering::Relaxed);
+        }
+
+        fn bodies(&self) -> Vec<serde_json::Value> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakeIngest {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn shared_for(server: &FakeIngest, options: Options) -> Arc<Shared> {
+        let shared = Shared::new(
+            crate::wire::AppInfo {
+                version: "0.1.0".to_owned(),
+                os: "macos".to_owned(),
+                arch: "aarch64".to_owned(),
+            },
+            options,
+            Arc::new(Mutex::new(server.base_url.clone())),
+            true,
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(None)),
+        );
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+        let _ = shared.http.set(Ok(client));
+        shared
+    }
+
+    fn full_queue(limits: &crate::limits::Limits) -> Vec<Record> {
+        let max_events = limits.max_events_per_request;
+        let max_rows = limits.max_rows_per_request;
+        let keys = limits.max_usage_keys_per_event;
+        let spread = keys.saturating_sub(1);
+        let extra_needed = if max_rows > max_events && spread > 0 {
+            (max_rows - max_events).div_ceil(spread)
+        } else {
+            0
+        };
+        let usage_events = extra_needed.max(2).min(max_events);
+        let usage_template: BTreeMap<&'static str, u64> = (0..keys)
+            .map(|key| {
+                let key: &'static str = Box::leak(format!("test.usage.key.{key}").into_boxed_str());
+                (key, 1)
+            })
+            .collect();
+        let mut usage_at = vec![false; max_events];
+        for usage in 0..usage_events {
+            usage_at[(usage * max_events) / usage_events] = true;
+        }
+        let mut events = Vec::with_capacity(max_events);
+        for (index, is_usage) in usage_at.into_iter().enumerate() {
+            let at = index as u64;
+            if is_usage {
+                events.push(Record::Usage {
+                    at,
+                    counts: usage_template.clone(),
+                });
+            } else if index == 1 {
+                events.push(Record::Session { at });
+            } else {
+                events.push(Record::Timing {
+                    at,
+                    name: Timing::StoreLoad,
+                    ms: at,
+                    ok: true,
+                    via: None,
+                });
+            }
+        }
+        events
+    }
+
+    fn json_rows(body: &serde_json::Value) -> usize {
+        body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| {
+                if event["t"] == "usage" {
+                    event["n"].as_object().unwrap().len()
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_full_queue_with_usage_events_becomes_several_bounded_requests_in_order() {
+        let server = FakeIngest::start();
+        let shared = shared_for(&server, Options::default());
+        let limits = crate::limits::limits();
+        let events = full_queue(limits);
+        {
+            let mut queue = shared.queue.lock().unwrap();
+            queue.events = events.clone();
+        }
+        let runtime = Runtime::new().expect("runtime");
+        runtime.block_on(flush(Arc::clone(&shared), true));
+
+        let bodies = server.bodies();
+        assert!(bodies.len() > 1, "the queue did not fit one request");
+        let mut sent = Vec::new();
+        for body in &bodies {
+            let batch = body["events"].as_array().unwrap();
+            assert!(
+                batch.len() <= limits.max_events_per_request,
+                "a request exceeded the event cap: {}",
+                batch.len()
+            );
+            assert!(
+                json_rows(body) <= limits.max_rows_per_request,
+                "a request exceeded the row cap: {}",
+                json_rows(body)
+            );
+            sent.extend(batch.iter().cloned());
+        }
+        let expected: Vec<serde_json::Value> = events
+            .iter()
+            .map(|record| serde_json::to_value(Payload::from(record)).unwrap())
+            .collect();
+        assert_eq!(sent, expected, "events were dropped or reordered");
+    }
+
+    #[test]
+    fn an_event_that_alone_exceeds_the_row_cap_is_dropped_and_counted() {
+        let server = FakeIngest::start();
+        let shared = shared_for(&server, Options::default());
+        let limits = crate::limits::limits();
+        let counts: BTreeMap<&'static str, u64> = (0..=limits.max_rows_per_request)
+            .map(|key| {
+                let key: &'static str =
+                    Box::leak(format!("test.oversized.key.{key}").into_boxed_str());
+                (key, 1)
+            })
+            .collect();
+        let oversized = Record::Usage { at: 0, counts };
+        let normal = Record::Timing {
+            at: 1,
+            name: Timing::StoreLoad,
+            ms: 1,
+            ok: true,
+            via: None,
+        };
+        {
+            let mut queue = shared.queue.lock().unwrap();
+            queue.events = vec![oversized, normal];
+        }
+        let runtime = Runtime::new().expect("runtime");
+        runtime.block_on(flush(Arc::clone(&shared), true));
+
+        let bodies = server.bodies();
+        assert_eq!(bodies.len(), 1, "only the fitting event is sent");
+        let sent = bodies[0]["events"].as_array().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["t"], "timing");
+        let queue = shared.queue.lock().unwrap();
+        assert!(
+            queue.events.iter().any(|record| matches!(
+                record,
+                Record::Error {
+                    src: ErrorSrc::Telemetry,
+                    code: ErrorCode::FlushFailed,
+                    ..
+                }
+            )),
+            "the dropped event was not counted"
+        );
+    }
+
+    #[test]
+    fn a_failed_chunk_does_not_abort_the_remaining_chunks() {
+        let server = FakeIngest::start();
+        server.set_status(500);
+        let shared = shared_for(&server, Options::default());
+        let limits = crate::limits::limits();
+        let events = full_queue(limits);
+        {
+            let mut queue = shared.queue.lock().unwrap();
+            queue.events = events;
+        }
+        let runtime = Runtime::new().expect("runtime");
+        runtime.block_on(flush(Arc::clone(&shared), true));
+
+        let bodies = server.bodies();
+        assert!(bodies.len() > 1, "the flush stopped at the first failure");
+        let queue = shared.queue.lock().unwrap();
+        let failures = queue.events.iter().find_map(|record| match record {
+            Record::Error {
+                src: ErrorSrc::Telemetry,
+                code: ErrorCode::FlushFailed,
+                n,
+                ..
+            } => Some(*n),
+            _ => None,
+        });
+        assert_eq!(
+            failures,
+            Some(bodies.len() as u64),
+            "each failure is counted"
+        );
     }
 }

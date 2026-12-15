@@ -5793,16 +5793,19 @@ fn isolated_state(tag: &str) -> (State, PathBuf) {
     (state, path)
 }
 
-/// The document once the store worker has written it. `persist` is a job on that thread, so a test
-/// that has only edited state has to give the write a moment.
-fn wait_document(path: &Path) -> Store {
+/// The document once the store worker has written it in the state `ready` asks for. `persist` is
+/// a job on that thread, so a test that has only edited state has to give the write a moment; each
+/// edit is its own job, so the first file to appear may still be an earlier snapshot.
+fn wait_document(path: &Path, ready: impl Fn(&Store) -> bool) -> Store {
     let start = Instant::now();
     loop {
         // `Store::load_from` treats a missing file as a fresh install, which is right for a launch
         // and useless here: a test that asserts on the document has to wait for one to exist.
         if path.exists() {
             let (store, _) = Store::load_from(path).expect("the document is valid JSON");
-            return store;
+            if ready(&store) {
+                return store;
+            }
         }
         assert!(
             start.elapsed() < Duration::from_secs(10),
@@ -5839,7 +5842,9 @@ fn adding_a_published_row_persists_it_without_apply() {
     assert!(s.add_ssh(), "{:?}", s.notice);
 
     // No `apply()`, no engine start: the document alone has to carry all three rows.
-    let saved = wait_document(&path);
+    let saved = wait_document(&path, |saved| {
+        saved.expose.len() == 1 && saved.statics.len() == 1 && saved.ssh.len() == 1
+    });
     assert_eq!(saved.expose.len(), 1, "the local TCP row was written");
     assert_eq!(saved.expose[0].name, "web");
     assert_eq!(saved.statics.len(), 1, "the static folder was written");
@@ -6148,7 +6153,9 @@ fn the_ssh_switch_is_persisted() {
     s.forms.ssh_addr.text = "127.0.0.1:22".to_owned();
     assert!(s.add_ssh(), "{:?}", s.notice);
     s.toggle_ssh(0);
-    let saved = wait_document(&path);
+    let saved = wait_document(&path, |saved| {
+        saved.ssh.len() == 1 && !saved.ssh[0].enabled
+    });
     assert_eq!(saved.ssh.len(), 1);
     assert!(
         !saved.ssh[0].enabled,
@@ -6453,5 +6460,42 @@ fn links_hosts_and_login_hints_are_validated_not_passed_through() {
     assert_eq!(
         consumer_open_url(ServiceKind::Tcp, "[::1]:0", Some(8080)).as_deref(),
         Some("http://[::1]:8080")
+    );
+}
+
+/// The document always stores NodeIDs in their canonical 64-lowercase-hex form, whichever
+/// accepted spelling the user typed (uppercase hex with spaces, or 52-char unpadded base32).
+#[test]
+fn user_entered_node_ids_are_stored_in_canonical_lowercase_hex() {
+    let _guard = lock_locale();
+    let lower = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    let base32 = "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPQ";
+    let mut state = State::in_memory();
+
+    // A direct row from a 52-char base32 input with surrounding whitespace.
+    state.forms.direct_service.text = "web".to_owned();
+    state.forms.direct_node.text = format!("  {base32}  ");
+    state.forms.direct_bind.text = "127.0.0.1:0".to_owned();
+    assert!(state.add_direct(), "{:?}", state.notice);
+    assert_eq!(state.store.direct.len(), 1);
+    assert_eq!(state.store.direct[0].target_node_id, lower);
+    assert_eq!(
+        state.store.direct[0].id,
+        meshly_store::DirectConnection::make_id(lower, "web")
+    );
+
+    // A malformed NodeID (56-char z-base32) is still refused.
+    state.forms.direct_service.text = "ssh".to_owned();
+    state.forms.direct_node.text = "a".repeat(56);
+    assert!(!state.add_direct());
+
+    // The self-hosted control plane normalizes uppercase hex too.
+    state.store.connection.mode = meshly_store::ConnectionMode::SelfHosted;
+    state.forms.connection_url.text.clear();
+    state.forms.connection_node.text = format!("  {}  ", lower.to_ascii_uppercase());
+    assert!(state.save_connection(), "{:?}", state.notice);
+    assert_eq!(
+        state.store.connection.self_hosted.node_id.as_deref(),
+        Some(lower)
     );
 }

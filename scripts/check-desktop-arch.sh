@@ -7,8 +7,10 @@
 #   D2  official domains live only in their single source of truth (not code/tests)
 #   D3  secret generation never falls back to SystemTime in crates/store
 #   D4  no local meshly-core path patch in the root Cargo.toml
+#   D5  NodeID normaliser and reserved service names exist once; contract fixtures present
+#   D6  telemetry limits fixture present and telemetry caps come from it, not hard-coded
 #
-# All four are hard gates: any hit exits non-zero.
+# All six are hard gates: any hit exits non-zero.
 #
 # Works on macOS (BSD userland, Python 3.9+) and Ubuntu. Uses python3 only for
 # parsing (no `tomllib`, which needs Python 3.11+); no third-party packages.
@@ -20,7 +22,7 @@
 set -euo pipefail
 
 usage() {
-    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 for arg in "$@"; do
@@ -47,6 +49,7 @@ fi
 
 if python3 - <<'PY'
 from pathlib import Path
+import json
 import re
 import sys
 
@@ -606,10 +609,177 @@ def gate_d4():
         print("ok: D4 root Cargo.toml carries no local meshly-core patch")
 
 
+# --- D5: NodeID / service-name contracts and single definitions ------------
+
+def gate_d5():
+    problems = []
+    canonical = "crates/store/src/lib.rs"
+    patterns = {
+        "NodeID normaliser": re.compile(r"\bfn\s+normalize_node_id\b"),
+        "reserved service-name list": re.compile(
+            r"\b(?:const|static)\s+[A-Za-z0-9_]*RESERVED[A-Za-z0-9_]*\b"
+        ),
+    }
+    definitions = {label: [] for label in patterns}
+    for path in sorted((ROOT / "crates").rglob("*.rs")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        text = mask_cfg_test_blocks(strip_rust_comments(text))
+        for label, pattern in patterns.items():
+            for match in pattern.finditer(text):
+                lineno = text.count("\n", 0, match.start()) + 1
+                definitions[label].append("%s:%d" % (rel, lineno))
+    for label, hits in definitions.items():
+        outside = [hit for hit in hits if not hit.startswith(canonical + ":")]
+        if len(hits) != 1 or outside:
+            problems.append(
+                "%s must be defined exactly once in %s; found: %s"
+                % (label, canonical, ", ".join(hits) if hits else "none")
+            )
+
+    for rel in (
+        "tests/contracts/node-ids.json",
+        "tests/contracts/service-names.json",
+    ):
+        fixture = ROOT / rel
+        if not fixture.is_file():
+            problems.append("%s is missing" % rel)
+            continue
+        try:
+            content = fixture.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as error:
+            problems.append("%s cannot be read: %s" % (rel, error))
+            continue
+        if not content.strip():
+            problems.append("%s is empty" % rel)
+
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        fail(
+            "FAIL: D5 NodeID / service-name contract is not single-sourced — keep the "
+            "normaliser and reserved list in crates/store/src/lib.rs and the contract "
+            "fixtures under tests/contracts"
+        )
+    else:
+        print(
+            "ok: D5 NodeID / service-name definitions are single-sourced and "
+            "contract fixtures are present"
+        )
+
+
+# --- D6: telemetry request limits come from the shared contract fixture ----
+
+def gate_d6():
+    problems = []
+    fixture_rel = "tests/contracts/telemetry-limits.json"
+    fixture_path = ROOT / fixture_rel
+    caps = None
+    if not fixture_path.is_file():
+        problems.append("%s is missing" % fixture_rel)
+    else:
+        try:
+            content = fixture_path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as error:
+            problems.append("%s cannot be read: %s" % (fixture_rel, error))
+        else:
+            if not content.strip():
+                problems.append("%s is empty" % fixture_rel)
+            else:
+                try:
+                    data = json.loads(content)
+                except ValueError as error:
+                    problems.append("%s is not valid JSON: %s" % (fixture_rel, error))
+                else:
+                    caps = {}
+                    for key in (
+                        "max_events_per_request",
+                        "max_usage_keys_per_event",
+                        "max_rows_per_request",
+                    ):
+                        value = data.get(key)
+                        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                            problems.append(
+                                "%s: %s must be a positive integer" % (fixture_rel, key)
+                            )
+                        else:
+                            caps[key] = value
+
+    telemetry_root = ROOT / "crates" / "telemetry"
+    if not telemetry_root.is_dir():
+        problems.append("crates/telemetry is missing")
+    else:
+        source_files = sorted(telemetry_root.rglob("*.rs"))
+        loads_fixture = False
+        for path in source_files:
+            try:
+                raw = path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            if re.search(
+                r'include_str!\s*\(\s*"[^"]*tests/contracts/telemetry-limits\.json"',
+                raw,
+            ):
+                loads_fixture = True
+        if not loads_fixture:
+            problems.append(
+                "crates/telemetry does not load tests/contracts/telemetry-limits.json "
+                "with include_str!"
+            )
+
+        if caps:
+            for path in source_files:
+                rel = path.relative_to(ROOT).as_posix()
+                try:
+                    raw = path.read_text(encoding="utf-8")
+                except (UnicodeDecodeError, OSError):
+                    continue
+                text = mask_rust_literals(strip_rust_comments(raw))
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    lower = line.lower()
+                    for key, value in caps.items():
+                        number = re.compile(
+                            r"(?<![0-9A-Za-z_])%d(?:[ui](?:8|16|32|64|size))?(?![0-9A-Za-z_])"
+                            % value,
+                            re.IGNORECASE,
+                        )
+                        if not number.search(line):
+                            continue
+                        cap_context = re.search(
+                            r"(max|limit|cap|chunk|row|event|usage|key)", lower
+                        )
+                        if cap_context:
+                            problems.append(
+                                "%s:%d: hard-coded %s value (%s) — read it from %s"
+                                % (rel, lineno, key, value, fixture_rel)
+                            )
+
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        fail(
+            "FAIL: D6 telemetry limits must come from %s — keep the fixture present, "
+            "load it with include_str!, and never duplicate the caps as literals"
+            % fixture_rel
+        )
+    else:
+        print(
+            "ok: D6 telemetry limits come from %s and carry no hard-coded duplicate"
+            % fixture_rel
+        )
+
+
 gate_d1()
 gate_d2()
 gate_d3()
 gate_d4()
+gate_d5()
+gate_d6()
 
 sys.exit(1 if failures else 0)
 PY

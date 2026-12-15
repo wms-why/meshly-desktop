@@ -50,14 +50,20 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
+use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 
 use rune::Waker;
+
+#[cfg(test)]
+static PARENT_DIR_SYNCS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The document's keys, spelled as the Tauri client spelled them.
 pub mod keys {
@@ -689,8 +695,9 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Reads `path`. A missing file is an empty document; a corrupt one is renamed to
-    /// `settings.json.corrupt` so the next write starts clean instead of failing forever.
+    /// Reads `path`. A missing file is an empty document; a corrupt one is moved to the first
+    /// free name among `settings.json.corrupt`, `settings.json.corrupt.1`, ... so earlier evidence
+    /// is never overwritten and the next write starts clean instead of failing forever.
     ///
     /// Returns the document plus any plaintext secrets a Tauri-era file still carried, for the
     /// caller to move into the keychain. Blocking.
@@ -705,23 +712,47 @@ impl Store {
         let raw: serde_json::Value = match serde_json::from_str(&text) {
             Ok(raw) => raw,
             Err(error) => {
-                let corrupt = path.with_extension("json.corrupt");
-                let _ = std::fs::rename(path, &corrupt);
+                let moved = match Self::quarantine_corrupt(path) {
+                    Some(corrupt) => format!("moved to {}", corrupt.display()),
+                    None => "could not be moved aside".to_owned(),
+                };
                 return Err(StoreError(format!(
-                    "{} is not valid JSON ({error}); moved to {}",
-                    path.display(),
-                    corrupt.display()
+                    "{} is not valid JSON ({error}); {moved}",
+                    path.display()
                 )));
             }
         };
         // Whether the document already speaks the unified model decides whether the two
         // pre-`connection` keys are still authoritative. Checked on the raw value: a `Store`
         // parsed from a fresh default has an empty `connection` too, and migrating it then would
-        // be a no-op that hides the difference.
-        let has_connection = raw.get(keys::CONNECTION).is_some();
+        // be a no-op that hides the difference. An explicit `"connection": null` is not a
+        // unified-model document: it is a missing block and must not discard a legacy pin.
+        let mut raw = raw;
+        let connection_is_null = raw
+            .get(keys::CONNECTION)
+            .is_some_and(serde_json::Value::is_null);
+        let has_connection = raw
+            .get(keys::CONNECTION)
+            .is_some_and(|value| !value.is_null());
+        if connection_is_null
+            && let Some(object) = raw.as_object_mut()
+        {
+            object.remove(keys::CONNECTION);
+        }
         let legacy = legacy_secrets(&raw);
-        let mut store: Store = serde_json::from_value(raw)
-            .map_err(|error| StoreError(format!("{}: {error}", path.display())))?;
+        let mut store: Store = match serde_json::from_value(raw) {
+            Ok(store) => store,
+            Err(error) => {
+                let moved = match Self::quarantine_corrupt(path) {
+                    Some(corrupt) => format!("moved to {}", corrupt.display()),
+                    None => "could not be moved aside".to_owned(),
+                };
+                return Err(StoreError(format!(
+                    "{} has an invalid schema ({error}); {moved}",
+                    path.display()
+                )));
+            }
+        };
         if has_connection {
             // The unified model is authoritative. A leftover legacy key would otherwise be
             // re-written on every save and come back to life in a later migration.
@@ -736,19 +767,95 @@ impl Store {
         Ok((store, legacy))
     }
 
-    /// Writes `path` atomically (temp file + rename), creating the directory. Blocking.
+    /// Writes `path` atomically and durably (a named temp file in the same directory, owner-only
+    /// permissions set before any bytes are written, `fsync`, then rename), creating the
+    /// directory. Blocking.
     pub fn save_to(&self, path: &Path) -> Result<(), StoreError> {
         let text = serde_json::to_string_pretty(self)
             .map_err(|error| StoreError(format!("serialise settings: {error}")))?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| StoreError(format!("create {}: {error}", parent.display())))?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|error| StoreError(format!("create {}: {error}", parent.display())))?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|error| StoreError(format!("create temp in {}: {error}", parent.display())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| StoreError(format!("chmod temp: {error}")))?;
         }
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, text.as_bytes())
-            .map_err(|error| StoreError(format!("write {}: {error}", temp.display())))?;
-        std::fs::rename(&temp, path)
+        temp.write_all(text.as_bytes())
+            .map_err(|error| StoreError(format!("write {}: {error}", temp.path().display())))?;
+        temp.as_file()
+            .sync_all()
+            .map_err(|error| StoreError(format!("sync {}: {error}", temp.path().display())))?;
+        let persisted = temp
+            .persist(path)
             .map_err(|error| StoreError(format!("rename {}: {error}", path.display())))?;
+        drop(persisted);
+        Self::sync_parent_dir(parent)?;
+        Ok(())
+    }
+
+    /// Moves a malformed document to the first free quarantine name. Uses a hard link (which
+    /// fails instead of overwriting an existing file) and then removes the original; filesystems
+    /// without hard links fall back to a rename into a free name.
+    fn quarantine_corrupt(path: &Path) -> Option<PathBuf> {
+        let base = path.with_extension("json.corrupt");
+        let mut candidate = base.clone();
+        let mut index = 0u64;
+        loop {
+            match std::fs::hard_link(path, &candidate) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(path);
+                    return Some(candidate);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => {
+                    if !candidate.exists() {
+                        match std::fs::rename(path, &candidate) {
+                            Ok(()) => return Some(candidate),
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(_) => return None,
+                        }
+                    }
+                }
+            }
+            index += 1;
+            if index > 10_000 {
+                return None;
+            }
+            let mut name = base.as_os_str().to_os_string();
+            name.push(format!(".{index}"));
+            candidate = PathBuf::from(name);
+        }
+    }
+
+    /// Fsyncs the directory that holds the renamed file, so the rename itself survives power loss.
+    /// Platforms that reject directory fsync (EINVAL/ENOTSUP) are ignored.
+    fn sync_parent_dir(parent: &Path) -> Result<(), StoreError> {
+        #[cfg(test)]
+        PARENT_DIR_SYNCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(unix)]
+        {
+            use std::io::ErrorKind;
+            let dir = std::fs::File::open(parent).map_err(|error| {
+                StoreError(format!("open {} for fsync: {error}", parent.display()))
+            })?;
+            match dir.sync_all() {
+                Ok(()) => {}
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
+                        || matches!(error.raw_os_error(), Some(22) | Some(45) | Some(95)) => {}
+                Err(error) => {
+                    return Err(StoreError(format!("sync {}: {error}", parent.display())));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = parent;
         Ok(())
     }
 
@@ -1178,18 +1285,96 @@ fn generate_secret_with(
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Whether `raw` is a NodeID this client accepts: 64 lowercase hex characters (what
-/// `meshly-core-client id` prints) or the unpadded base32 form of the same key.
-pub fn is_valid_node_id(raw: &str) -> bool {
-    let hex = raw.len() == 64
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
-    let base32 = raw.len() == 52
-        && raw
-            .bytes()
-            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'2'..=b'7'));
-    hex || base32
+/// Normalizes `raw` to a canonical NodeID: 64 lowercase hex characters of a valid Ed25519
+/// public key.
+///
+/// Follows `tests/contracts/node-ids.json` (the same contract `meshly-core` implements): accepts
+/// 64 ASCII hex characters (upper or lower) or the 52-character unpadded RFC 4648 base32 form of
+/// the same 32 bytes with zero trailing padding bits, and verifies the bytes decompress as an
+/// Ed25519 point. Leading/trailing whitespace is ignored; legacy 56-character z-base32 and any
+/// malformed or off-curve input are rejected.
+pub fn normalize_node_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let bytes = if trimmed.len() == 64 {
+        let mut bytes = [0u8; 32];
+        let raw_bytes = trimmed.as_bytes();
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            let hi = hex_nibble(raw_bytes[index * 2])?;
+            let lo = hex_nibble(raw_bytes[index * 2 + 1])?;
+            *byte = (hi << 4) | lo;
+        }
+        bytes
+    } else if trimmed.len() == 52 {
+        decode_base32_node_id(trimmed)?
+    } else {
+        return None;
+    };
+    if !has_canonical_y(&bytes) || VerifyingKey::from_bytes(&bytes).is_err() {
+        return None;
+    }
+    let mut hex = String::with_capacity(64);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Some(hex)
+}
+
+/// Whether the lower 255 bits of a compressed Ed25519 point encode a field element strictly
+/// below `p = 2^255 - 19` (little endian). `VerifyingKey::from_bytes` alone decompresses a
+/// non-canonical y by reducing it; the shared contract fixture rejects that encoding.
+fn has_canonical_y(bytes: &[u8; 32]) -> bool {
+    let mut y = *bytes;
+    y[31] &= 0x7f;
+    if y[31] < 0x7f {
+        return true;
+    }
+    for byte in y[1..31].iter().rev() {
+        if *byte < 0xff {
+            return true;
+        }
+    }
+    y[0] < 0xed
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base32_node_id(trimmed: &str) -> Option<[u8; 32]> {
+    let mut decoded = [0u8; 32];
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut index = 0usize;
+    for byte in trimmed.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a',
+            b'2'..=b'7' => byte - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | u32::from(value);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            if index >= decoded.len() {
+                return None;
+            }
+            decoded[index] = ((buffer >> bits) & 0xff) as u8;
+            index += 1;
+        }
+    }
+    // 52 base32 symbols carry 260 bits (32 bytes + 4 padding bits); the padding must be zero.
+    if index != decoded.len() || (buffer & ((1u32 << bits) - 1)) != 0 {
+        return None;
+    }
+    Some(decoded)
 }
 
 /// Match `meshly-core`'s group-name rule: 1..=64 UTF-8 bytes, no control characters.
@@ -1197,8 +1382,15 @@ pub fn is_valid_group_name(raw: &str) -> bool {
     !raw.trim().is_empty() && raw.len() <= 64 && !raw.chars().any(char::is_control)
 }
 
+/// Service names reserved for meshly-core's own ALPNs. The canonical list lives in
+/// `tests/contracts/service-names.json` (mirroring `meshly-core/crates/common/src/alpn.rs`'s
+/// `RESERVED` list and `meshly-web/src/features/devices/devices.server.ts`'s `RESERVED` set).
+pub const RESERVED_SERVICE_NAMES: &[&str] = &[
+    "control", "data", "status", "reload", "admin", "metrics", "ping",
+];
+
 /// Whether `raw` is a service name the engine accepts (`[a-z0-9-]{1,32}`, no leading, trailing or
-/// double dash).
+/// double dash, and not one of [`RESERVED_SERVICE_NAMES`]).
 pub fn is_valid_service_name(raw: &str) -> bool {
     if raw.is_empty() || raw.len() > 32 {
         return false;
@@ -1209,7 +1401,10 @@ pub fn is_valid_service_name(raw: &str) -> bool {
     {
         return false;
     }
-    !(raw.starts_with('-') || raw.ends_with('-') || raw.contains("--"))
+    if raw.starts_with('-') || raw.ends_with('-') || raw.contains("--") {
+        return false;
+    }
+    !RESERVED_SERVICE_NAMES.contains(&raw)
 }
 
 /// Whether `raw` parses as a `host:port` the engine can bind.
@@ -1768,6 +1963,122 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_invalid_file_is_quarantined_too() {
+        let path = temp_dir("schema-corrupt").join("settings.json");
+        std::fs::write(&path, r#"{"theme":42}"#).expect("write");
+        assert!(
+            Store::load_from(&path).is_err(),
+            "valid JSON with the wrong schema is refused"
+        );
+        assert!(!path.exists(), "the broken file is moved out of the way");
+        assert!(
+            path.with_extension("json.corrupt").exists(),
+            "the bad schema is kept for a human, not left to fail every startup"
+        );
+    }
+
+    #[test]
+    fn quarantining_twice_keeps_both_earlier_files() {
+        let path = temp_dir("corrupt-twice").join("settings.json");
+        std::fs::write(&path, r#"{"theme":42}"#).expect("write first");
+        let first = Store::load_from(&path).expect_err("first quarantine");
+        let first_quarantine = path.with_extension("json.corrupt");
+        assert!(
+            first.0.contains(&first_quarantine.display().to_string()),
+            "the error names the file actually used: {}",
+            first.0
+        );
+
+        std::fs::write(&path, r#"{"theme":"not-a-theme"}"#).expect("write second");
+        let second = Store::load_from(&path).expect_err("second quarantine");
+        let second_quarantine = path.with_extension("json.corrupt.1");
+        assert!(!path.exists(), "the second broken file is moved out of the way");
+        assert!(
+            second.0.contains(&second_quarantine.display().to_string()),
+            "the error names the second quarantine file: {}",
+            second.0
+        );
+        assert_eq!(
+            std::fs::read_to_string(&first_quarantine).expect("first evidence"),
+            r#"{"theme":42}"#,
+            "the first quarantine file is not overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second_quarantine).expect("second evidence"),
+            r#"{"theme":"not-a-theme"}"#,
+            "the second quarantine file holds the newer evidence"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_settings_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_dir("permissions").join("settings.json");
+        Store::default().save_to(&path).expect("save");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "settings.json is readable only by its owner");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_is_intact_owner_only_and_fsyncs_its_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_dir("durable-save").join("settings.json");
+        let store = Store {
+            onboarding_dismissed: true,
+            ..Store::default()
+        };
+        let before = PARENT_DIR_SYNCS.load(std::sync::atomic::Ordering::Relaxed);
+        store.save_to(&path).expect("save");
+        assert!(
+            PARENT_DIR_SYNCS.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "the parent directory is fsynced after the rename"
+        );
+        let text = std::fs::read_to_string(&path).expect("read");
+        let back: Store = serde_json::from_str(&text).expect("the document is intact JSON");
+        assert!(back.onboarding_dismissed);
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the written document stays owner-only");
+    }
+
+    #[test]
+    fn explicit_null_connection_does_not_discard_legacy_keys() {
+        let path = temp_dir("connection-null").join("settings.json");
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"connection":null,"worker-url":"https://staging.meshly.example",
+                     "control-plane":{{"serverNodeId":"{SERVER_NODE}"}}}}"#
+            ),
+        )
+        .expect("write");
+
+        let (store, _) = Store::load_from(&path).expect("load");
+        assert_eq!(
+            store.connection.mode,
+            ConnectionMode::SelfHosted,
+            "a null connection block is missing, not an official-mode decision"
+        );
+        assert_eq!(
+            store.connection.self_hosted.node_id.as_deref(),
+            Some(SERVER_NODE)
+        );
+        assert_eq!(
+            store.connection.web_url_override.as_deref(),
+            Some("https://staging.meshly.example")
+        );
+    }
+
+    #[test]
     fn a_tauri_document_is_read_and_its_plaintext_secrets_are_offered_to_the_keychain() {
         let path = temp_dir("legacy").join("settings.json");
         let raw = serde_json::json!({
@@ -1922,26 +2233,101 @@ mod tests {
     }
 
     #[test]
-    fn node_ids_and_service_names_are_validated() {
-        assert!(is_valid_node_id(&"a".repeat(64)));
-        assert!(
-            is_valid_node_id(&"a".repeat(52)),
-            "unpadded RFC 4648 base32, lower case"
+    fn node_ids_follow_the_canonical_contract() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/contracts/node-ids.json"))
+                .expect("the NodeID contract fixture is valid JSON");
+        let canonical = fixture["canonical_hex"]
+            .as_str()
+            .expect("canonical_hex");
+        assert_eq!(
+            normalize_node_id(canonical).as_deref(),
+            Some(canonical),
+            "canonical hex normalises to itself"
         );
-        assert!(
-            is_valid_node_id(&"A".repeat(52)),
-            "unpadded RFC 4648 base32, upper case"
+        for key in [
+            "valid_rfc4648_base32",
+            "valid_hex_uppercase",
+            "valid_base32_lowercase",
+            "valid_with_surrounding_whitespace",
+        ] {
+            let vector = &fixture[key];
+            let value = vector["value"].as_str().unwrap_or_else(|| panic!("{key}.value"));
+            let expected = vector["expected_hex"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key}.expected_hex"));
+            assert_eq!(
+                normalize_node_id(value).as_deref(),
+                Some(expected),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            normalize_node_id(fixture["invalid_zbase32_56"].as_str().expect("zbase32")),
+            None,
+            "legacy 56-character z-base32 is rejected"
         );
-        assert!(
-            !is_valid_node_id(&"a".repeat(56)),
-            "legacy z-base32 is rejected"
+        for group in [
+            "malformed_hex",
+            "malformed_base32",
+            "invalid_base32_nonzero_padding_bits",
+            "invalid_hex_off_curve",
+        ] {
+            let vectors = fixture[group]
+                .as_array()
+                .unwrap_or_else(|| panic!("{group} is an array"));
+            assert!(!vectors.is_empty(), "{group} has vectors");
+            for value in vectors {
+                let raw = value.as_str().unwrap_or_else(|| panic!("{group} entry"));
+                assert_eq!(
+                    normalize_node_id(raw),
+                    None,
+                    "{group}: {raw} must be rejected"
+                );
+            }
+        }
+        assert_eq!(
+            normalize_node_id(&"a".repeat(56)),
+            None,
+            "56-char z-base32 is rejected"
         );
-        assert!(!is_valid_node_id(&"A".repeat(64)), "hex is lower case");
-        assert!(!is_valid_node_id("short"));
-        assert!(is_valid_service_name("web-1"));
-        assert!(!is_valid_service_name("Web"));
-        assert!(!is_valid_service_name("-web"));
-        assert!(!is_valid_service_name("web--1"));
+    }
+
+    #[test]
+    fn service_names_follow_the_canonical_contract() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/contracts/service-names.json"
+        ))
+        .expect("the service-name contract fixture is valid JSON");
+        let reserved: Vec<&str> = fixture["reserved"]
+            .as_array()
+            .expect("reserved")
+            .iter()
+            .map(|name| name.as_str().expect("reserved entry"))
+            .collect();
+        assert_eq!(
+            RESERVED_SERVICE_NAMES, reserved.as_slice(),
+            "the reserved list matches the canonical fixture exactly"
+        );
+        for name in &reserved {
+            assert!(
+                !is_valid_service_name(name),
+                "{name} is reserved and must be rejected"
+            );
+        }
+        let valid = fixture["valid"].as_array().expect("valid");
+        assert!(!valid.is_empty(), "valid has vectors");
+        for name in valid {
+            let raw = name.as_str().expect("valid entry");
+            assert!(is_valid_service_name(raw), "{raw} must be accepted");
+        }
+        let invalid = fixture["invalid"].as_array().expect("invalid");
+        assert!(!invalid.is_empty(), "invalid has vectors");
+        for entry in invalid {
+            let raw = entry["value"].as_str().expect("invalid value");
+            let reason = entry["reason"].as_str().expect("invalid reason");
+            assert!(!is_valid_service_name(raw), "{raw} ({reason}) must be rejected");
+        }
         assert!(is_valid_addr("127.0.0.1:0"));
         assert!(!is_valid_addr("localhost"));
     }

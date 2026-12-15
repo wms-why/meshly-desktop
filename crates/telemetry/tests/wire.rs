@@ -138,7 +138,11 @@ fn the_session_cap_drops_the_oldest_events() {
     telemetry.flush();
     assert!(server.wait_for(1));
     let events = server.bodies()[0]["events"].as_array().unwrap().clone();
-    assert_eq!(events.len(), 100, "at most 100 events per session");
+    assert_eq!(
+        events.len(),
+        meshly_telemetry::limits::limits().max_events_per_request,
+        "the session cap holds one request's event limit"
+    );
     // The session event is long gone; the newest timing survived.
     assert!(events.iter().all(|event| event["t"] == "timing"));
     assert_eq!(events.last().unwrap()["ms"], 149);
@@ -383,4 +387,54 @@ fn only_a_consumer_dial_carries_via_and_unknown_pairs_are_refused() {
         events.iter().all(|event| event["t"] != "error"),
         "an invalid (src, code) pair is refused"
     );
+}
+
+#[test]
+fn a_queue_that_fits_in_one_request_stays_one_request() {
+    let server = FakeIngest::start();
+    let mut options = options(&server);
+    options.flush_events = 1000;
+    options.flush_interval = Duration::from_secs(60);
+    let mut telemetry = Telemetry::new(app(), options);
+    telemetry.session();
+    let limits = meshly_telemetry::limits::limits();
+    for _ in 0..(limits.max_events_per_request - 1) {
+        telemetry.timing(Timing::StoreLoad, 1, true, None);
+    }
+    telemetry.flush();
+    assert!(server.wait_for(1));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        server.requests().len(),
+        1,
+        "a single-request queue must not be split"
+    );
+    assert_eq!(
+        server.bodies()[0]["events"].as_array().unwrap().len(),
+        limits.max_events_per_request
+    );
+}
+
+#[test]
+fn the_request_caps_in_force_match_the_contract_fixture() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/telemetry-limits.json"
+    ))
+    .expect("the telemetry limits fixture is valid JSON");
+    let limits = meshly_telemetry::limits::limits();
+    assert_eq!(
+        limits.max_events_per_request as u64,
+        fixture["max_events_per_request"].as_u64().unwrap()
+    );
+    assert_eq!(
+        limits.max_usage_keys_per_event as u64,
+        fixture["max_usage_keys_per_event"].as_u64().unwrap()
+    );
+    assert_eq!(
+        limits.max_rows_per_request as u64,
+        fixture["max_rows_per_request"].as_u64().unwrap()
+    );
+    let defaults = Options::default();
+    assert_eq!(defaults.max_events, limits.max_events_per_request);
+    assert_eq!(defaults.max_usage_keys, limits.max_usage_keys_per_event);
 }
