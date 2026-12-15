@@ -4375,9 +4375,10 @@ fn devices_preview(s: &mut State) {
 /// needs a browser to look at.
 fn account_waiting(s: &mut State) {
     s.tab = Tab::Preferences;
+    let origin = meshly_net::defaults::default_web_url();
     s.net
         .inject(meshly_net::Event::SignIn(SignInPhase::Waiting {
-            url: "https://meshly.example/login?client=meshly-client&callback_port=52143".to_owned(),
+            url: format!("{origin}/login?client=meshly-client&callback_port=52143"),
         }));
     s.sync_net();
 }

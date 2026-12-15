@@ -167,7 +167,7 @@
   "preferences.worker.reset_done": "已恢复默认：{{url}}。",
   "preferences.worker.invalid": "未保存。",
   "preferences.worker.error.empty": "地址不能为空。",
-  "preferences.worker.error.host": "这不是带主机名的 URL，例如 https://meshly.invalid。",
+  "preferences.worker.error.host": "这不是带主机名的 URL，例如 https://example.com。",
   "preferences.worker.error.scheme": "地址必须以 http:// 或 https:// 开头。",
   "preferences.worker.error.query": "去掉 ?查询串 或 #片段：这里只保留源。",
   "preferences.logs.title": "日志",

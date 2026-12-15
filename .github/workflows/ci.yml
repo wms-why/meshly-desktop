@@ -1,8 +1,9 @@
 name: ci
 
-# The gate for every push and PR: `cargo build` + `cargo test` must pass before
-# anything is handed over (AGENTS.md). Cross-platform builds beyond macOS are
-# covered by release.yml, which builds all four targets on a tag.
+# The gate for every push and PR: `cargo clippy`, `cargo test`, the desktop
+# architectural gates (scripts/check-desktop-arch.sh) and a headless `--tree`
+# smoke run must pass before anything is handed over (AGENTS.md). Windows is
+# tested here too, not only built on a tag.
 on:
   push:
     branches: [main]
@@ -42,8 +43,12 @@ jobs:
         with:
           workspaces: .
 
+      - name: Architecture gates
+        run: ./scripts/check-desktop-arch.sh
+
       # `cargo fmt --check` is deliberately NOT gated: the tree is not rustfmt-clean
-      # yet, and a red gate nobody can satisfy helps no one.
+      # yet (pre-existing files have a large diff), and a red gate nobody can satisfy
+      # helps no one.
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -53,8 +58,13 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      - name: Headless tree smoke run
+        run: |
+          cargo run --locked --bin meshly -- --tree /tmp/tree.json --scene overview
+          test -s /tmp/tree.json
+
   linux:
-    name: build (Linux)
+    name: build + test (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -83,7 +93,33 @@ jobs:
         with:
           workspaces: .
 
-      # Tests are the macOS job's business (Rune's UI stack is macOS-first);
-      # this job only proves the Linux release target still compiles.
+      - name: Architecture gates
+        run: ./scripts/check-desktop-arch.sh
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Build
         run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked
+
+  windows:
+    name: build + test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the pinned toolchain
+        run: cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked

@@ -168,7 +168,7 @@
   "preferences.worker.reset_done": "Back to the default: {{url}}.",
   "preferences.worker.invalid": "Not saved.",
   "preferences.worker.error.empty": "An address is required.",
-  "preferences.worker.error.host": "That is not a URL with a host, for example https://meshly.invalid.",
+  "preferences.worker.error.host": "That is not a URL with a host, for example https://example.com.",
   "preferences.worker.error.scheme": "The address must start with http:// or https://.",
   "preferences.worker.error.query": "Drop the ?query or #fragment: only the origin is kept.",
   "preferences.logs.title": "Log",

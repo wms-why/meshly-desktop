@@ -236,23 +236,22 @@ fn load_signing_key() -> Result<Option<SigningKey>, String> {
     Ok(Some(SigningKey::from_bytes(&seed)))
 }
 
+#[cfg(unix)]
 fn keygen() -> Result<(), String> {
     let mut seed = [0u8; 32];
-    #[cfg(unix)]
-    {
-        let mut f =
-            File::open("/dev/urandom").map_err(|e| format!("cannot open /dev/urandom: {e}"))?;
-        f.read_exact(&mut seed)
-            .map_err(|e| format!("cannot read random bytes: {e}"))?;
-    }
-    #[cfg(not(unix))]
-    {
-        return Err("--keygen is only supported on Unix hosts".to_owned());
-    }
+    let mut f =
+        File::open("/dev/urandom").map_err(|e| format!("cannot open /dev/urandom: {e}"))?;
+    f.read_exact(&mut seed)
+        .map_err(|e| format!("cannot read random bytes: {e}"))?;
     let signing_key = SigningKey::from_bytes(&seed);
     let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
     let sec_hex = hex::encode(seed);
     println!("MESHLY_UPDATE_PUBKEY={pub_hex}");
     println!("MESHLY_UPDATE_SIGNING_KEY={sec_hex}");
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn keygen() -> Result<(), String> {
+    Err("--keygen is only supported on Unix hosts".to_owned())
 }
