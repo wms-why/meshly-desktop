@@ -177,6 +177,7 @@
   "logs.empty": "还没有日志。",
   "logs.loading": "正在加载日志历史…",
   "logs.file_unavailable": "无法读取日志历史：{{reason}}",
+  "logs.files_skipped": "部分日志文件无法读取：{{files}}",
   "logs.copy": "复制日志",
   "logs.clear": "清空",
   "logs.kept": "最多保留最近 {{count}} 行",

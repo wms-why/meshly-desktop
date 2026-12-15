@@ -286,20 +286,35 @@ them: `i18n::install_labels` maps the ones this UI can produce and leaves the re
   `<config_dir>/meshly-desktop/logs/meshly-YYYY-MM-DD.log` kept for seven days. Headless/tooling
   runs disable the file sink and default stderr to `WARN+`; tests never touch the developer's
   config directory. An explicit `RUST_LOG` always overrides the mode default. Every record uses the
-  one single-line format `YYYY-MM-DDTHH:MM:SS.mmmZ LEVEL [source] target: message` (message newlines
-  escaped), shared by stderr, the file and clipboard copy; `Line` buffers raw bytes and decodes UTF-8
-  once, so a multi-byte character split across `tracing` writes never corrupts. The single writer
-  thread `meshly-log-file` (a bounded `sync_channel`, records sent best-effort) owns rotation,
-  cleanup, history reads and the active streaming viewer. `OpenViewer` flushes queued records, reads
-  the newest lines newest-file-first across days (respecting a session clear watermark), sends one
-  `ViewerSnapshot`, then streams live records with no gap or duplicate; `CloseViewer`, `ClearViewer`
-  and `Shutdown` control the session. There is no permanent in-memory inbox for the UI. The display
-  side lives in `State`: `logs_open` starts false, `open_logs()` opens the lazy viewer and shows a
-  loading state until the snapshot arrives, `poll` drains it only while open (closed means zero log
-  work and zero repaints), and `close_logs()` drops it. `State::logs` is still a 2000-record
-  virtualized ring with a stick-to-bottom tail; copy calls `logs_text()` at press time using the
-  shared formatter. A process where another subscriber already owns `tracing` says capture is
-  unavailable in the dialog instead of panicking. No page draws log lines by default.
+  one single-line format `YYYY-MM-DDTHH:MM:SS.mmmZ LEVEL [source] target: message`, shared by
+  stderr, the file and clipboard copy: `\r`, `\n`, every other C0 control character, DEL and `\` are
+  escaped and parsed back exactly, and `Line` buffers raw bytes and decodes UTF-8 once so a
+  multi-byte character split across `tracing` writes never corrupts. `Format<Full>` has no knob to
+  omit an entered span scope, so a future `#[instrument]` would prefix every record with its span
+  name; no span is entered today and a test pins that behaviour. The single writer thread
+  `meshly-log-file` (a bounded `sync_channel`, records sent best-effort, control commands sent with
+  a bounded wait and a pending fallback so a stalled disk cannot block the frame thread) owns
+  rotation, cleanup, history reads and the active streaming viewer. `OpenViewer` flushes queued
+  records, tail-reads each day file from the end newest-file-first across days (only the requested
+  lines, respecting a session clear watermark and the disjoint history key space above live keys),
+  sends one `ViewerSnapshot`, then streams live records with no gap or duplicate; when the bounded
+  live channel fills, later lines are dropped and one warning record names the count once delivery
+  resumes. `CloseViewer`, `ClearViewer`, `Flush` and `Shutdown` control the session; a writer that
+  does not ack shutdown is detached instead of joined forever. Write and read errors are split: a
+  failed append drops the handle and retries after a backoff, surfacing only after repeated
+  consecutive failures, while history reads still return every readable record; an unreadable day
+  file is skipped and named in a partial notice rather than emptying the snapshot. On unix the log
+  directory is created `0700` and files `0600`, at creation only (existing paths are never
+  chmod-ed). Clear is session-scoped and never deletes files: it advances the watermark and
+  reopens the open dialog's viewer on that cleared baseline, dropping the old viewer and any live
+  backlog already queued in it, while a fixture with no viewer opens none. There is no permanent
+  in-memory inbox for the UI. The display side lives in `State`: `logs_open` starts false,
+  `open_logs()` opens the lazy viewer and shows a loading state until the snapshot arrives, `poll`
+  drains it only while open (closed means zero log work and zero repaints), and `close_logs()`
+  drops it. `State::logs` is still a 2000-record virtualized ring with a stick-to-bottom tail; copy
+  calls `logs_text()` at press time using the shared formatter. A process where another subscriber
+  already owns `tracing` says capture is unavailable in the dialog instead of panicking. No page
+  draws log lines by default.
 - **No invented traffic numbers.** `meshly-core` publishes `forwarded_streams`, not bytes, so a live
   consumer row says "N streams" — the same figure the Tauri client showed. The unused
   `EngineEvent::Traffic` variant was removed instead of being kept for a number nothing produces.

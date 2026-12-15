@@ -3942,6 +3942,62 @@ fn clear_ignores_an_in_flight_log_snapshot() {
     });
 }
 
+/// Pressing Clear before the next frame must not resurrect pre-clear records that the writer has
+/// already queued in the old viewer's live channel: the viewer is reopened on the cleared baseline.
+#[test]
+fn clear_drops_the_live_backlog_queued_before_it() {
+    let _guard = lock_locale();
+    let _log_guard = lock_logs();
+    let mut rt = app_runtime_sized(TALL);
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "logs-open");
+    wait_for(&mut rt, "log backfill before clear", |s| {
+        s.logs_open && !s.logs_loading
+    });
+
+    let mut markers = Vec::new();
+    for n in 0..8 {
+        let marker = format!("pre-clear live backlog {n}");
+        tracing::warn!(target: "meshly_app", "{}", marker);
+        markers.push(marker);
+    }
+    assert!(
+        meshly_engine::logs::flush(Duration::from_secs(5)),
+        "writer drained its queue into the dialog's live channel"
+    );
+    assert!(
+        !rt.state
+            .logs
+            .iter()
+            .any(|record| record.message.contains("pre-clear live backlog")),
+        "no frame drained the queued records yet"
+    );
+
+    // Press Clear without draining a frame first: the records are still in the old viewer's
+    // bounded channel when the clear runs. (`Runtime::click` renders a frame first, so dispatch
+    // the button's handler directly through the state update.)
+    rt.update(|s, _| s.clear_logs());
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    wait_for(&mut rt, "reopened log backfill after clear", |s| {
+        s.logs_open && !s.logs_loading
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|s, _| {
+        for marker in &markers {
+            assert!(
+                !s.logs.iter().any(|record| record.message.contains(marker)),
+                "clear resurrected {marker:?}: {:?}",
+                s.logs.iter().map(|record| record.message.as_str()).collect::<Vec<_>>()
+            );
+        }
+    });
+}
+
 /// `--scene logs` seeds its fixture directly and opens the dialog without a file backfill wiping
 /// the seeded rows.
 #[test]
@@ -3967,6 +4023,14 @@ fn the_logs_scene_keeps_its_fixture() {
         "the seeded fixture is drawn: {:?}",
         labels(&tree)
     );
+    rt.update(|s, _| {
+        s.clear_logs();
+        assert!(s.logs.is_empty(), "clear empties the seeded ring");
+        assert!(
+            s.logs_viewer.is_none(),
+            "clear opens no viewer on a viewerless fixture"
+        );
+    });
 }
 
 /// The virtual list's version moves only when the front is dropped or the list is cleared, so a

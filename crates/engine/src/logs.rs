@@ -21,6 +21,15 @@
 //! across days, respecting a session clear watermark), sends one [`ViewerSnapshot`], and then
 //! streams subsequent records over a bounded channel so there is no gap and no duplicate.
 //!
+//! # Span context is part of the message
+//!
+//! `tracing-subscriber` 0.3.23's `Format<Full>` writes the entered span scope in front of every
+//! event (`span_name: message`), and the format has no knob to omit it. No code in the desktop or
+//! meshly-core enters a span today; if one is ever added, every record emitted inside it carries
+//! that prefix in stderr, the file, the dialog and the clipboard alike. The test
+//! `an_event_inside_a_span_keeps_the_span_prefix` pins this so a subscriber bump that changes the
+//! formatter's behaviour is noticed.
+//!
 //! # Tests and tooling
 //!
 //! Headless/tooling runs disable the file sink and default stderr to `WARN+` (an explicit
@@ -68,8 +77,13 @@ pub struct LogRecord {
 pub struct ViewerSnapshot {
     /// The newest `limit` valid records on disk, oldest first.
     pub records: Vec<LogRecord>,
-    /// Why history could not be read (file sink disabled or failed), when that is the case.
+    /// Why history could not be read at all (file sink disabled or directory unreadable), when
+    /// that is the case. A persistent write-path failure is also surfaced here, alongside the
+    /// readable records: the two paths are independent.
     pub file_error: Option<String>,
+    /// Individual day files that could not be read, formatted as `path: error`. Records from the
+    /// other days are still present; this is a partial notice, not an unavailable history.
+    pub skipped_files: Vec<String>,
 }
 
 /// The receiver half of an open viewer: one backfill snapshot plus a live bounded stream.
@@ -115,6 +129,15 @@ const VIEWER_CHANNEL_CAPACITY: usize = 4096;
 /// How long a control command may wait for a slot in the writer queue before degrading.
 const CONTROL_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// How long shutdown may wait to queue its command and for the writer's ack, in total.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many records a failed write path skips before retrying the open.
+const WRITE_RETRY_RECORDS: u32 = 8;
+
+/// Consecutive write-path failures before a failure is surfaced to the UI and log stream.
+const WRITE_ERROR_THRESHOLD: u32 = 3;
+
 /// How much of a log file is read per backwards tail-reading step.
 const TAIL_READ_CHUNK: u64 = 64 * 1024;
 
@@ -137,6 +160,7 @@ enum LogCommand {
     CloseViewer,
     ClearViewer,
     ProcessPending,
+    Flush(Sender<()>),
     #[cfg(test)]
     Barrier(Sender<()>),
     Shutdown(Sender<()>),
@@ -227,12 +251,25 @@ fn install_inner(file_dir: Option<PathBuf>, default_filter: &'static str) -> Res
 
     let filter = tracing_subscriber::EnvFilter::try_new(&filter_text)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter));
-    let subscriber = tracing_subscriber::fmt()
+    let subscriber = fmt_subscriber(filter, Writers);
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|error| format!("another tracing subscriber is installed ({error})"))
+}
+
+/// Builds the one formatter configuration shared by the installed subscriber and the span-context
+/// pin test. Time, level, target, file and thread columns are off because [`Line`] adds them once
+/// in the unified format; `Format<Full>` still writes entered span names ahead of the fields.
+fn fmt_subscriber<W>(
+    filter: tracing_subscriber::EnvFilter,
+    writer: W,
+) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
         .with_env_filter(filter)
-        // The event body is the clean message alone; the unified formatter supplies time, level,
-        // source and target once, for stderr, the file and the clipboard alike.
         .with_ansi(false)
-        .with_writer(Writers)
+        .with_writer(writer)
         .with_level(false)
         .with_target(false)
         .without_time()
@@ -240,9 +277,7 @@ fn install_inner(file_dir: Option<PathBuf>, default_filter: &'static str) -> Res
         .with_thread_ids(false)
         .with_file(false)
         .with_line_number(false)
-        .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|error| format!("another tracing subscriber is installed ({error})"))
+        .finish()
 }
 
 /// `tracing` asks for a writer per event, with the event's metadata, and drops it when the event is
@@ -488,16 +523,35 @@ fn open_viewer_on(tx: &SyncSender<LogCommand>, waker: Waker, limit: usize) -> Vi
             let _ = snapshot_tx.send(ViewerSnapshot {
                 records: Vec::new(),
                 file_error: Some("the log writer is busy".to_owned()),
+                skipped_files: Vec::new(),
             });
         }
         Err(ControlSendError::Disconnected) => {
             let _ = snapshot_tx.send(ViewerSnapshot {
                 records: Vec::new(),
                 file_error: Some("the log writer is unavailable".to_owned()),
+                skipped_files: Vec::new(),
             });
         }
     }
     viewer
+}
+
+/// Waits until the global writer has processed every command queued before this call, including
+/// formatting and dispatching all earlier records to an open viewer. Returns `true` when the
+/// writer acknowledged within `timeout` (or when no global writer has started, so nothing is
+/// queued); `false` when the queue stayed full or the writer did not answer in time.
+pub fn flush(timeout: Duration) -> bool {
+    let Some(global) = GLOBAL.get() else {
+        return true;
+    };
+    let deadline = Instant::now() + timeout;
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if send_timeout(&global.tx, LogCommand::Flush(ack_tx), timeout).is_err() {
+        return false;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ack_rx.recv_timeout(remaining).is_ok()
 }
 
 /// Stops live delivery to the active viewer immediately.
@@ -516,21 +570,34 @@ pub fn clear_viewer() {
     }
 }
 
+/// Requests shutdown within one deadline: queues `Shutdown` with a bounded send and waits for
+/// the actor's ack for the rest of it. Returns whether the actor acknowledged.
+fn request_shutdown(tx: &SyncSender<LogCommand>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if send_timeout(tx, LogCommand::Shutdown(ack_tx), timeout).is_err() {
+        return false;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    ack_rx.recv_timeout(remaining).is_ok()
+}
+
 /// Flushes queued records and stops the global writer thread cleanly. Wired into app quit paths.
+/// If the writer did not accept the command or did not acknowledge within the bound, the handle
+/// is dropped without joining: the quit path must never hang on a stuck disk.
 pub fn shutdown() {
     let Some(global) = GLOBAL.get() else {
         return;
     };
-    let (ack_tx, ack_rx) = mpsc::channel();
-    if global.tx.send(LogCommand::Shutdown(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(Duration::from_secs(5));
-    }
+    let acknowledged = request_shutdown(&global.tx, SHUTDOWN_TIMEOUT);
     let handle = global
         .join
         .lock()
         .ok()
         .and_then(|mut slot| slot.take());
-    if let Some(handle) = handle {
+    if acknowledged
+        && let Some(handle) = handle
+    {
         let _ = handle.join();
     }
 }
@@ -672,7 +739,12 @@ struct Actor {
     file: Option<File>,
     current_day: Option<i64>,
     current_offset: u64,
+    /// Persistent write-path failure surfaced to the UI after repeated consecutive failures.
     file_error: Option<String>,
+    /// Consecutive write-path failures (open or append), reset by a successful write.
+    write_failures: u32,
+    /// Records still to skip before retrying the file open after a failure.
+    retry_in: u32,
     viewer: Option<ActiveViewer>,
     watermark: Option<Watermark>,
     /// Highest `seq` among records this actor has actually processed as `Record`. Used for the
@@ -724,13 +796,13 @@ impl LogActor {
         send_clear(&self.tx, &self.pending);
     }
 
-    /// Flushes every queued record, stops the writer loop and joins the thread.
+    /// Flushes every queued record, stops the writer loop and joins the thread. A failed send or
+    /// ack drops the handle instead of joining, so a stuck writer cannot hang the caller.
     pub fn shutdown(&mut self) {
         let Some(join) = self.join.take() else { return };
-        let (ack_tx, ack_rx) = mpsc::channel();
-        let _ = self.tx.send(LogCommand::Shutdown(ack_tx));
-        let _ = ack_rx.recv_timeout(Duration::from_secs(5));
-        let _ = join.join();
+        if request_shutdown(&self.tx, SHUTDOWN_TIMEOUT) {
+            let _ = join.join();
+        }
     }
 }
 
@@ -741,6 +813,8 @@ fn actor_loop(rx: Receiver<LogCommand>, dir: Option<PathBuf>, pending: Arc<Pendi
         current_day: None,
         current_offset: 0,
         file_error: None,
+        write_failures: 0,
+        retry_in: 0,
         viewer: None,
         watermark: None,
         max_live_seq: 0,
@@ -787,10 +861,19 @@ impl Actor {
                 limit,
                 reply_tx,
                 live_tx,
-            } => self.open_viewer(waker, limit, reply_tx, live_tx),
+            } => {
+                // A timed-out clear/close falls back to `pending`; apply it before the history
+                // read and viewer attach so the reopened viewer sees the cleared baseline.
+                self.apply_pending(pending);
+                self.open_viewer(waker, limit, reply_tx, live_tx)
+            }
             LogCommand::CloseViewer => self.viewer = None,
             LogCommand::ClearViewer => self.clear(),
             LogCommand::ProcessPending => self.apply_pending(pending),
+            LogCommand::Flush(ack) => {
+                self.flush();
+                let _ = ack.send(());
+            }
             #[cfg(test)]
             LogCommand::Barrier(ack) => {
                 let _ = ack.send(());
@@ -825,6 +908,8 @@ impl Actor {
             self.current_day = None;
             self.current_offset = 0;
             self.file_error = None;
+            self.write_failures = 0;
+            self.retry_in = 0;
             self.dir = Some(dir);
         }
     }
@@ -842,7 +927,8 @@ impl Actor {
     }
 
     fn write_file(&mut self, record: &LogRecord, formatted: Option<&str>) {
-        if self.file_error.is_some() {
+        if self.retry_in > 0 {
+            self.retry_in -= 1;
             return;
         }
         let Some(dir) = self.dir.clone() else {
@@ -858,10 +944,14 @@ impl Actor {
                     self.file = Some(opened);
                     self.current_day = Some(day);
                     self.current_offset = len;
+                    self.retry_in = 0;
                     cleanup_old(&dir, day);
                 }
                 Err(error) => {
-                    self.report_failure(format!("could not open {}: {error}", path.display()));
+                    self.record_write_failure(format!(
+                        "could not open {}: {error}",
+                        path.display()
+                    ));
                     return;
                 }
             }
@@ -878,11 +968,26 @@ impl Actor {
             None => return,
         };
         match result {
-            Ok(()) => self.current_offset += line.len() as u64,
+            Ok(()) => {
+                self.current_offset += line.len() as u64;
+                self.write_failures = 0;
+                self.file_error = None;
+            }
             Err(error) => {
                 self.file = None;
-                self.report_failure(format!("could not write the log file: {error}"));
+                self.record_write_failure(format!("could not write the log file: {error}"));
             }
+        }
+    }
+
+    /// Counts one failure, schedules the next open retry a few records later, and only surfaces
+    /// the reason after repeated consecutive failures.
+    fn record_write_failure(&mut self, reason: String) {
+        self.file = None;
+        self.retry_in = WRITE_RETRY_RECORDS;
+        self.write_failures = self.write_failures.saturating_add(1);
+        if self.write_failures >= WRITE_ERROR_THRESHOLD {
+            self.report_failure(reason);
         }
     }
 
@@ -950,7 +1055,12 @@ impl Actor {
         live_tx: SyncSender<LogRecord>,
     ) {
         self.flush();
-        let snapshot = read_history(&self.dir, &self.file_error, limit, self.watermark);
+        let mut snapshot = read_history(&self.dir, limit, self.watermark);
+        if snapshot.file_error.is_none()
+            && let Some(error) = &self.file_error
+        {
+            snapshot.file_error = Some(error.clone());
+        }
         self.viewer = Some(ActiveViewer {
             tx: live_tx,
             waker: waker.clone(),
@@ -984,8 +1094,28 @@ impl Actor {
 }
 
 fn open_file(dir: &Path, path: &Path) -> io::Result<(File, u64)> {
+    #[cfg(unix)]
+    let mut dir_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        dir_builder.recursive(true).mode(0o700);
+        // `mode` applies only to directories this call creates; an existing directory keeps its
+        // permissions.
+        dir_builder.create(dir)?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(dir)?;
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
+
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Also creation-only: an existing file is never chmod-ed.
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
     let len = file.metadata()?.len();
     Ok((file, len))
 }
@@ -1110,26 +1240,21 @@ fn parse_tail_records(buf: &[u8], starts_at_boundary: bool, limit: usize) -> Vec
 
 fn read_history(
     dir: &Option<PathBuf>,
-    file_error: &Option<String>,
     limit: usize,
     watermark: Option<Watermark>,
 ) -> ViewerSnapshot {
-    if let Some(error) = file_error {
-        return ViewerSnapshot {
-            records: Vec::new(),
-            file_error: Some(error.clone()),
-        };
-    }
     let Some(dir) = dir else {
         return ViewerSnapshot {
             records: Vec::new(),
             file_error: Some(FILE_DISABLED.to_owned()),
+            skipped_files: Vec::new(),
         };
     };
     if limit == 0 {
         return ViewerSnapshot {
             records: Vec::new(),
             file_error: None,
+            skipped_files: Vec::new(),
         };
     }
     let entries = match std::fs::read_dir(dir) {
@@ -1138,12 +1263,14 @@ fn read_history(
             return ViewerSnapshot {
                 records: Vec::new(),
                 file_error: None,
+                skipped_files: Vec::new(),
             };
         }
         Err(error) => {
             return ViewerSnapshot {
                 records: Vec::new(),
                 file_error: Some(format!("could not read {}: {error}", dir.display())),
+                skipped_files: Vec::new(),
             };
         }
     };
@@ -1158,6 +1285,7 @@ fn read_history(
     files.sort_by(|a, b| b.0.cmp(&a.0));
 
     let mut newest_first = Vec::new();
+    let mut skipped_files = Vec::new();
     for (day, path) in files {
         if newest_first.len() >= limit {
             break;
@@ -1174,12 +1302,7 @@ fn read_history(
         let need = limit - newest_first.len();
         match read_tail_records(&path, need, lower_bound) {
             Ok(records) => newest_first.extend(records),
-            Err(error) => {
-                return ViewerSnapshot {
-                    records: Vec::new(),
-                    file_error: Some(format!("could not read {}: {error}", path.display())),
-                };
-            }
+            Err(error) => skipped_files.push(format!("{}: {error}", path.display())),
         }
     }
     newest_first.truncate(limit);
@@ -1190,6 +1313,7 @@ fn read_history(
     ViewerSnapshot {
         records: newest_first,
         file_error: None,
+        skipped_files,
     }
 }
 
@@ -1246,6 +1370,9 @@ fn escape_message(message: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
+            ch if (ch as u32) < 0x20 || ch == '\u{7f}' => {
+                out.push_str(&format!("\\x{:02x}", ch as u32));
+            }
             _ => out.push(ch),
         }
     }
@@ -1254,21 +1381,40 @@ fn escape_message(message: &str) -> String {
 
 fn unescape_message(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
-    let mut chars = message.chars();
+    let mut chars = message.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch != '\\' {
             out.push(ch);
             continue;
         }
-        match chars.next() {
-            Some('r') => out.push('\r'),
-            Some('n') => out.push('\n'),
-            Some('\\') => out.push('\\'),
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
+        match chars.peek().copied() {
+            Some('r') => {
+                chars.next();
+                out.push('\r');
             }
-            None => out.push('\\'),
+            Some('n') => {
+                chars.next();
+                out.push('\n');
+            }
+            Some('\\') => {
+                chars.next();
+                out.push('\\');
+            }
+            Some('x') => {
+                let mut probe = chars.clone();
+                probe.next();
+                let first = probe.next().and_then(|digit| digit.to_digit(16));
+                let second = probe.next().and_then(|digit| digit.to_digit(16));
+                if let (Some(high), Some(low)) = (first, second) {
+                    chars.next();
+                    chars.next();
+                    chars.next();
+                    out.push(char::from((high * 16 + low) as u8));
+                } else {
+                    out.push('\\');
+                }
+            }
+            _ => out.push('\\'),
         }
     }
     out
@@ -1698,6 +1844,60 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_clear_applies_before_a_reopened_viewer_reads_history() {
+        let dir = temp_dir("pending-clear-open");
+        let day = days_from_civil(2024, 9, 1);
+        let at = UNIX_EPOCH + Duration::from_secs((day * 86_400) as u64);
+        let path = dir.join("meshly-2024-09-01.log");
+        let text = format!(
+            "{}{}",
+            format_file_line(&record(1, at + Duration::from_secs(1), LogLevel::Info, LogSource::App, "pre a")),
+            format_file_line(&record(2, at + Duration::from_secs(2), LogLevel::Info, LogSource::App, "pre b")),
+        );
+        std::fs::write(&path, text).expect("pre-clear day file");
+
+        let mut actor = Actor {
+            dir: Some(dir.clone()),
+            file: None,
+            current_day: None,
+            current_offset: 0,
+            file_error: None,
+            write_failures: 0,
+            retry_in: 0,
+            viewer: None,
+            watermark: None,
+            max_live_seq: 0,
+        };
+        let pending = PendingControls::default();
+        pending.clear.store(true, Ordering::Release);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let (live_tx, _live_rx) = mpsc::sync_channel(VIEWER_CHANNEL_CAPACITY);
+        let stopped = actor.handle(
+            LogCommand::OpenViewer {
+                waker: noop_waker(),
+                limit: 10,
+                reply_tx,
+                live_tx,
+            },
+            &pending,
+        );
+        assert!(!stopped);
+        let snapshot = reply_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("viewer snapshot");
+        assert!(
+            snapshot.records.is_empty(),
+            "pending clear hides pre-clear history before the read: {:?}",
+            snapshot.records
+        );
+        assert!(
+            !pending.clear.load(Ordering::Acquire),
+            "the pending clear was consumed before opening"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_tail_read_returns_only_the_newest_lines_of_a_large_file() {
         let dir = temp_dir("tail");
         let day = days_from_civil(2024, 5, 1);
@@ -1871,5 +2071,256 @@ mod tests {
         for seq in [1, total / 2, total] {
             assert!(text.contains(&format!("line {seq}")), "missing line {seq}");
         }
+    }
+
+    #[test]
+    fn send_timeout_returns_timeout_when_the_channel_is_full() {
+        let (tx, rx) = mpsc::sync_channel::<LogCommand>(1);
+        tx.send(LogCommand::ProcessPending).expect("fill the channel");
+        let start = Instant::now();
+        let result = send_timeout(&tx, LogCommand::CloseViewer, Duration::from_millis(40));
+        let elapsed = start.elapsed();
+        assert!(matches!(result, Err(ControlSendError::Timeout(_))));
+        assert!(elapsed >= Duration::from_millis(35), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "bounded wait: {elapsed:?}");
+        drop(rx);
+    }
+
+    #[test]
+    fn shutdown_returns_promptly_when_the_writer_thread_has_exited() {
+        let mut actor = LogActor::start(None);
+        let (ack_tx, ack_rx) = mpsc::channel();
+        actor
+            .tx
+            .send(LogCommand::Shutdown(ack_tx))
+            .expect("shutdown command");
+        ack_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("actor acknowledged shutdown");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !actor.join.as_ref().expect("join handle").is_finished() {
+            assert!(Instant::now() < deadline, "writer thread did not exit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let start = Instant::now();
+        actor.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "shutdown waited for an already-exited writer: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_is_readable_while_the_write_path_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("write-failure");
+        let day = days_from_civil(2024, 7, 1);
+        let at = UNIX_EPOCH + Duration::from_secs((day * 86_400) as u64);
+        let path = dir.join("meshly-2024-07-01.log");
+        let pre = record(
+            1,
+            at + Duration::from_secs(1),
+            LogLevel::Info,
+            LogSource::App,
+            "before failure",
+        );
+        std::fs::write(&path, format_file_line(&pre)).expect("prewrite log");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
+            .expect("make read-only");
+        let mut actor = LogActor::start(Some(dir.clone()));
+        actor.publish(record(
+            2,
+            at + Duration::from_secs(2),
+            LogLevel::Warn,
+            LogSource::App,
+            "write fails",
+        ));
+        barrier(&actor);
+        let viewer = actor.open_viewer(noop_waker(), 10);
+        let snapshot = wait_snapshot(&viewer);
+        assert_eq!(snapshot.records.len(), 1, "history survives: {snapshot:?}");
+        assert_eq!(snapshot.records[0].message, "before failure");
+        assert_eq!(snapshot.file_error, None, "one failure is below the surface threshold");
+
+        // Restoring write access lets the backoff retry recover the sink without a new process.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restore permissions");
+        let total = WRITE_RETRY_RECORDS + 4;
+        for n in 0..total {
+            actor.publish(record(
+                10 + n as u64,
+                at + Duration::from_secs(10 + n as u64),
+                LogLevel::Info,
+                LogSource::App,
+                &format!("recovered {n}"),
+            ));
+        }
+        barrier(&actor);
+        actor.shutdown();
+        let text = std::fs::read_to_string(&path).expect("log file");
+        assert!(
+            text.contains(&format!("recovered {}", total - 1)),
+            "retry after backoff reopened the file: {text:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_day_file_is_skipped_and_named() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp_dir("skip-file");
+        let day1 = days_from_civil(2024, 7, 1);
+        let day2 = days_from_civil(2024, 7, 2);
+        let at = |day: i64| UNIX_EPOCH + Duration::from_secs((day * 86_400) as u64);
+        let blocked = dir.join("meshly-2024-07-01.log");
+        let readable = dir.join("meshly-2024-07-02.log");
+        std::fs::write(
+            &blocked,
+            format_file_line(&record(1, at(day1), LogLevel::Info, LogSource::App, "hidden day")),
+        )
+        .expect("blocked day file");
+        std::fs::write(
+            &readable,
+            format_file_line(&record(2, at(day2), LogLevel::Info, LogSource::App, "today")),
+        )
+        .expect("readable day file");
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000))
+            .expect("make unreadable");
+        let mut actor = LogActor::start(Some(dir.clone()));
+        let viewer = actor.open_viewer(noop_waker(), 10);
+        let snapshot = wait_snapshot(&viewer);
+        assert_eq!(snapshot.file_error, None, "partial read is not unavailable history");
+        let messages: Vec<&str> = snapshot
+            .records
+            .iter()
+            .map(|record| record.message.as_str())
+            .collect();
+        assert_eq!(messages, ["today"]);
+        assert_eq!(snapshot.skipped_files.len(), 1, "{:?}", snapshot.skipped_files);
+        assert!(
+            snapshot.skipped_files[0].contains("meshly-2024-07-01.log"),
+            "names the skipped file: {:?}",
+            snapshot.skipped_files
+        );
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600))
+            .expect("restore permissions");
+        actor.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_files_and_directories_are_private_on_unix() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = temp_dir("perms");
+        let day = days_from_civil(2024, 8, 1);
+        let at = UNIX_EPOCH + Duration::from_secs((day * 86_400) as u64);
+
+        let target = root.join("new-logs");
+        let mut actor = LogActor::start(Some(target.clone()));
+        actor.publish(record(1, at, LogLevel::Info, LogSource::App, "private"));
+        barrier(&actor);
+        actor.shutdown();
+        let dir_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "new log directory");
+        let file = target.join("meshly-2024-08-01.log");
+        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "new log file");
+
+        // Existing permissions are never chmod-ed by opening or appending.
+        let existing = root.join("existing-logs");
+        std::fs::create_dir_all(&existing).expect("existing dir");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755))
+            .expect("existing dir mode");
+        let existing_file = existing.join("meshly-2024-08-01.log");
+        let old = record(1, at, LogLevel::Info, LogSource::App, "old");
+        std::fs::write(&existing_file, format_file_line(&old)).expect("existing file");
+        std::fs::set_permissions(&existing_file, std::fs::Permissions::from_mode(0o644))
+            .expect("existing file mode");
+        let mut actor = LogActor::start(Some(existing.clone()));
+        actor.publish(record(2, at, LogLevel::Info, LogSource::App, "append"));
+        barrier(&actor);
+        actor.shutdown();
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "existing directory keeps its mode"
+        );
+        assert_eq!(
+            std::fs::metadata(&existing_file).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "existing file keeps its mode"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_message_escapes_control_characters_and_round_trips() {
+        let message = "esc:\u{1b} nul:\u{0} del:\u{7f} tab:\t";
+        let record = record(
+            1,
+            UNIX_EPOCH + Duration::from_millis(1),
+            LogLevel::Info,
+            LogSource::App,
+            message,
+        );
+        let line = format_file_line(&record);
+        assert_eq!(line.matches('\n').count(), 1, "strictly one physical line");
+        assert!(
+            !line
+                .chars()
+                .any(|ch| ch == '\u{1b}' || ch == '\u{0}' || ch == '\u{7f}' || ch == '\t'),
+            "no raw control bytes: {line:?}"
+        );
+        assert!(line.contains("\\x1b") && line.contains("\\x00") && line.contains("\\x7f"));
+        let parsed = parse_file_line(&line).expect("parsable");
+        assert_eq!(parsed.message, message);
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(Arc::clone(&self.0))
+        }
+    }
+
+    impl io::Write for CaptureWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("capture lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_event_inside_a_span_keeps_the_span_prefix() {
+        let capture = Capture::default();
+        let subscriber = fmt_subscriber(
+            tracing_subscriber::EnvFilter::new("meshly_app=info"),
+            capture.clone(),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(target: "meshly_app", "pinned_span");
+            let _entered = span.enter();
+            tracing::info!(target: "meshly_app", "inside a span");
+        });
+        let text = String::from_utf8(capture.0.lock().expect("capture lock").clone())
+            .expect("utf8 capture");
+        assert_eq!(text, "pinned_span: inside a span\n");
     }
 }

@@ -588,6 +588,8 @@ pub struct State {
     pub logs_loading: bool,
     /// Why the rolling log file history could not be read, shown as a warning banner.
     pub logs_file_error: Option<String>,
+    /// Individual day files skipped while reading history (a partial notice, not an error).
+    pub logs_skipped_files: Vec<String>,
     /// Why `tracing` capture is unavailable, read once when the dialog opens.
     pub logs_capture_error: Option<String>,
     /// The active lazy log viewer while the dialog is open.
@@ -781,6 +783,7 @@ impl State {
             logs_open: false,
             logs_loading: false,
             logs_file_error: None,
+            logs_skipped_files: Vec::new(),
             logs_capture_error: None,
             logs_viewer: None,
             waker: None,
@@ -2731,6 +2734,7 @@ impl State {
         self.logs.clear();
         self.logs_version = self.logs_version.wrapping_add(1);
         self.logs_file_error = None;
+        self.logs_skipped_files.clear();
         self.logs_capture_error = meshly_engine::logs::capture_error();
         self.logs_loading = true;
         self.logs_viewer = None;
@@ -2749,16 +2753,25 @@ impl State {
         self.logs_generation = self.logs_generation.wrapping_add(1);
         self.logs_loading = false;
         self.logs_file_error = None;
+        self.logs_skipped_files.clear();
         self.logs_capture_error = None;
         self.logs_viewer = None;
         meshly_engine::logs::close_viewer();
     }
 
     pub fn clear_logs(&mut self) {
+        let reopen = self.logs_viewer.is_some();
         self.logs.clear();
         self.logs_version = self.logs_version.wrapping_add(1);
         self.logs_generation = self.logs_generation.wrapping_add(1);
         meshly_engine::logs::clear_viewer();
+        if reopen {
+            // Reopen on the cleared baseline: the old `Viewer` (and its live channel, which already
+            // holds records the writer queued before the clear) dies, and the new snapshot reads
+            // from the advanced watermark with the loading state the dialog already knows.
+            meshly_engine::logs::close_viewer();
+            self.open_logs();
+        }
     }
 
     /// Drains the active viewer only while the dialog is open. Returns `true` only when something
@@ -2778,6 +2791,7 @@ impl State {
                 self.logs_version = self.logs_version.wrapping_add(1);
                 self.logs_loading = false;
                 self.logs_file_error = snapshot.file_error;
+                self.logs_skipped_files = snapshot.skipped_files;
                 self.push_logs(snapshot.records);
                 changed = true;
             } else if self.logs_loading {
@@ -4422,6 +4436,7 @@ fn preferences_log(s: &mut State) {
     s.logs_open = true;
     s.logs_loading = false;
     s.logs_file_error = None;
+    s.logs_skipped_files.clear();
     s.logs_viewer = None;
     s.logs_offset = [0.0, 0.0];
     s.logs_size = LOGS_DIALOG_SIZE;
@@ -4568,8 +4583,13 @@ mod tests {
         let _log_guard = crate::tests::lock_logs();
         let mut state = State::in_memory();
         state.logs_open = true;
+        let stale_generation = state.logs_generation;
+        // No viewer is attached, so this clear is only the generation/watermark advance; a fixture
+        // or an unbounded viewer is not reopened.
+        state.clear_logs();
+        assert!(state.logs_viewer.is_none(), "clear opens no viewer without one");
         state.logs_loading = true;
-        state.logs_viewer_generation = state.logs_generation;
+        state.logs_viewer_generation = stale_generation;
         let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
         let (_live_tx, live_rx) = std::sync::mpsc::sync_channel(1);
         snapshot_tx
@@ -4583,6 +4603,7 @@ mod tests {
                     message: "pre-clear".to_owned(),
                 }],
                 file_error: None,
+                skipped_files: Vec::new(),
             })
             .expect("snapshot queued");
         state.logs_viewer = Some(meshly_engine::logs::Viewer {
@@ -4590,7 +4611,6 @@ mod tests {
             live: live_rx,
         });
 
-        state.clear_logs();
         assert!(state.sync_logs(), "stale snapshot ends loading");
         assert!(
             state.logs.is_empty(),

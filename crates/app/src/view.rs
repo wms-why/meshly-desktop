@@ -3623,6 +3623,19 @@ fn log_dialog_body(s: &State, k: &'static Kit) -> El {
                 .w_full(),
         );
     }
+    if !s.logs_skipped_files.is_empty() {
+        body = body.child(
+            text(tf!(
+                "logs.files_skipped",
+                "files" => s.logs_skipped_files.join(", ")
+            ))
+                .key("logs-files-skipped")
+                .font(k.ty.caption())
+                .color(k.c.warning.fg)
+                .wrap()
+                .w_full(),
+        );
+    }
     if let Some(reason) = &s.logs_capture_error {
         body = body.child(
             text(tf!("logs.capture_error", "reason" => reason))
