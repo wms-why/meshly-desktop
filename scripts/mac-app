@@ -87,6 +87,12 @@ cat > "$stage/Contents/Info.plist" <<PLIST
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$build</string>
+  <!-- Finder's Get Info shows this line under the name; without it the version only appears in
+       the separate Version row, and the plist looks incomplete to tools that read it. -->
+  <key>CFBundleGetInfoString</key><string>$name $version</string>
+  <!-- The About box draws its own version/copyright; this is the copy Finder and System Settings
+       show for the bundle. -->
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026 meshly contributors. MIT OR Apache-2.0.</string>
   <key>LSMinimumSystemVersion</key><string>$minimum</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
