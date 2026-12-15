@@ -168,7 +168,7 @@
   "preferences.worker.invalid": "未保存。",
   "preferences.worker.error.empty": "地址不能为空。",
   "preferences.worker.error.host": "这不是带主机名的 URL，例如 https://example.com。",
-  "preferences.worker.error.scheme": "地址必须以 http:// 或 https:// 开头。",
+  "preferences.worker.error.scheme": "地址必须使用 https://（http:// 只允许本机回环地址）。",
   "preferences.worker.error.query": "去掉 ?查询串 或 #片段：这里只保留源。",
   "preferences.logs.title": "日志",
   "preferences.logs.help": "查看应用和引擎记录的内容。捕获的日志也会写入按天滚动的日志文件，保留 7 天。",

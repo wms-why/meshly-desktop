@@ -197,6 +197,16 @@ fn wait_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) 
     }
 }
 
+/// Runs frames until the open share panel's background encode has answered.
+fn wait_share(rt: &mut Runtime<State>) {
+    wait_for(rt, "the share encode", |s| {
+        s.share.as_ref().is_some_and(|panel| {
+            panel.pending.is_none()
+                && (panel.ready.is_some() || panel.unavailable.is_some())
+        })
+    });
+}
+
 fn nodes(rt: &mut Runtime<State>) -> Vec<Node> {
     let mut out = Vec::new();
     flatten(&rt.accessibility_json(), &mut out);
@@ -569,6 +579,22 @@ fn the_identity_card_says_it_is_not_connected_yet() {
         Some("Not connected"),
         "the card's badge repeats the engine phase, so nobody reads a fake NodeID"
     );
+}
+
+/// The quit/relaunch path waits (bounded) for the engine's teardown so its endpoint and local
+/// ports are released before the process or the relaunch helper takes over.
+#[test]
+fn stopping_the_engine_for_exit_waits_for_teardown() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime();
+    rt.update(|s, _| s.start_engine());
+    wait_for(&mut rt, "the engine to start", |s| {
+        matches!(s.engine.phase(), Phase::Running { .. })
+    });
+    let settled = std::cell::Cell::new(false);
+    rt.update(|s, _| settled.set(s.stop_engine_blocking(Duration::from_secs(5))));
+    assert!(settled.get(), "the bounded exit stop settles");
+    assert_eq!(rt.state.engine.phase(), &Phase::Stopped);
 }
 
 /// M1's acceptance test: the engine starts in process, and the Overview card shows the NodeID
@@ -1668,6 +1694,7 @@ fn the_share_panel_says_what_is_missing_and_fills_in() {
         "correct horse battery staple",
         GroupSecretKind::Password,
     );
+    wait_share(&mut rt);
     let panel = rt.state.share.as_ref().expect("still open");
     let ready = panel.ready.as_ref().expect("the code is ready");
     assert!(ready.bundle.code.starts_with("meshly2."));
@@ -1685,6 +1712,49 @@ fn the_share_panel_says_what_is_missing_and_fills_in() {
     assert_eq!(
         node(&tree, "share-group-only").and_then(|n| n.label.as_deref()),
         Some("The code carries the credential for homelab.")
+    );
+}
+
+/// The QR/PNG encode is CPU work: `open_share` returns immediately with a pending request and
+/// the panel fills in on a later frame, so the frame thread never draws or compresses the code.
+#[test]
+fn the_share_encode_runs_off_the_frame_thread() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    resolve_control_plane(&mut rt);
+    join_group(
+        &mut rt,
+        "homelab",
+        "correct horse battery staple",
+        GroupSecretKind::Password,
+    );
+    rt.update(|s, _| {
+        s.store.expose.push(meshly_store::ExposeService {
+            name: "console".to_owned(),
+            local_addr: "127.0.0.1:8080".to_owned(),
+            enabled: true,
+            uuid: None,
+        });
+        s.generate_secret(&secret_reference(meshly_store::SecretScope::Expose, "", "console"));
+    });
+    let mut pending_immediately = false;
+    rt.update(|s, _| {
+        s.open_share(PublishKind::Expose, "console");
+        let panel = s.share.as_ref().expect("the panel opens");
+        pending_immediately = panel.pending.is_some() && panel.ready.is_none();
+    });
+    assert!(
+        pending_immediately,
+        "open_share must queue the encode, not finish it on the frame thread"
+    );
+    wait_share(&mut rt);
+    assert!(
+        rt.state
+            .share
+            .as_ref()
+            .and_then(|panel| panel.ready.as_ref())
+            .is_some(),
+        "the background encode fills the panel in"
     );
 }
 
@@ -1726,6 +1796,7 @@ fn every_published_kind_can_be_shared() {
         (PublishKind::Ssh, "box", 0),
     ] {
         rt.update(|s, _| s.open_share(kind, name));
+        wait_share(&mut rt);
         let panel = rt.state.share.as_ref().expect("open");
         assert_eq!(panel.kind, kind);
         assert_eq!(panel.service, name);
@@ -1745,6 +1816,7 @@ fn every_published_kind_can_be_shared() {
 
     // The bind hint: loopback only, and only where a consumer would need one.
     rt.update(|s, _| s.open_share(PublishKind::Expose, "console"));
+    wait_share(&mut rt);
     let expose = rt
         .state
         .share
@@ -1785,6 +1857,7 @@ fn the_share_panel_switches_between_joined_groups() {
     fill(&mut rt, "expose-addr", "127.0.0.1:8080");
     click(&mut rt, "expose-add");
     click(&mut rt, "expose-0-share");
+    wait_share(&mut rt);
 
     let panel = rt.state.share.as_ref().expect("open");
     assert_eq!(panel.groups, ["homelab", "lab2"]);
@@ -1797,6 +1870,7 @@ fn the_share_panel_switches_between_joined_groups() {
 
     // Through the control the user has, not the method behind it.
     click(&mut rt, "share-group/segment1");
+    wait_share(&mut rt);
     let panel = rt.state.share.as_ref().expect("open");
     assert_eq!(panel.selected, 1);
     let second = panel.ready.as_ref().expect("ready").bundle.code.clone();
@@ -1809,6 +1883,7 @@ fn the_share_panel_switches_between_joined_groups() {
 
     // A legacy group token is the other shape, and still a share.
     rt.update(|s, _| s.select_share_group(0));
+    wait_share(&mut rt);
     assert_eq!(rt.state.share.as_ref().map(|panel| panel.selected), Some(0));
 }
 
@@ -1890,6 +1965,7 @@ fn a_regenerated_secret_rebuilds_the_code() {
     fill(&mut rt, "expose-addr", "127.0.0.1:8080");
     click(&mut rt, "expose-add");
     click(&mut rt, "expose-0-share");
+    wait_share(&mut rt);
     let before = rt
         .state
         .share
@@ -1903,6 +1979,7 @@ fn a_regenerated_secret_rebuilds_the_code() {
     let reference = secret_reference(SecretScope::Expose, "", "console");
     rt.update(|s, _| s.generate_secret(&reference));
     rt.frame(1.0 / 60.0);
+    wait_share(&mut rt);
     let after = rt
         .state
         .share
@@ -1936,6 +2013,7 @@ fn the_share_panel_is_drawn_with_every_control() {
     fill(&mut rt, "expose-addr", "127.0.0.1:8080");
     click(&mut rt, "expose-add");
     click(&mut rt, "expose-0-share");
+    wait_share(&mut rt);
 
     let tree = nodes(&mut rt);
     for key in [
@@ -2063,6 +2141,7 @@ fn a_mode_switch_does_not_reuse_the_previous_servers_identity() {
 
     // In official mode the panel works, and its code names what the engine resolved.
     click(&mut rt, "expose-0-share");
+    wait_share(&mut rt);
     let official = rt
         .state
         .share
@@ -2094,6 +2173,7 @@ fn a_mode_switch_does_not_reuse_the_previous_servers_identity() {
         s.store.connection.self_hosted.node_id = Some("b".repeat(64));
     });
     rt.frame(1.0 / 60.0);
+    wait_share(&mut rt);
     let self_hosted = rt
         .state
         .share
@@ -2128,6 +2208,7 @@ fn a_rebuilt_code_drops_the_previous_save_notice() {
     fill(&mut rt, "expose-addr", "127.0.0.1:8080");
     click(&mut rt, "expose-add");
     click(&mut rt, "expose-0-share");
+    wait_share(&mut rt);
 
     let path =
         std::env::temp_dir().join(format!("meshly-share-rebuild-{}.png", std::process::id()));
@@ -2157,6 +2238,7 @@ fn a_rebuilt_code_drops_the_previous_save_notice() {
     let reference = secret_reference(SecretScope::Expose, "", "console");
     rt.update(|s, _| s.generate_secret(&reference));
     rt.frame(1.0 / 60.0);
+    wait_share(&mut rt);
     assert!(
         rt.state
             .share
@@ -6234,12 +6316,14 @@ fn a_save_that_finishes_after_switching_panels_lands_on_its_own_panel_only() {
     assert_eq!(rt.state.store.expose.len(), 2, "{:?}", rt.state.notice);
 
     rt.update(|s, _| s.open_share(PublishKind::Expose, "console"));
+    wait_share(&mut rt);
     let path = std::env::temp_dir().join(format!("meshly-share-switch-{}.png", std::process::id()));
     let _ = std::fs::remove_file(&path);
     // Press Save on "console" (the bytes and the panel identity are snapshotted here), then move to
     // the other row before the write answers.
     save_share(&mut rt, path.clone());
     rt.update(|s, _| s.open_share(PublishKind::Expose, "api"));
+    wait_share(&mut rt);
 
     // The write really did run: the file is on disk.
     let start = Instant::now();
@@ -6288,6 +6372,7 @@ fn a_saved_qr_png_is_private_to_the_user() {
     fill(&mut rt, "expose-addr", "127.0.0.1:8080");
     click(&mut rt, "expose-add");
     click(&mut rt, "expose-0-share");
+    wait_share(&mut rt);
 
     let path = std::env::temp_dir().join(format!("meshly-share-mode-{}.png", std::process::id()));
     let _ = std::fs::remove_file(&path);

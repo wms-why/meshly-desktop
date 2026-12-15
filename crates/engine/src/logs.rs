@@ -393,7 +393,8 @@ pub(crate) fn engine(level: LogLevel, message: impl Into<String>) {
 
 /// Prints one unified line to stderr on the calling thread, then hands the record to the writer
 /// actor. `stderr`, never `stdout`: headless tooling owns `stdout`.
-fn emit(record: LogRecord, print_console: bool) {
+fn emit(mut record: LogRecord, print_console: bool) {
+    record.message = redact_uuids(&record.message);
     let formatted = if print_console {
         let line = format_file_line(&record);
         eprint!("{line}");
@@ -778,6 +779,8 @@ impl LogActor {
 
     /// Sends a record best-effort, the same way the global bus does.
     pub fn publish(&self, record: LogRecord) {
+        let mut record = record;
+        record.message = redact_uuids(&record.message);
         let _ = self.tx.try_send(LogCommand::Record {
             record,
             formatted: None,
@@ -1111,13 +1114,21 @@ fn open_file(dir: &Path, path: &Path) -> io::Result<(File, u64)> {
     options.create(true).append(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        // Also creation-only: an existing file is never chmod-ed.
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         options.mode(0o600);
+        let file = options.open(path)?;
+        // A log file left by an older build was created 0644; tighten it on every open so the
+        // record of what this process did is owner-only even after an upgrade.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let len = file.metadata()?.len();
+        return Ok((file, len));
     }
-    let file = options.open(path)?;
-    let len = file.metadata()?.len();
-    Ok((file, len))
+    #[cfg(not(unix))]
+    {
+        let file = options.open(path)?;
+        let len = file.metadata()?.len();
+        Ok((file, len))
+    }
 }
 
 /// Removes files older than the seven days ending today (today plus the previous six). Only our
@@ -1322,6 +1333,50 @@ fn read_history(
 /// One record in the single-line format shared by disk files, stderr and clipboard copy:
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ LEVEL [source] target: message\n`, with `\r` / `\n` escaped inside
 /// the message so every record is one physical line.
+/// Replaces UUID-shaped identifiers in a log message. `meshly-core` and third-party crates do not
+/// know about the desktop's "a public uuid never reaches a log line" rule, so the bus enforces it
+/// at the boundary for every record, engine-written or captured.
+fn redact_uuids(message: &str) -> String {
+    const HALF: &str = "<uuid>";
+    let bytes = message.as_bytes();
+    let is_hex = |b: u8| b.is_ascii_hexdigit();
+    let is_uuid_byte = |b: u8| is_hex(b) || b == b'-';
+    let mut out = String::with_capacity(message.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if index + 36 <= bytes.len()
+            && is_uuid_at(bytes, index)
+            && (index == 0 || !is_uuid_byte(bytes[index - 1]))
+            && (index + 36 == bytes.len() || !is_uuid_byte(bytes[index + 36]))
+        {
+            out.push_str(HALF);
+            index += 36;
+            continue;
+        }
+        let Some(ch) = message[index..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+fn is_uuid_at(bytes: &[u8], start: usize) -> bool {
+    let candidate = &bytes[start..start + 36];
+    for (offset, byte) in candidate.iter().enumerate() {
+        let expected = matches!(offset, 8 | 13 | 18 | 23);
+        if expected {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn format_file_line(record: &LogRecord) -> String {
     format!(
         "{} {:<5} [{}] {}: {}\n",
@@ -2323,4 +2378,41 @@ mod tests {
             .expect("utf8 capture");
         assert_eq!(text, "pinned_span: inside a span\n");
     }
+    #[test]
+    fn a_uuid_is_redacted_from_every_record() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let actor = LogActor::start(None);
+        let viewer = actor.open_viewer(noop_waker(), 100);
+        let _ = wait_snapshot(&viewer);
+        let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        engine(LogLevel::Info, format!("serving https://{uuid}.meshly.example"));
+        let live = wait_live(&viewer, 1);
+        let record = live
+            .iter()
+            .find(|record| record.message.contains("serving"))
+            .expect("the line");
+        assert!(!record.message.contains(uuid), "{}", record.message);
+        assert!(record.message.contains("<uuid>"), "{}", record.message);
+        actor.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_file_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = temp_dir("perms");
+        let day = days_from_civil(2024, 8, 1);
+        let at = UNIX_EPOCH + Duration::from_secs((day * 86_400) as u64);
+        let target = root.join("new-logs");
+        let mut actor = LogActor::start(Some(target.clone()));
+        actor.publish(record(1, at, LogLevel::Info, LogSource::App, "private"));
+        barrier(&actor);
+        actor.shutdown();
+        let entries: Vec<_> = std::fs::read_dir(&target).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1, "one daily log file");
+        let mode = entries[0].metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a log file is owner-only");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

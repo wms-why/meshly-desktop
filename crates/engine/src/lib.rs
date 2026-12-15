@@ -61,6 +61,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,14 @@ pub use share::{
 /// them. Upstream asks embedders for a generous buffer: a dropped `Status` is recoverable (the
 /// next snapshot carries everything), a dropped `Phase` is not replayed.
 const CLIENT_EVENT_BUFFER: usize = 256;
+
+/// Hard bound on engine events waiting for the frame thread. A minimised window stops draining,
+/// and a busy desktop must not grow this queue without limit; snapshots (status and per-consumer
+/// rows) are merged in place instead of appended, so the newest state always survives.
+const ENGINE_EVENT_CAPACITY: usize = 512;
+
+/// Hard bound on queued engine jobs. The UI never blocks on a full queue.
+const ENGINE_JOB_CAPACITY: usize = 128;
 
 /// The serve thread's name (visible in a sampling profiler and in `sample`/`perf` output).
 const ENGINE_THREAD: &str = "meshly-engine";
@@ -663,13 +672,25 @@ pub enum PublisherPhase {
 }
 
 /// One public endpoint, keyed by **service name** (the same name the row carries).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PublisherRow {
     pub phase: PublisherPhase,
     /// The authoritative `https://{uuid}.{base domain}` from the server's own acknowledgement.
     /// Never assembled here: the base domain is the server's to name.
     pub public_url: Option<String>,
     pub last_error: Option<String>,
+}
+
+/// `public_url` embeds the service's public uuid, which is the address a stranger can reach and
+/// must not be printed by a `Debug` line or a panic message.
+impl fmt::Debug for PublisherRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PublisherRow")
+            .field("phase", &self.phase)
+            .field("public_url", &self.public_url.as_ref().map(|_| "\u{2026}"))
+            .field("last_error", &self.last_error)
+            .finish()
+    }
 }
 
 /// Everything the status plumbing carries: the control plane plus one row per consumer.
@@ -824,7 +845,7 @@ impl fmt::Debug for ExposeRow {
         f.debug_struct("ExposeRow")
             .field("name", &self.name)
             .field("local_addr", &self.local_addr)
-            .field("shared_secret", &self.shared_secret.as_str().len())
+            .field("shared_secret", &"\u{2026}")
             .field("groups", &self.groups)
             .field("uuid", &self.uuid.as_ref().map(|_| "\u{2026}"))
             .finish()
@@ -837,7 +858,7 @@ impl fmt::Debug for StaticRow {
             .field("name", &self.name)
             .field("root_dir", &self.root_dir)
             .field("allow_directory_listing", &self.allow_directory_listing)
-            .field("shared_secret", &self.shared_secret.as_str().len())
+            .field("shared_secret", &"\u{2026}")
             .field("groups", &self.groups)
             .field("uuid", &self.uuid.as_ref().map(|_| "\u{2026}"))
             .finish()
@@ -845,7 +866,7 @@ impl fmt::Debug for StaticRow {
 }
 
 /// One `[[ssh]]` row (provider side).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SshRow {
     pub name: String,
     pub local_addr: String,
@@ -856,8 +877,21 @@ pub struct SshRow {
     pub groups: Vec<String>,
 }
 
+impl fmt::Debug for SshRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshRow")
+            .field("name", &self.name)
+            .field("local_addr", &self.local_addr)
+            .field("shared_secret", &"\u{2026}")
+            .field("user", &self.user)
+            .field("keepalive_secs", &self.keepalive_secs)
+            .field("groups", &self.groups)
+            .finish()
+    }
+}
+
 /// One `[[consume]]` row.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConsumeRow {
     pub name: String,
     pub local_bind: String,
@@ -866,8 +900,19 @@ pub struct ConsumeRow {
     pub group: Option<String>,
 }
 
+impl fmt::Debug for ConsumeRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsumeRow")
+            .field("name", &self.name)
+            .field("local_bind", &self.local_bind)
+            .field("shared_secret", &"\u{2026}")
+            .field("group", &self.group)
+            .finish()
+    }
+}
+
 /// One `[[ssh_forward]]` row (consumer side).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SshForwardRow {
     pub name: String,
     pub local_bind: String,
@@ -876,6 +921,19 @@ pub struct SshForwardRow {
     pub keepalive_secs: Option<u64>,
     /// Group to resolve the provider in; `None` = the only joined group.
     pub group: Option<String>,
+}
+
+impl fmt::Debug for SshForwardRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshForwardRow")
+            .field("name", &self.name)
+            .field("local_bind", &self.local_bind)
+            .field("shared_secret", &"\u{2026}")
+            .field("user", &self.user)
+            .field("keepalive_secs", &self.keepalive_secs)
+            .field("group", &self.group)
+            .finish()
+    }
 }
 
 /// The test seam's sink: every [`BuiltTables`] the engine thread built, in order.
@@ -1062,7 +1120,7 @@ pub struct Engine {
 
 /// The channel pair between the UI thread and the serve thread, created once and kept.
 struct Link {
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::SyncSender<Job>,
     inbox: Arc<Mutex<Vec<EngineEvent>>>,
     waker: Arc<Mutex<Option<Waker>>>,
     /// The test seam's sink, shared with the worker thread.
@@ -1071,7 +1129,7 @@ struct Link {
 
 impl Link {
     fn send(&self, job: Job) -> bool {
-        self.jobs.send(job).is_ok()
+        self.jobs.try_send(job).is_ok()
     }
 }
 
@@ -1370,6 +1428,35 @@ impl Engine {
         }
     }
 
+    /// Stops the engine and waits at most `timeout` for the worker to finish teardown.
+    ///
+    /// Exit path only (quit / relaunch), never a frame: ordinary Stop stays asynchronous so the
+    /// UI thread never waits on I/O. Waiting here lets the endpoint release its port before the
+    /// process exits or the relaunch helper starts the next instance.
+    pub fn stop_blocking(&mut self, timeout: Duration) -> bool {
+        if self.link.is_none() {
+            self.phase = Phase::Stopped;
+            return true;
+        }
+        self.phase = Phase::Stopping;
+        let target = self.next_job();
+        if !self.send_job(Job::Stop { job: target }) {
+            self.phase = Phase::Stopped;
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll();
+            if self.done_job >= target {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// Sends a command. `Start`, `Stop`, `Apply` and the three pairing commands are real;
     /// `SetConsumer` is a toggle the store owns, and M2 applies the whole table with
     /// [`Engine::apply_services`] instead of mutating one row of a running engine.
@@ -1558,7 +1645,7 @@ impl Engine {
         if self.link.is_some() {
             return;
         }
-        let (jobs, jobs_rx) = mpsc::channel();
+        let (jobs, jobs_rx) = mpsc::sync_channel(ENGINE_JOB_CAPACITY);
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let waker = Arc::new(Mutex::new(None));
         let spy: SpySlot = Arc::new(Mutex::new(self.spy.clone()));
@@ -1636,11 +1723,17 @@ enum Running {
         driven: tokio::task::JoinHandle<Result<(), String>>,
         /// Drains `ClientEvent`s into the inbox until the engine closes its channel.
         pump: tokio::task::JoinHandle<()>,
+        /// Set by the driven task when `run` has returned and its final events were delivered,
+        /// so the next job reaps the finished handle instead of refusing to start.
+        completed: Arc<AtomicBool>,
     },
 }
 
 impl Worker {
     fn handle(&mut self, job: Job) {
+        // A run that ended between jobs (startup failure, TOFU mismatch) left its handle in
+        // `running`; reap it before the next command so Start/Stop sees the truth.
+        self.reap_finished();
         let id = job.id();
         match job {
             Job::Start { config, .. } => self.start(config, None),
@@ -1808,6 +1901,7 @@ impl Worker {
         // The run is accepted and the runtime is up, so this idle status belongs to it; emit it
         // before anything is spawned so no core event can arrive ahead of it.
         let status = idle_status(connection.clone(), dialling);
+        let idle = status.clone();
         self.connection = connection;
         self.dialling = dialling;
         self.emit(EngineEvent::Status(Box::new(status)));
@@ -1825,43 +1919,71 @@ impl Worker {
 
         let cancel = core_client::CancellationToken::new();
         let token = cancel.clone();
+        let cancel_check = cancel.clone();
+        let completed = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&completed);
+        let failure_inbox = Arc::clone(&self.inbox);
+        let failure_waker = Arc::clone(&self.waker);
         let auth = match config.auth_token.as_deref().map(str::trim) {
             Some(token) if !token.is_empty() => {
                 core_client::auth::AuthCredential::Bearer(token.to_owned())
             }
             _ => core_client::auth::AuthCredential::None,
         };
-        let mismatch_inbox = Arc::clone(&self.inbox);
-        let mismatch_waker = Arc::clone(&self.waker);
         let driven = handle.spawn(async move {
             let outcome = core_client::run_with_auth(client, auth, token, events).await;
             // `anyhow::Error` down to a `String` here: the UI shows the engine's message, and no
             // other part of this crate names an error type. The one exception is the TOFU verdict,
             // which is a *decision* the user has to make rather than a sentence to read: it is
             // taken apart here, on the engine thread, before the message is flattened.
-            match outcome {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    if let Some((url, cached, candidate)) = tofu_mismatch(&error) {
-                        deliver(
-                            &mismatch_inbox,
-                            &mismatch_waker,
-                            EngineEvent::TofuMismatch {
-                                url,
-                                cached,
-                                candidate,
-                            },
-                        );
-                    }
-                    Err(format!("{error:#}"))
+            let cancelled = cancel_check.is_cancelled();
+            let events = match &outcome {
+                Ok(()) => Vec::new(),
+                Err(error) => failure_events(error, cancelled),
+            };
+            done.store(true, Ordering::Release);
+            if !cancelled {
+                for event in events {
+                    deliver(&failure_inbox, &failure_waker, event);
+                }
+                if let Err(error) = &outcome {
+                    logs::engine(LogLevel::Error, format!("engine failed: {error:#}"));
+                    deliver(
+                        &failure_inbox,
+                        &failure_waker,
+                        EngineEvent::Status(Box::new(idle)),
+                    );
                 }
             }
+            outcome.map_err(|error| format!("{error:#}"))
         });
         self.running = Some(Running::Tunnels {
             cancel,
             driven,
             pump,
+            completed,
         });
+    }
+
+    /// Takes a finished driven task out of `running` so the next job sees an idle worker.
+    fn reap_finished(&mut self) {
+        let finished = matches!(
+            self.running.as_ref(),
+            Some(Running::Tunnels { completed, .. }) if completed.load(Ordering::Acquire)
+        );
+        if !finished {
+            return;
+        }
+        let Some(Running::Tunnels {
+            driven, pump, ..
+        }) = self.running.take()
+        else {
+            return;
+        };
+        if let Some(runtime) = self.runtime.as_ref() {
+            let _ = runtime.block_on(driven);
+            let _ = runtime.block_on(pump);
+        }
     }
 
     /// Pins the identity the user approved, then reconnects with the config that failed.
@@ -2013,6 +2135,7 @@ impl Worker {
                 cancel,
                 driven,
                 pump,
+                ..
             }) => {
                 cancel.cancel();
                 let outcome = match self.runtime.as_ref() {
@@ -2085,6 +2208,7 @@ impl Drop for Worker {
             cancel,
             driven,
             pump,
+            ..
         }) = self.running.take()
         else {
             return;
@@ -2103,7 +2227,7 @@ const FAILED_RUNTIME: &str = "the engine runtime is unavailable";
 /// runtime's threads by the pump task); never on the frame thread.
 fn deliver(inbox: &Mutex<Vec<EngineEvent>>, waker: &Mutex<Option<Waker>>, event: EngineEvent) {
     if let Ok(mut queued) = inbox.lock() {
-        queued.push(event);
+        push_bounded(&mut queued, event);
     }
     // Clone the waker out before calling it: it belongs to the app, and calling into foreign
     // code with our own lock held is how a deadlock starts.
@@ -2111,6 +2235,49 @@ fn deliver(inbox: &Mutex<Vec<EngineEvent>>, waker: &Mutex<Option<Waker>>, event:
     if let Some(wake) = wake {
         wake();
     }
+}
+
+/// Adds one event under the hard queue bound, merging the newest state snapshot instead of
+/// letting a minimised window accumulate old reports.
+fn push_bounded(queued: &mut Vec<EngineEvent>, event: EngineEvent) {
+    let merge = match &event {
+        EngineEvent::Status(_) => Some(0u8),
+        EngineEvent::ConfigError(_) => Some(1),
+        EngineEvent::ConfigWarning(_) => Some(2),
+        EngineEvent::Consumer { .. } => None,
+        _ => None,
+    };
+    match merge {
+        Some(_) => {
+            let same = |existing: &EngineEvent| {
+                matches!(
+                    (&event, existing),
+                    (EngineEvent::Status(_), EngineEvent::Status(_))
+                        | (EngineEvent::ConfigError(_), EngineEvent::ConfigError(_))
+                        | (EngineEvent::ConfigWarning(_), EngineEvent::ConfigWarning(_))
+                )
+            };
+            if let Some(slot) = queued.iter_mut().find(|existing| same(existing)) {
+                *slot = event;
+                return;
+            }
+        }
+        None => {
+            if let EngineEvent::Consumer { key, .. } = &event {
+                let key = key.clone();
+                if let Some(slot) = queued.iter_mut().find(|existing| {
+                    matches!(existing, EngineEvent::Consumer { key: k, .. } if *k == key)
+                }) {
+                    *slot = event;
+                    return;
+                }
+            }
+        }
+    }
+    if queued.len() >= ENGINE_EVENT_CAPACITY {
+        queued.remove(0);
+    }
+    queued.push(event);
 }
 
 /// The status of an engine that is not on the network: no session, no rows, and the control plane
@@ -2388,6 +2555,25 @@ impl BuiltTables {
             validated: false,
             error: None,
         }
+    }
+}
+
+/// The events a non-cancelled `run` failure leaves for the UI: a TOFU mismatch is a decision
+/// (surface it, then report the safe stopped state), every other startup failure is `Failed`.
+fn failure_events(error: &anyhow::Error, cancelled: bool) -> Vec<EngineEvent> {
+    if cancelled {
+        return Vec::new();
+    }
+    match tofu_mismatch(error) {
+        Some((url, cached, candidate)) => vec![
+            EngineEvent::TofuMismatch {
+                url,
+                cached,
+                candidate,
+            },
+            EngineEvent::Phase(Phase::Stopped),
+        ],
+        None => vec![EngineEvent::Phase(Phase::Failed(format!("{error:#}")))],
     }
 }
 
@@ -4406,4 +4592,161 @@ mod tests {
             other => panic!("bytes that are not an image are not a code: {other:?}"),
         }
     }
+    /// A startup failure inside `run` must reach the UI as `Failed`, not leave the handle stuck in
+    /// `Running`; the worker also has to reap the finished task so a later Start is accepted.
+    #[test]
+    fn a_startup_failure_reaches_the_ui_and_clears_the_worker() {
+        let identity = temp_identity("startup-failure");
+        let mut engine = Engine::new();
+        engine.configure(EngineConfig {
+            identity_path: Some(identity),
+            server: ServerTarget::SelfHosted {
+                url: Some("http://127.0.0.1:1".to_owned()),
+                node_id: None,
+                addrs: Vec::new(),
+                relay_url: None,
+            },
+            group_token: Some("group".to_owned()),
+            ..EngineConfig::default()
+        });
+        engine.start();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            engine.poll();
+            if matches!(engine.phase(), Phase::Failed(_)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "startup failure never reached the UI: {:?}",
+                engine.phase()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(engine.phase(), Phase::Failed(message) if !message.is_empty()),
+            "{:?}",
+            engine.phase()
+        );
+        // The worker reaped the finished run: another Start is accepted (and fails again the same
+        // way) instead of being ignored because `running` was never cleared.
+        engine.start();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            engine.poll();
+            if matches!(engine.phase(), Phase::Failed(_)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the second start was stuck: {:?}",
+                engine.phase()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(engine.stop_blocking(Duration::from_secs(5)));
+        assert_eq!(engine.phase(), &Phase::Stopped);
+    }
+
+    /// TOFU is a decision, not a failure sentence: the mismatch surfaces and the engine leaves the
+    /// running phase for `Stopped`; every other error becomes `Failed`.
+    #[test]
+    fn a_tofu_mismatch_failure_maps_to_stopped_after_the_decision() {
+        let error = anyhow::Error::new(meshly_core_common::discovery::DiscoveryError::TofuMismatch {
+            url: "https://mesh.mycorp.com".to_owned(),
+            cached: "a".repeat(64),
+            candidate: "b".repeat(64),
+        })
+        .context("resolve the control plane");
+        let events = failure_events(&error, false);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::TofuMismatch { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EngineEvent::Phase(Phase::Stopped))),
+            "{events:?}"
+        );
+        assert!(!events.iter().any(|event| matches!(event, EngineEvent::Phase(Phase::Failed(_)))));
+        assert!(failure_events(&error, true).is_empty(), "a cancelled run is Stop's to report");
+
+        let plain = anyhow::anyhow!("the endpoint is down");
+        assert!(matches!(
+            failure_events(&plain, false).as_slice(),
+            [EngineEvent::Phase(Phase::Failed(message))] if message.contains("endpoint is down")
+        ));
+    }
+
+    #[test]
+    fn the_event_inbox_is_bounded_and_merges_latest_snapshots() {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let waker = Arc::new(Mutex::new(None));
+        for index in 0..(ENGINE_EVENT_CAPACITY + 32) {
+            let mut status = idle_status(
+                ConnectionStatus {
+                    url: Some(format!("https://{index}.example")),
+                    ..ConnectionStatus::default()
+                },
+                false,
+            );
+            status.control.last_registered_at_ms = Some(index as i64);
+            deliver(&inbox, &waker, EngineEvent::Status(Box::new(status)));
+        }
+        {
+            let queued = inbox.lock().expect("inbox");
+            let statuses: Vec<_> = queued
+                .iter()
+                .filter_map(|event| match event {
+                    EngineEvent::Status(status) => status.control.last_registered_at_ms,
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                statuses,
+                vec![(ENGINE_EVENT_CAPACITY + 31) as i64],
+                "only the newest status snapshot remains"
+            );
+        }
+        for index in 0..(ENGINE_EVENT_CAPACITY * 2) {
+            deliver(&inbox, &waker, EngineEvent::Done { job: index as u64 });
+        }
+        assert!(inbox.lock().expect("inbox").len() <= ENGINE_EVENT_CAPACITY);
+    }
+
+    #[test]
+    fn stop_blocking_waits_for_the_worker_and_is_bounded() {
+        let mut idle = Engine::new();
+        assert!(idle.stop_blocking(Duration::from_millis(50)));
+        assert_eq!(idle.phase(), &Phase::Stopped);
+
+        let mut engine = Engine::new();
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("stop-blocking")),
+            ..EngineConfig::default()
+        });
+        engine.start();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        assert!(engine.stop_blocking(Duration::from_secs(5)));
+        assert_eq!(engine.phase(), &Phase::Stopped);
+    }
+
+    #[test]
+    fn rows_and_publisher_urls_never_print_secrets_or_uuids() {
+        let debug = format!("{:?}", tables());
+        assert!(!debug.contains("s3cret"), "{debug}");
+        let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let row = PublisherRow {
+            phase: PublisherPhase::Published,
+            public_url: Some(format!("https://{uuid}.meshly.example")),
+            last_error: None,
+        };
+        let debug = format!("{row:?}");
+        assert!(!debug.contains(uuid), "{debug}");
+    }
+
 }

@@ -29,7 +29,7 @@ use rune::login_item::{self, LoginItemStatus};
 use rune::{Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Waker};
 
 use crate::i18n::{t, tf, tn};
-use crate::state::PublishKind;
+use crate::state::{PublishKind, ShareReady, ShareUnavailable};
 
 /// The app's reverse-DNS id: the bundle identifier `scripts/mac-app` writes, the tray's name on
 /// Linux, the login item's file name off macOS, and the notification identity on Windows.
@@ -115,12 +115,24 @@ pub struct SavedShare {
 /// A task's answer for a file it was asked to write.
 pub type SavedFile = (SavedShare, Result<PathBuf, String>);
 
+/// A share encode answer tagged with the input stamp that asked for it.
+pub type ShareAnswer = (u64, Result<ShareReady, ShareUnavailable>);
+
+/// Hard bound on one-off answers and tray actions waiting for the frame thread.
+const SYSTEM_INBOX_CAPACITY: usize = 64;
+const SHARE_RESULT_CAPACITY: usize = 16;
+const TRAY_ACTION_CAPACITY: usize = 32;
+
 /// What a task thread reports back.
 enum Message {
     Login(Result<LoginItemStatus, String>),
     /// A file a task wrote for the user (the share panel's QR PNG): which panel asked, the path it
     /// landed on, or why it did not.
     Saved(SavedFile),
+    /// The tray PNG finished decoding off the frame thread.
+    TrayIcon(Result<TrayIcon, String>),
+    /// A share invite finished encoding off the frame thread.
+    Share(u64, Result<ShareReady, ShareUnavailable>),
 }
 
 /// The app's handle to everything outside the window.
@@ -146,6 +158,12 @@ pub struct System {
     frame_tries: u8,
     /// The last file a task wrote, waiting for `take_saved`, with the panel that asked for it.
     saved: Option<SavedFile>,
+    /// The tray icon decode result, until the frame that installs it.
+    tray_icon: Option<Result<TrayIcon, String>>,
+    /// Whether the tray PNG decode was already requested (it runs once per process).
+    tray_decode_started: bool,
+    /// Finished share encodes, drained by `State::poll`.
+    share_results: Vec<ShareAnswer>,
 }
 
 impl Default for System {
@@ -169,6 +187,9 @@ impl System {
             tray_due: false,
             frame_tries: 0,
             saved: None,
+            tray_icon: None,
+            tray_decode_started: false,
+            share_results: Vec::new(),
         }
     }
 
@@ -189,6 +210,17 @@ impl System {
         // The tray waits for `poll`: macOS's frame autosave names *every* window and the tray's
         // status-bar window would be one of them (see `poll`).
         self.tray_due = true;
+        if !self.tray_decode_started && self.tray.is_none() {
+            self.tray_decode_started = true;
+            let inbox = Arc::clone(&self.inbox);
+            let waker = Arc::clone(&self.waker);
+            let spawned = rune::task::spawn("meshly-tray-icon", move || {
+                report(&inbox, &waker, Message::TrayIcon(decode_tray_icon()));
+            });
+            if let Err(error) = spawned {
+                self.tray_icon = Some(Err(error.to_string()));
+            }
+        }
         if self.login.status.is_none() && !self.login.busy {
             self.read_login();
         }
@@ -271,9 +303,20 @@ impl System {
             self.frame_tries += 1;
             if self.framed || self.frame_tries > 1 || rune::is_headless() || cfg!(test) {
                 if self.tray.is_none() {
-                    self.tray = install_tray(Arc::clone(&self.actions), Arc::clone(&self.waker));
+                    if let Some(result) = self.tray_icon.take() {
+                        match result {
+                            Ok(icon) => {
+                                self.tray = install_tray(icon, Arc::clone(&self.actions), Arc::clone(&self.waker));
+                            }
+                            Err(error) => {
+                                tracing::warn!("tray icon unavailable: {error}");
+                            }
+                        }
+                        self.tray_due = false;
+                    }
+                } else {
+                    self.tray_due = false;
                 }
-                self.tray_due = false;
             }
         }
         let answers = match self.inbox.lock() {
@@ -285,6 +328,13 @@ impl System {
             match message {
                 Message::Login(result) => self.finish_login(result),
                 Message::Saved(result) => self.saved = Some(result),
+                Message::TrayIcon(result) => self.tray_icon = Some(result),
+                Message::Share(stamp, result) => {
+                    if self.share_results.len() >= SHARE_RESULT_CAPACITY {
+                        let _ = self.share_results.remove(0);
+                    }
+                    self.share_results.push((stamp, result));
+                }
             }
         }
         had_answers
@@ -323,11 +373,47 @@ impl System {
         self.saved.take()
     }
 
+    /// Encodes one share invite off the frame thread: QR drawing, PNG compression and a Rune
+    /// pixel handle are CPU work that must not cost a frame. The answer is tagged with `stamp` so
+    /// a result for inputs the user already changed is ignored.
+    pub fn encode_share(&mut self, stamp: u64, request: meshly_engine::ServiceShareRequest) {
+        let inbox = Arc::clone(&self.inbox);
+        let waker = Arc::clone(&self.waker);
+        let spawned = rune::task::spawn("meshly-share", move || {
+            let outcome = match meshly_engine::encode_service_share(&request) {
+                Ok(bundle) => {
+                    let pixels = rune::Pixels::from_rgba(
+                        bundle.qr_width,
+                        bundle.qr_height,
+                        bundle.qr_rgba.clone(),
+                    );
+                    Ok(ShareReady { bundle, pixels })
+                }
+                Err(error) => Err(ShareUnavailable::Error(error.to_string())),
+            };
+            report(&inbox, &waker, Message::Share(stamp, outcome));
+        });
+        if let Err(error) = spawned {
+            if self.share_results.len() >= SHARE_RESULT_CAPACITY {
+                let _ = self.share_results.remove(0);
+            }
+            self.share_results.push((
+                stamp,
+                Err(ShareUnavailable::Error(error.to_string())),
+            ));
+        }
+    }
+
+    /// Finished share encodes since the previous frame.
+    pub fn take_share_results(&mut self) -> Vec<ShareAnswer> {
+        std::mem::take(&mut self.share_results)
+    }
+
     /// Queues an action as if the tray had picked it. A seam for tests and previews: the tray's
     /// own handler feeds this same queue, and `State::poll` cannot tell the two apart.
     pub fn inject_action(&mut self, action: TrayAction) {
         if let Ok(mut queued) = self.actions.lock() {
-            queued.push(action);
+            push_action(&mut queued, action);
         }
     }
 
@@ -449,12 +535,45 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// to the app, and calling into foreign code with our own lock held is how a deadlock starts.
 fn report(inbox: &Mutex<Vec<Message>>, waker: &Mutex<Option<Waker>>, message: Message) {
     if let Ok(mut queued) = inbox.lock() {
-        queued.push(message);
+        push_message(&mut queued, message);
     }
     let wake = waker.lock().ok().and_then(|slot| slot.clone());
     if let Some(wake) = wake {
         wake();
     }
+}
+
+/// Queues one one-off answer under the hard bound, merging repeated login/tray/save snapshots.
+fn push_message(queued: &mut Vec<Message>, message: Message) {
+    let snapshot = |existing: &Message| {
+        matches!(
+            (&message, existing),
+            (Message::Login(_), Message::Login(_))
+                | (Message::Saved(_), Message::Saved(_))
+                | (Message::TrayIcon(_), Message::TrayIcon(_))
+        )
+    };
+    let coalesce = matches!(
+        &message,
+        Message::Login(_) | Message::Saved(_) | Message::TrayIcon(_)
+    );
+    if coalesce
+        && let Some(slot) = queued.iter_mut().find(|existing| snapshot(existing))
+    {
+        *slot = message;
+        return;
+    }
+    if queued.len() >= SYSTEM_INBOX_CAPACITY {
+        queued.remove(0);
+    }
+    queued.push(message);
+}
+
+fn push_action(queued: &mut Vec<TrayAction>, action: TrayAction) {
+    if queued.len() >= TRAY_ACTION_CAPACITY {
+        queued.remove(0);
+    }
+    queued.push(action);
 }
 
 /// The tray's menu for the current state.
@@ -480,18 +599,21 @@ fn menu_items(status: &str, running: bool, live: usize) -> Vec<TrayItem> {
     items
 }
 
-/// Puts the icon up. `None` when the platform has no tray or the icon cannot be drawn — the app
-/// carries on without one, which is a smaller failure than a window that never opens.
-fn install_tray(actions: Arc<Mutex<Vec<TrayAction>>>, waker: Arc<Mutex<Option<Waker>>>) -> Option<Tray> {
-    // The app's own icon, the same PNG the bundle will use (`meshly-client`'s canonical
-    // `128x128.png`, copied here because the tray needs bytes at compile time).
-    let icon = match TrayIcon::from_png_resized(include_bytes!("../assets/tray.png"), 22) {
-        Ok(icon) => icon,
-        Err(error) => {
-            tracing::warn!("tray icon unavailable: {error}");
-            return None;
-        }
-    };
+/// The app's own icon, the same PNG the bundle will use (`meshly-client`'s canonical
+/// `128x128.png`, copied here because the tray needs bytes at compile time). Decoding happens on a
+/// task thread; only the OS tray call runs on the frame thread.
+fn decode_tray_icon() -> Result<TrayIcon, String> {
+    TrayIcon::from_png_resized(include_bytes!("../assets/tray.png"), 22)
+        .map_err(|error| error.to_string())
+}
+
+/// Puts the icon up. `None` when the platform has no tray. The caller hands in an already-decoded
+/// icon so the frame thread never decompresses or resizes a PNG.
+fn install_tray(
+    icon: TrayIcon,
+    actions: Arc<Mutex<Vec<TrayAction>>>,
+    waker: Arc<Mutex<Option<Waker>>>,
+) -> Option<Tray> {
     let handler = move |event: TrayEvent| {
         let action = match event {
             // A plain click on the icon opens the window; the menu is the secondary click, which
@@ -513,7 +635,7 @@ fn install_tray(actions: Arc<Mutex<Vec<TrayAction>>>, waker: Arc<Mutex<Option<Wa
         if let Some(action) = action
             && let Ok(mut queued) = actions.lock()
         {
-            queued.push(action);
+            push_action(&mut queued, action);
         }
         let wake = waker.lock().ok().and_then(|slot| slot.clone());
         if let Some(wake) = wake {
@@ -546,8 +668,7 @@ mod tests {
     /// image Rune cannot decode. This is what catches a re-exported asset that is not a PNG.
     #[test]
     fn the_tray_icon_decodes() {
-        let icon = TrayIcon::from_png_resized(include_bytes!("../assets/tray.png"), 22)
-            .expect("the tray icon is a PNG Rune can resize");
+        let icon = decode_tray_icon().expect("the tray icon is a PNG Rune can resize");
         let _ = icon;
     }
 
@@ -651,4 +772,28 @@ mod tests {
         assert!(running.iter().any(|item| matches!(item, TrayItem::Action { id, .. } if id == "stop")));
         assert!(running.iter().any(|item| matches!(item, TrayItem::Action { label, .. } if label == "2 services")));
     }
+    #[test]
+    fn one_off_answers_and_tray_actions_have_hard_bounds() {
+        let inbox = Mutex::new(Vec::new());
+        for index in 0..(SYSTEM_INBOX_CAPACITY + 20) {
+            push_message(
+                &mut inbox.lock().expect("inbox"),
+                Message::Share(index as u64, Err(ShareUnavailable::MissingServer)),
+            );
+        }
+        let queued = inbox.lock().expect("inbox");
+        assert!(queued.len() <= SYSTEM_INBOX_CAPACITY, "{}", queued.len());
+        assert!(matches!(
+            queued.last(),
+            Some(Message::Share(stamp, _)) if *stamp as usize == SYSTEM_INBOX_CAPACITY + 19
+        ));
+        drop(queued);
+
+        let mut actions = Vec::new();
+        for _ in 0..(TRAY_ACTION_CAPACITY + 10) {
+            push_action(&mut actions, TrayAction::Open);
+        }
+        assert_eq!(actions.len(), TRAY_ACTION_CAPACITY);
+    }
+
 }

@@ -169,7 +169,7 @@
   "preferences.worker.invalid": "Not saved.",
   "preferences.worker.error.empty": "An address is required.",
   "preferences.worker.error.host": "That is not a URL with a host, for example https://example.com.",
-  "preferences.worker.error.scheme": "The address must start with http:// or https://.",
+  "preferences.worker.error.scheme": "The address must use https:// (http:// is only allowed for loopback).",
   "preferences.worker.error.query": "Drop the ?query or #fragment: only the origin is kept.",
   "preferences.logs.title": "Log",
   "preferences.logs.help": "View what the app and engine logged. Captured lines are also written to a daily log file kept for 7 days.",

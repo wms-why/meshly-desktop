@@ -41,6 +41,9 @@ pub(crate) const HANDOFF_TIMEOUT: Duration = Duration::from_secs(60);
 /// under 4 KiB; anything larger is malformed or hostile.
 const REQUEST_BUF_BYTES: usize = 4096;
 
+/// A local slow client cannot hold the one-shot sign-in listener for longer than this.
+const CALLBACK_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// What the worker and the handoff task both need: the inbox, the waker, and the two pieces of
 /// state a spawned task has to report into.
 #[derive(Clone)]
@@ -577,7 +580,7 @@ async fn handoff(
         return fail(&shared, format!("could not open the browser: {error}"));
     }
 
-    let token = match timeout(HANDOFF_TIMEOUT, wait_for_callback(&listener, &state)).await {
+    let token = match timeout(HANDOFF_TIMEOUT, wait_for_callback(&listener, &state, port)).await {
         Err(_) => {
             return fail(
                 &shared,
@@ -660,8 +663,23 @@ const MAX_STRAY_CALLBACKS: usize = 32;
 
 /// Waits for the one callback that carries both a token and our CSRF state.
 /// Every other request gets a 400 and the wait continues, bounded so a local
-/// flood cannot keep the handoff alive forever.
-async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Result<String, String> {
+/// flood cannot keep the handoff alive forever. Each connection has its own read timeout so one
+/// stalled local socket cannot starve the real browser callback.
+async fn wait_for_callback(
+    listener: &TcpListener,
+    expected_state: &str,
+    port: u16,
+) -> Result<String, String> {
+    wait_for_callback_with_timeout(listener, expected_state, port, CALLBACK_READ_TIMEOUT).await
+}
+
+async fn wait_for_callback_with_timeout(
+    listener: &TcpListener,
+    expected_state: &str,
+    port: u16,
+    read_timeout: Duration,
+) -> Result<String, String> {
+    let expected_host = format!("127.0.0.1:{port}");
     let mut strays = 0usize;
     loop {
         if strays >= MAX_STRAY_CALLBACKS {
@@ -671,25 +689,58 @@ async fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Resu
             .accept()
             .await
             .map_err(|error| format!("the loopback connection failed: {error}"))?;
-        let (route, token, state) = read_callback(&mut stream).await;
-        let accepted = route == "/auth/callback"
-            && state.as_deref() == Some(expected_state)
-            && token.is_some();
+        let request = match timeout(read_timeout, read_callback(&mut stream)).await {
+            Ok(request) => request,
+            Err(_) => {
+                strays += 1;
+                let _ = timeout(read_timeout, write_page(&mut stream, 400)).await;
+                continue;
+            }
+        };
+        let accepted = callback_token(&request, expected_state, &expected_host);
         // The browser gets its answer either way: "done", or a 400 it can report.
-        let _ = write_page(&mut stream, if accepted { 200 } else { 400 }).await;
-        if accepted {
-            return Ok(token.expect("accepted callbacks have a token"));
+        let status = if accepted.is_some() { 200 } else { 400 };
+        let _ = timeout(read_timeout, write_page(&mut stream, status)).await;
+        if let Some(token) = accepted {
+            return Ok(token);
         }
         strays += 1;
     }
 }
 
-/// Reads the first request line and returns `(route, token, state)`.
+/// One parsed loopback request head.
+#[derive(Default)]
+struct CallbackRequest {
+    method: String,
+    route: String,
+    token: Option<String>,
+    state: Option<String>,
+    host: Option<String>,
+}
+
+/// The token a request may redeem, or `None` when it is not the callback we are waiting for.
+fn callback_token(
+    request: &CallbackRequest,
+    expected_state: &str,
+    expected_host: &str,
+) -> Option<String> {
+    let token = request.token.as_deref()?;
+    let accepted = request.method.eq_ignore_ascii_case("GET")
+        && request.route == "/auth/callback"
+        && request
+            .host
+            .as_deref()
+            .is_some_and(|host| host.eq_ignore_ascii_case(expected_host))
+        && request.state.as_deref() == Some(expected_state)
+        && !token.is_empty();
+    accepted.then(|| token.to_owned())
+}
+
+/// Reads the request head and parses method, route, `Host` and the decoded query parameters.
 ///
-/// We speak no more HTTP than the head: no keep-alive, no body, no header
-/// validation. Token/state values are alphanumeric/hex, so they need no URL
-/// decoding.
-async fn read_callback(stream: &mut TcpStream) -> (String, Option<String>, Option<String>) {
+/// We speak no more HTTP than the head: no keep-alive, no body. The read itself is wrapped in a
+/// short timeout by the caller.
+async fn read_callback(stream: &mut TcpStream) -> CallbackRequest {
     let mut buffer = vec![0u8; REQUEST_BUF_BYTES];
     let mut filled = 0;
     while filled < buffer.len() {
@@ -697,7 +748,7 @@ async fn read_callback(stream: &mut TcpStream) -> (String, Option<String>, Optio
             break;
         }
         let Ok(read) = stream.read(&mut buffer[filled..]).await else {
-            return (String::new(), None, None);
+            return CallbackRequest::default();
         };
         if read == 0 {
             break;
@@ -705,16 +756,27 @@ async fn read_callback(stream: &mut TcpStream) -> (String, Option<String>, Optio
         filled += read;
     }
     let Ok(request) = std::str::from_utf8(&buffer[..filled]) else {
-        return (String::new(), None, None);
+        return CallbackRequest::default();
     };
-    let Some(first_line) = request.lines().next() else {
-        return (String::new(), None, None);
+    parse_callback(request)
+}
+
+fn parse_callback(request: &str) -> CallbackRequest {
+    let mut lines = request.lines();
+    let Some(first_line) = lines.next() else {
+        return CallbackRequest::default();
     };
     let mut parts = first_line.split_whitespace();
-    let _method = parts.next();
+    let method = parts.next().unwrap_or_default().to_owned();
     let Some(target) = parts.next() else {
-        return (String::new(), None, None);
+        return CallbackRequest::default();
     };
+    let host = lines.find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case("host")
+            .then(|| value.trim().to_owned())
+    });
     let (route, query) = target.split_once('?').unwrap_or((target, ""));
     let mut token = None;
     let mut state = None;
@@ -722,13 +784,60 @@ async fn read_callback(stream: &mut TcpStream) -> (String, Option<String>, Optio
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        match key {
-            "token" if !value.is_empty() => token = Some(value.to_owned()),
-            "state" if !value.is_empty() => state = Some(value.to_owned()),
+        match percent_decode(key).as_str() {
+            "token" if !value.is_empty() => token = Some(percent_decode(value)),
+            "state" if !value.is_empty() => state = Some(percent_decode(value)),
             _ => {}
         }
     }
-    (route.to_owned(), token, state)
+    CallbackRequest {
+        method,
+        route: route.to_owned(),
+        token,
+        state,
+        host,
+    }
+}
+
+/// Decodes `%XX` escapes and `+` in a query component. Invalid escapes are kept verbatim so a
+/// malformed request cannot panic or silently become a valid token.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = |byte: u8| -> Option<u8> {
+                    match byte {
+                        b'0'..=b'9' => Some(byte - b'0'),
+                        b'a'..=b'f' => Some(byte - b'a' + 10),
+                        b'A'..=b'F' => Some(byte - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                match (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi << 4) | lo);
+                        index += 3;
+                    }
+                    _ => {
+                        out.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -758,6 +867,8 @@ async fn write_page(stream: &mut TcpStream, status: u16) -> std::io::Result<()> 
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: text/html; charset=utf-8\r\n\
          Content-Length: {length}\r\n\
+         Cache-Control: no-store\r\n\
+         Pragma: no-cache\r\n\
          Connection: close\r\n\
          \r\n\
          {body}",
@@ -835,5 +946,86 @@ mod tests {
             export_cookie(&jar, &Endpoint::new("https://meshly.example")),
             None
         );
+    }
+
+    #[test]
+    fn a_callback_needs_get_the_loopback_host_and_decoded_parameters() {
+        let request = parse_callback(
+            "GET /auth/callback?token=abc%2D123&state=de%66 HTTP/1.1\r\nHost: 127.0.0.1:4321\r\n\r\n",
+        );
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.route, "/auth/callback");
+        assert_eq!(request.token.as_deref(), Some("abc-123"));
+        assert_eq!(request.state.as_deref(), Some("def"));
+        assert_eq!(request.host.as_deref(), Some("127.0.0.1:4321"));
+        assert_eq!(
+            callback_token(&request, "def", "127.0.0.1:4321").as_deref(),
+            Some("abc-123")
+        );
+        // POST, a foreign Host and a mismatched state are all refused.
+        let post = parse_callback(
+            "POST /auth/callback?token=abc&state=def HTTP/1.1\r\nHost: 127.0.0.1:4321\r\n\r\n",
+        );
+        assert_eq!(callback_token(&post, "def", "127.0.0.1:4321"), None);
+        let foreign = parse_callback(
+            "GET /auth/callback?token=abc&state=def HTTP/1.1\r\nHost: evil.example:4321\r\n\r\n",
+        );
+        assert_eq!(callback_token(&foreign, "def", "127.0.0.1:4321"), None);
+        assert_eq!(callback_token(&request, "other", "127.0.0.1:4321"), None);
+    }
+
+    /// A slow local socket gets the short per-connection read timeout, so a second real callback
+    /// still completes promptly.
+    #[test]
+    fn a_stalled_callback_connection_cannot_block_the_real_one() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            // Stalled client: connects and sends nothing.
+            let slow = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("slow connect");
+            // Real callback arrives shortly after the read timeout would have expired.
+            let responder = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("callback connect");
+                let request = format!(
+                    "GET /auth/callback?token=good&state=abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                );
+                client
+                    .write_all(request.as_bytes())
+                    .await
+                    .expect("write callback");
+                let mut response = Vec::new();
+                let _ = client.read_to_end(&mut response).await;
+                String::from_utf8_lossy(&response).into_owned()
+            });
+            let token = timeout(
+                Duration::from_millis(600),
+                wait_for_callback_with_timeout(
+                    &listener,
+                    "abc",
+                    port,
+                    Duration::from_millis(40),
+                ),
+            )
+            .await
+            .expect("the stalled connection must not block")
+            .expect("a valid callback");
+            assert_eq!(token, "good");
+            let response = responder.await.expect("responder");
+            assert!(response.contains("200 OK"), "{response}");
+            assert!(
+                response.contains("Cache-Control: no-store"),
+                "the callback page is never cached: {response}"
+            );
+            drop(slow);
+        });
     }
 }

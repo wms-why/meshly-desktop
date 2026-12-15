@@ -86,7 +86,7 @@ impl fmt::Display for EndpointError {
         match self {
             EndpointError::Empty => f.write_str("the address is empty"),
             EndpointError::MissingHost => f.write_str("the address has no host"),
-            EndpointError::Scheme => f.write_str("the address must start with http:// or https://"),
+            EndpointError::Scheme => f.write_str("the address must use https:// (http:// is only allowed on loopback)"),
             EndpointError::NotAnOrigin => {
                 f.write_str("the address must not carry a query or a fragment")
             }
@@ -118,7 +118,12 @@ impl Endpoint {
         }
         let url = reqwest::Url::parse(trimmed).map_err(|_| EndpointError::MissingHost)?;
         match url.scheme() {
-            "http" | "https" => {}
+            "http" => {
+                if !url.host_str().is_some_and(is_loopback_host) {
+                    return Err(EndpointError::Scheme);
+                }
+            }
+            "https" => {}
             _ => return Err(EndpointError::Scheme),
         }
         if url.host_str().is_none_or(str::is_empty) {
@@ -150,6 +155,19 @@ impl Endpoint {
     pub fn origin(&self) -> &str {
         self.normalized()
     }
+}
+
+/// Whether `host` names this machine. Plain `http://` would put the session cookie in the clear;
+/// it is only accepted for loopback, where the packet never leaves the host.
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Who is signed in, as `/api/auth/get-session` reports it.
@@ -448,15 +466,19 @@ impl fmt::Debug for Event {
     }
 }
 
+/// Hard bound on queued net jobs and on events waiting for the frame thread.
+const NET_JOB_CAPACITY: usize = 64;
+const NET_EVENT_CAPACITY: usize = 512;
+
 /// The channel pair between the UI thread and the net thread, created on the first command.
 struct Link {
-    jobs: mpsc::Sender<Command>,
+    jobs: mpsc::SyncSender<Command>,
     inbox: Arc<Mutex<Vec<Event>>>,
 }
 
 impl Link {
     fn send(&self, command: Command) -> bool {
-        self.jobs.send(command).is_ok()
+        self.jobs.try_send(command).is_ok()
     }
 }
 
@@ -464,12 +486,55 @@ impl Link {
 /// to the app, and calling into foreign code with our own lock held is how a deadlock starts.
 fn deliver(inbox: &Mutex<Vec<Event>>, waker: &Mutex<Option<Waker>>, event: Event) {
     if let Ok(mut queued) = inbox.lock() {
-        queued.push(event);
+        push_bounded(&mut queued, event);
     }
     let wake = waker.lock().ok().and_then(|slot| slot.clone());
     if let Some(wake) = wake {
         wake();
     }
+}
+
+/// Queues one event under the hard bound, merging the newest state snapshot (session, cookie,
+/// lists, sign-in phase, failure) instead of letting a minimised window accumulate old copies.
+fn push_bounded(queued: &mut Vec<Event>, event: Event) {
+    let snapshot = matches!(
+        &event,
+        Event::Session(_)
+            | Event::Cookie(_)
+            | Event::Services(_)
+            | Event::Devices(_)
+            | Event::Groups(_)
+            | Event::Entitlement(_)
+            | Event::SignIn(_)
+            | Event::SessionExpired
+            | Event::DeviceFailed(_)
+            | Event::Failed(_)
+    );
+    if snapshot {
+        let same = |existing: &Event| {
+            matches!(
+                (&event, existing),
+                (Event::Session(_), Event::Session(_))
+                    | (Event::Cookie(_), Event::Cookie(_))
+                    | (Event::Services(_), Event::Services(_))
+                    | (Event::Devices(_), Event::Devices(_))
+                    | (Event::Groups(_), Event::Groups(_))
+                    | (Event::Entitlement(_), Event::Entitlement(_))
+                    | (Event::SignIn(_), Event::SignIn(_))
+                    | (Event::SessionExpired, Event::SessionExpired)
+                    | (Event::DeviceFailed(_), Event::DeviceFailed(_))
+                    | (Event::Failed(_), Event::Failed(_))
+            )
+        };
+        if let Some(slot) = queued.iter_mut().find(|existing| same(existing)) {
+            *slot = event;
+            return;
+        }
+    }
+    if queued.len() >= NET_EVENT_CAPACITY {
+        queued.remove(0);
+    }
+    queued.push(event);
 }
 
 /// The client handle the app holds in its `State`.
@@ -961,7 +1026,7 @@ impl Client {
         if self.link.is_some() || !self.enabled {
             return;
         }
-        let (jobs, jobs_rx) = mpsc::channel();
+        let (jobs, jobs_rx) = mpsc::sync_channel(NET_JOB_CAPACITY);
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let waker = Arc::clone(&self.waker);
         let mut worker = worker::Worker::new(
@@ -1018,6 +1083,19 @@ mod tests {
             Endpoint::try_new("https://meshly.example/?x=1"),
             Err(EndpointError::NotAnOrigin)
         );
+        // Plain http is only for loopback; a remote origin must be https so the cookie is never
+        // sent in the clear.
+        assert_eq!(
+            Endpoint::try_new("http://meshly.example"),
+            Err(EndpointError::Scheme)
+        );
+        assert_eq!(
+            Endpoint::try_new("http://203.0.113.7:8080"),
+            Err(EndpointError::Scheme)
+        );
+        assert!(Endpoint::try_new("http://127.0.0.1:8080").is_ok());
+        assert!(Endpoint::try_new("http://[::1]:8080").is_ok());
+        assert!(Endpoint::try_new("http://localhost:8080").is_ok());
     }
 
     #[test]
@@ -1119,6 +1197,41 @@ mod tests {
             email: "ada@example.com".into(),
         };
         assert_eq!(unnamed.label(), "ada@example.com");
+    }
+
+    /// A minimised window cannot grow the event inbox without limit; snapshots merge in place.
+    #[test]
+    fn the_event_inbox_is_bounded_and_keeps_the_newest_snapshot() {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let waker = Arc::new(Mutex::new(None));
+        for index in 0..(NET_EVENT_CAPACITY + 64) {
+            deliver(
+                &inbox,
+                &waker,
+                Event::Services(vec![ServiceRow {
+                    device_id: format!("dev-{index}"),
+                    device_name: "macbook".to_owned(),
+                    service: "web".to_owned(),
+                    kind: "tcp".to_owned(),
+                    target_node_id: "0".repeat(64),
+                    expires_at: None,
+                }]),
+            );
+        }
+        let queued = inbox.lock().expect("inbox");
+        assert!(queued.len() <= NET_EVENT_CAPACITY, "{len}", len = queued.len());
+        let services: Vec<_> = queued
+            .iter()
+            .filter_map(|event| match event {
+                Event::Services(rows) => rows.first().map(|row| row.device_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            services,
+            vec![format!("dev-{}", NET_EVENT_CAPACITY + 63)],
+            "the newest Services snapshot merged in place"
+        );
     }
 
     /// The session cookie is a keychain secret. `Debug` is what a log line or a panic message

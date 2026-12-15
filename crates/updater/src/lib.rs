@@ -129,8 +129,12 @@ pub enum Event {
     },
 }
 
+/// Hard bound on queued updater commands and events.
+const UPDATER_JOB_CAPACITY: usize = 16;
+const UPDATER_EVENT_CAPACITY: usize = 256;
+
 struct Link {
-    jobs: mpsc::Sender<Command>,
+    jobs: mpsc::SyncSender<Command>,
     inbox: Arc<Mutex<Vec<Event>>>,
     /// This generation's gate. A fresh one is created for every worker, so retiring link #1 can
     /// never be undone by enabling a later generation.
@@ -139,18 +143,52 @@ struct Link {
 
 impl Link {
     fn send(&self, command: Command) -> bool {
-        self.jobs.send(command).is_ok()
+        self.jobs.try_send(command).is_ok()
     }
 }
 
 fn deliver(inbox: &Mutex<Vec<Event>>, waker: &Mutex<Option<Waker>>, event: Event) {
     if let Ok(mut queued) = inbox.lock() {
-        queued.push(event);
+        push_bounded(&mut queued, event);
     }
     let wake = waker.lock().ok().and_then(|slot| slot.clone());
     if let Some(wake) = wake {
         wake();
     }
+}
+
+/// Keeps the newest phase/status snapshot in place under a hard bound.
+fn push_bounded(queued: &mut Vec<Event>, event: Event) {
+    let snapshot = matches!(
+        &event,
+        Event::Phase(_)
+            | Event::UpToDate { .. }
+            | Event::Available { .. }
+            | Event::CheckFailed { .. }
+            | Event::InstallFailed(_)
+            | Event::ReadyToRelaunch { .. }
+    );
+    if snapshot {
+        let same = |existing: &Event| {
+            matches!(
+                (&event, existing),
+                (Event::Phase(_), Event::Phase(_))
+                    | (Event::UpToDate { .. }, Event::UpToDate { .. })
+                    | (Event::Available { .. }, Event::Available { .. })
+                    | (Event::CheckFailed { .. }, Event::CheckFailed { .. })
+                    | (Event::InstallFailed(_), Event::InstallFailed(_))
+                    | (Event::ReadyToRelaunch { .. }, Event::ReadyToRelaunch { .. })
+            )
+        };
+        if let Some(slot) = queued.iter_mut().find(|existing| same(existing)) {
+            *slot = event;
+            return;
+        }
+    }
+    if queued.len() >= UPDATER_EVENT_CAPACITY {
+        queued.remove(0);
+    }
+    queued.push(event);
 }
 
 /// Non-blocking updater handle owned by `State`.
@@ -469,7 +507,7 @@ impl Updater {
         if self.link.is_some() || !self.enabled {
             return;
         }
-        let (jobs, jobs_rx) = mpsc::channel();
+        let (jobs, jobs_rx) = mpsc::sync_channel(UPDATER_JOB_CAPACITY);
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let waker = Arc::clone(&self.waker);
         let enabled = Arc::new(AtomicBool::new(true));
@@ -548,4 +586,42 @@ mod tests {
             "each worker generation owns a fresh gate"
         );
     }
+    #[test]
+    fn the_event_inbox_is_bounded_and_merges_phase_snapshots() {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let waker = Arc::new(Mutex::new(None));
+        for index in 0..(UPDATER_EVENT_CAPACITY + 10) {
+            deliver(
+                &inbox,
+                &waker,
+                Event::Available {
+                    info: UpdateInfo {
+                        version: format!("0.1.{index}"),
+                        tag: format!("v0.1.{index}"),
+                        notes: String::new(),
+                        release_url: String::new(),
+                        platform: None,
+                        asset: None,
+                        target: InstallTarget::Blocked(InstallBlockReason::Unbundled),
+                    },
+                    silent: false,
+                },
+            );
+        }
+        let queued = inbox.lock().expect("inbox");
+        assert!(queued.len() <= UPDATER_EVENT_CAPACITY, "{}", queued.len());
+        let versions: Vec<_> = queued
+            .iter()
+            .filter_map(|event| match event {
+                Event::Available { info, .. } => Some(info.version.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            vec![format!("0.1.{}", UPDATER_EVENT_CAPACITY + 9)],
+            "the newest Available snapshot replaced the old one"
+        );
+    }
+
 }

@@ -44,7 +44,7 @@ use meshly_engine::{
     Command, ConnectionStatus, ConsumeRow, ConsumerPhase, ControlPhase, Engine, EngineConfig,
     ExposeRow, GroupCredential, ImportOutcome, ImportedInvite, JoinedGroup, LogLevel, Phase,
     ServerTarget, ServiceInviteRow, ServiceShareBundle, ServiceShareRequest, Services,
-    ShareGroupCredential, SshForwardRow, SshRow, StaticRow, encode_service_share,
+    ShareGroupCredential, SshForwardRow, SshRow, StaticRow,
 };
 use meshly_net::{
     ApiError, Client, Device, Endpoint, EndpointError, ServiceRow, Session, SignInPhase,
@@ -65,6 +65,10 @@ use crate::system::{SavedShare, System, TrayAction};
 /// How many log records the in-memory ring keeps. A file sink rolls the full history separately;
 /// the dialog's ring is the live tail a person scrolls and copies.
 pub const LOG_CAPACITY: usize = 2000;
+
+/// How long the exit path waits for the engine to finish teardown (releasing its endpoint and
+/// local ports) before the process quits or a relaunch helper takes over. Exit only.
+const EXIT_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The log dialog's opening size (and resizable fallback), in points.
 pub const LOGS_DIALOG_SIZE: [f32; 2] = [860.0, 560.0];
@@ -253,6 +257,8 @@ pub struct SharePanel {
     /// A hash of everything the bundle was built from. Re-encoding a QR every frame would be
     /// wasted work and a new texture per frame; the panel rebuilds only when this changes.
     stamp: u64,
+    /// The stamp of the encode task currently running off the frame thread, if any.
+    pub pending: Option<u64>,
 }
 
 /// One group credential the invite could carry, with the word the selector shows for it.
@@ -265,7 +271,10 @@ struct ShareCandidate {
 struct ShareResolution {
     labels: Vec<String>,
     selected: usize,
-    outcome: Result<ShareReady, ShareUnavailable>,
+    /// The request to encode off the frame thread, when everything needed is present.
+    request: Option<ServiceShareRequest>,
+    /// The reason there is no request, when a required half is missing.
+    unavailable: Option<ShareUnavailable>,
 }
 
 /// The first-run checklist's three steps, derived — never stored.
@@ -1360,6 +1369,7 @@ impl State {
             unavailable: None,
             save_notice: None,
             stamp: 0,
+            pending: None,
         });
         self.refresh_share();
     }
@@ -1399,7 +1409,11 @@ impl State {
         if stamp == panel.stamp && panel.ready.is_some() == panel.unavailable.is_none() {
             return false;
         }
+        if panel.pending == Some(stamp) {
+            return false;
+        }
         let resolution = self.resolve_share(kind, &service, selected, candidates);
+        let mut request = None;
         if let Some(panel) = self.share.as_mut() {
             panel.groups = resolution.labels;
             panel.selected = resolution.selected;
@@ -1407,18 +1421,79 @@ impl State {
             // The code below is a different one, so a "Saved to …" from the previous code would
             // now be pointing at the wrong file.
             panel.save_notice = None;
-            match resolution.outcome {
-                Ok(ready) => {
-                    panel.ready = Some(ready);
-                    panel.unavailable = None;
-                }
-                Err(reason) => {
+            match (resolution.unavailable, resolution.request) {
+                (Some(reason), _) => {
                     panel.ready = None;
                     panel.unavailable = Some(reason);
+                    panel.pending = None;
+                }
+                (None, Some(share_request)) => {
+                    // A credential or the server changed: the old code must not stay on screen
+                    // while the new one is being encoded off the frame thread.
+                    panel.ready = None;
+                    panel.unavailable = None;
+                    panel.pending = Some(stamp);
+                    request = Some((stamp, share_request));
+                }
+                (None, None) => {
+                    panel.ready = None;
+                    panel.unavailable = Some(ShareUnavailable::MissingGroup);
+                    panel.pending = None;
                 }
             }
         }
+        if let Some((stamp, request)) = request {
+            self.system.encode_share(stamp, request);
+        }
         true
+    }
+
+    /// Applies one encode result if it still belongs to the open panel's latest request.
+    pub fn apply_share_result(
+        &mut self,
+        stamp: u64,
+        result: Result<ShareReady, ShareUnavailable>,
+    ) -> bool {
+        let Some(panel) = self.share.as_mut() else {
+            return false;
+        };
+        if panel.pending != Some(stamp) {
+            return false;
+        }
+        panel.pending = None;
+        match result {
+            Ok(ready) => {
+                panel.ready = Some(ready);
+                panel.unavailable = None;
+            }
+            Err(reason) => {
+                panel.ready = None;
+                panel.unavailable = Some(reason);
+            }
+        }
+        true
+    }
+
+    /// Scene-startup helper: waits for the open panel's background encode to answer. Blocking, so
+    /// scenes only (never a frame); mirrors `Engine::wait_settled` for the headless captures.
+    pub fn wait_for_share(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let _ = self.system.poll();
+            for (stamp, result) in self.system.take_share_results() {
+                let _ = self.apply_share_result(stamp, result);
+            }
+            if let Some(panel) = self.share.as_ref()
+                && panel.pending.is_none()
+                && (panel.ready.is_some() || panel.unavailable.is_some())
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Writes one share's QR PNG to `path`, off the frame thread.
@@ -1635,14 +1710,16 @@ impl State {
             return ShareResolution {
                 labels,
                 selected,
-                outcome: Err(ShareUnavailable::MissingServer),
+                request: None,
+                unavailable: Some(ShareUnavailable::MissingServer),
             };
         };
         let Some(candidate) = candidates.into_iter().nth(selected) else {
             return ShareResolution {
                 labels,
                 selected,
-                outcome: Err(ShareUnavailable::MissingGroup),
+                request: None,
+                unavailable: Some(ShareUnavailable::MissingGroup),
             };
         };
         let request = ServiceShareRequest {
@@ -1656,21 +1733,11 @@ impl State {
             bind: self.share_bind(kind, service),
             label: Some(service.to_owned()),
         };
-        let outcome = match encode_service_share(&request) {
-            Ok(bundle) => {
-                let pixels = rune::Pixels::from_rgba(
-                    bundle.qr_width,
-                    bundle.qr_height,
-                    bundle.qr_rgba.clone(),
-                );
-                Ok(ShareReady { bundle, pixels })
-            }
-            Err(error) => Err(ShareUnavailable::Error(error.to_string())),
-        };
         ShareResolution {
             labels,
             selected,
-            outcome,
+            request: Some(request),
+            unavailable: None,
         }
     }
 
@@ -2139,6 +2206,16 @@ impl State {
         self.telemetry.usage(usage::ENGINE_STOP);
         self.telemetry_timing.engine_start = None;
         self.engine.stop();
+    }
+
+    /// Stops the engine for process exit, waiting at most `timeout` for the endpoint and local
+    /// ports to be released. Quit/relaunch only; the frame thread otherwise stays asynchronous.
+    pub fn stop_engine_blocking(&mut self, timeout: Duration) -> bool {
+        tracing::info!("stopping engine for exit");
+        self.auto_start_done = true;
+        self.telemetry.usage(usage::ENGINE_STOP);
+        self.telemetry_timing.engine_start = None;
+        self.engine.stop_blocking(timeout)
     }
 
     /// Applies the document's service tables and starts the engine: Apply & Start.
@@ -3916,9 +3993,12 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     if let Some((tag, result)) = state.system.take_saved() {
         changed |= state.apply_share_saved(tag, result);
     }
+    for (stamp, result) in state.system.take_share_results() {
+        changed |= state.apply_share_result(stamp, result);
+    }
     // An open share panel follows its inputs: the engine resolving the control plane, a group
-    // import landing, a secret regenerated. Cheap when nothing moved (a hash), and it never
-    // re-encodes a QR unless something did.
+    // import landing, a secret regenerated. Cheap when nothing moved (a hash), and the encode
+    // itself runs off the frame thread.
     changed |= state.refresh_share();
     changed |= state.updater.poll();
     if let Some(version) = state.updater.take_newly_available() {
@@ -3929,9 +4009,10 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
         );
     }
     if let Some(target) = state.updater.take_relaunch() {
-        // Stop the in-process engine before exiting so endpoints close cleanly, then hand off to
-        // the detached relaunch helper that waits for our PID (releasing `single_instance`).
-        state.stop_engine();
+        // Wait (bounded) for the in-process engine to close its endpoint and local ports before
+        // exiting, then hand off to the detached relaunch helper that waits for our PID
+        // (releasing `single_instance`).
+        let _ = state.stop_engine_blocking(EXIT_STOP_TIMEOUT);
         match meshly_updater::spawn_relaunch(&target, std::process::id()) {
             Ok(()) => {
                 state.telemetry.shutdown();
@@ -3953,6 +4034,9 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             TrayAction::Start => state.start_engine(),
             TrayAction::Stop => state.stop_engine(),
             TrayAction::Quit => {
+                // Exit is the one place a bounded wait is right: release the engine's endpoint
+                // and local ports before the process (and `single_instance`) goes away.
+                let _ = state.stop_engine_blocking(EXIT_STOP_TIMEOUT);
                 // Quitting is the last chance to send the usage accumulator (no 5-minute timer
                 // has necessarily fired): a best-effort flush, never a wait on the frame thread.
                 state.telemetry.shutdown();
@@ -4225,6 +4309,7 @@ fn services_preview(s: &mut State) {
     // The share panel, open on the local TCP row: `--snap` and `--tree` show the code, the QR and
     // every way to take it to another device.
     s.open_share(PublishKind::Expose, "console");
+    let _ = s.wait_for_share(Duration::from_secs(5));
 }
 
 /// A **preview** scene for `--snap` / `--tree`: one published endpoint with its share panel open and
@@ -4284,6 +4369,7 @@ fn share_preview(s: &mut State) {
         },
     ));
     s.open_share(PublishKind::Expose, "console");
+    let _ = s.wait_for_share(Duration::from_secs(5));
 }
 
 fn devices(s: &mut State) {

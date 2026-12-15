@@ -164,8 +164,12 @@ pub(crate) enum Command {
     SetEnabled(bool),
 }
 
+/// Hard bound on queued telemetry commands and on events waiting for the frame thread.
+const TELEMETRY_JOB_CAPACITY: usize = 1024;
+const TELEMETRY_EVENT_CAPACITY: usize = 256;
+
 struct Link {
-    jobs: mpsc::Sender<Command>,
+    jobs: mpsc::SyncSender<Command>,
     enabled: Arc<AtomicBool>,
     inbox: Arc<Mutex<Vec<Event>>>,
 }
@@ -189,7 +193,7 @@ fn with_link_result<T>(f: impl FnOnce(&Link) -> T) -> Option<T> {
 fn send_global(command: Command) {
     with_link(|link| {
         if link.enabled.load(Ordering::Relaxed) {
-            let _ = link.jobs.send(command);
+            let _ = link.jobs.try_send(command);
         }
     });
 }
@@ -402,7 +406,7 @@ impl Telemetry {
             self.ensure_link();
         }
         if let Some(link) = self.link.as_ref() {
-            let _ = link.jobs.send(command);
+            let _ = link.jobs.try_send(command);
         }
     }
 
@@ -421,7 +425,7 @@ impl Telemetry {
             Arc::clone(&waker),
         );
         let enabled = Arc::clone(&shared.enabled);
-        let (jobs, jobs_rx) = mpsc::channel();
+        let (jobs, jobs_rx) = mpsc::sync_channel(TELEMETRY_JOB_CAPACITY);
         let mut worker = worker::Worker::new(shared);
         let served = rune::task::serve(worker::THREAD, jobs_rx, move |command: Command| {
             worker.handle(command);
@@ -454,10 +458,10 @@ impl Telemetry {
             return;
         };
         if let Some(id) = self.pending_install.take() {
-            let _ = link.jobs.send(Command::Install(id));
+            let _ = link.jobs.try_send(Command::Install(id));
         }
         if std::mem::take(&mut self.pending_session) {
-            let _ = link.jobs.send(Command::Session);
+            let _ = link.jobs.try_send(Command::Session);
         }
     }
 }
@@ -465,7 +469,7 @@ impl Telemetry {
 impl Drop for Telemetry {
     fn drop(&mut self) {
         if let Some(link) = self.link.as_ref() {
-            let _ = link.jobs.send(Command::Shutdown { ack: None });
+            let _ = link.jobs.try_send(Command::Shutdown { ack: None });
         }
     }
 }
@@ -485,6 +489,9 @@ pub fn opted_out() -> bool {
 /// calling into foreign code while holding our own lock is how a deadlock starts.
 pub(crate) fn deliver(inbox: &Mutex<Vec<Event>>, waker: &Mutex<Option<Waker>>, event: Event) {
     if let Ok(mut queued) = inbox.lock() {
+        if queued.len() >= TELEMETRY_EVENT_CAPACITY {
+            queued.remove(0);
+        }
         queued.push(event);
     }
     let wake = waker.lock().ok().and_then(|slot| slot.clone());
@@ -539,7 +546,7 @@ pub(crate) fn record_panic(msg: &str, location: &str, thread: &'static str) {
             return None;
         }
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        let sent = link.jobs.send(Command::Panic {
+        let sent = link.jobs.try_send(Command::Panic {
             location: location.to_owned(),
             msg: msg.to_owned(),
             thread,
@@ -557,4 +564,28 @@ pub(crate) fn record_panic(msg: &str, location: &str, thread: &'static str) {
 /// Milliseconds between two [`Instant`]s, saturated to `u64`.
 pub fn elapsed_ms(from: Instant, to: Instant) -> u64 {
     u64::try_from(to.saturating_duration_since(from).as_millis()).unwrap_or(u64::MAX)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_event_inbox_is_bounded_and_keeps_the_newest_failure() {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let waker = Arc::new(Mutex::new(None));
+        for index in 0..(TELEMETRY_EVENT_CAPACITY + 20) {
+            deliver(&inbox, &waker, Event::FlushFailed(format!("failure-{index}")));
+        }
+        let queued = inbox.lock().expect("inbox");
+        assert!(queued.len() <= TELEMETRY_EVENT_CAPACITY, "{}", queued.len());
+        assert_eq!(
+            queued.last(),
+            Some(&Event::FlushFailed(format!(
+                "failure-{}",
+                TELEMETRY_EVENT_CAPACITY + 19
+            )))
+        );
+    }
 }

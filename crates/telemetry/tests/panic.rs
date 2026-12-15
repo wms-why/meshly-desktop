@@ -11,6 +11,19 @@ use common::{FakeIngest, telemetry};
 
 #[test]
 fn a_panic_is_scrubbed_and_flushed_synchronously() {
+    let crash_dir = std::env::temp_dir().join(format!(
+        "meshly-crash-test-{}-{}",
+        std::process::id(),
+        std::path::Path::new(file!())
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("panic")
+    ));
+    let _ = std::fs::remove_dir_all(&crash_dir);
+    // SAFETY: this test binary has a single test; no other thread reads the environment yet.
+    unsafe {
+        std::env::set_var("MESHLY_CRASH_LOG_DIR", &crash_dir);
+    }
     let server = FakeIngest::start();
     let mut telemetry = telemetry(&server);
     // Keep the handle (and therefore the process-wide sink) alive across the panic.
@@ -55,4 +68,9 @@ fn a_panic_is_scrubbed_and_flushed_synchronously() {
     assert!(!serialized.contains("/Users/ada"), "{serialized}");
     // The panic path also flushes the usage accumulator.
     assert!(events.iter().any(|event| event["t"] == "usage"));
+    let crash = std::fs::read_to_string(crash_dir.join("crash.log")).expect("crash log");
+    assert!(crash.contains("thread=worker"), "{crash}");
+    assert!(!crash.contains(node_hex), "{crash}");
+    let _ = std::fs::remove_dir_all(&crash_dir);
+
 }

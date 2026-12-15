@@ -512,7 +512,7 @@ impl ControlPlaneSettings {
 }
 
 /// The document, in memory. Written as one atomic temp-file + rename.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default, rename = "theme")]
     pub theme: Theme,
@@ -577,6 +577,31 @@ pub struct Store {
     pub onboarding_dismissed: bool,
 }
 
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("theme", &self.theme)
+            .field("locale", &self.locale)
+            .field("worker_url", &self.worker_url)
+            .field("enabled", &self.enabled)
+            .field("direct", &self.direct)
+            .field("expose", &self.expose)
+            .field("ssh", &self.ssh)
+            .field("statics", &self.statics)
+            .field("control", &self.control)
+            .field("connection", &self.connection)
+            .field("groups", &self.groups)
+            .field("check_updates", &self.check_updates)
+            .field(
+                "install_id",
+                &self.install_id.as_ref().map(|_| "\u{2026}"),
+            )
+            .field("diagnostics", &self.diagnostics)
+            .field("onboarding_dismissed", &self.onboarding_dismissed)
+            .finish()
+    }
+}
+
 /// `skip_serializing_if` for the flags whose absence means "no": a document should carry them only
 /// once something is true of it.
 fn is_false(flag: &bool) -> bool {
@@ -639,10 +664,19 @@ impl Store {
 
 /// A plaintext secret found in a Tauri-era document: it is moved into the keychain and dropped
 /// from the next write.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LegacySecret {
     pub reference: String,
     pub secret: String,
+}
+
+impl fmt::Debug for LegacySecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LegacySecret")
+            .field("reference", &self.reference)
+            .field("secret", &"\u{2026}")
+            .finish()
+    }
 }
 
 /// Why a document could not be read or written.
@@ -1075,6 +1109,10 @@ impl fmt::Debug for StoreEvent {
     }
 }
 
+/// Hard bound on queued store jobs and on events waiting for the frame thread.
+const STORE_JOB_CAPACITY: usize = 64;
+const STORE_EVENT_CAPACITY: usize = 512;
+
 /// The handle the app holds: jobs go out on a channel, events come back through the waker.
 ///
 /// Constructing one starts no thread and reads no file; `attach` hands it the waker, and the
@@ -1086,7 +1124,7 @@ pub struct StoreIo {
 }
 
 struct Link {
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::SyncSender<Job>,
     inbox: Arc<Mutex<Vec<StoreEvent>>>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
@@ -1162,7 +1200,7 @@ impl StoreIo {
     fn send(&mut self, job: Job) {
         self.ensure_link();
         if let Some(link) = self.link.as_ref() {
-            let _ = link.jobs.send(job);
+            let _ = link.jobs.try_send(job);
         }
     }
 
@@ -1170,7 +1208,7 @@ impl StoreIo {
         if self.link.is_some() {
             return;
         }
-        let (jobs, jobs_rx) = mpsc::channel();
+        let (jobs, jobs_rx) = mpsc::sync_channel(STORE_JOB_CAPACITY);
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let waker = Arc::new(Mutex::new(None));
         let mut worker = Worker {
@@ -1257,13 +1295,47 @@ impl Worker {
 
     fn emit(&self, event: StoreEvent) {
         if let Ok(mut queued) = self.inbox.lock() {
-            queued.push(event);
+            push_bounded(&mut queued, event);
         }
         let wake = self.waker.lock().ok().and_then(|slot| slot.clone());
         if let Some(wake) = wake {
             wake();
         }
     }
+}
+
+/// Queues one store event under the hard bound, merging repeated state snapshots in place.
+fn push_bounded(queued: &mut Vec<StoreEvent>, event: StoreEvent) {
+    match &event {
+        StoreEvent::Secret { reference, .. } => {
+            if let Some(slot) = queued.iter_mut().find(|existing| {
+                matches!(existing, StoreEvent::Secret { reference: r, .. } if r == reference)
+            }) {
+                *slot = event;
+                return;
+            }
+        }
+        StoreEvent::Saved
+        | StoreEvent::SecretsReady
+        | StoreEvent::Failed(_) => {
+            let same = |existing: &StoreEvent| {
+                matches!(
+                    (&event, existing),
+                    (StoreEvent::Saved, StoreEvent::Saved)
+                        | (StoreEvent::SecretsReady, StoreEvent::SecretsReady)
+                        | (StoreEvent::Failed(_), StoreEvent::Failed(_))
+                )
+            };
+            if let Some(slot) = queued.iter_mut().find(|existing| same(existing)) {
+                *slot = event;
+                return;
+            }
+        }
+    }
+    if queued.len() >= STORE_EVENT_CAPACITY {
+        queued.remove(0);
+    }
+    queued.push(event);
 }
 
 /// A random `shared_secret`: 32 lowercase hex characters (16 bytes) from the OS CSPRNG.
@@ -2397,4 +2469,42 @@ mod tests {
         assert!(!is_valid_group_name(&"a".repeat(65)));
         assert!(!is_valid_group_name("bad\nname"));
     }
+    #[test]
+    fn legacy_secrets_and_install_ids_are_redacted_in_debug() {
+        let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+        let secret = LegacySecret {
+            reference: "expose/console".to_owned(),
+            secret: "s3cret-value".to_owned(),
+        };
+        let debug = format!("{secret:?}");
+        assert!(!debug.contains("s3cret-value"), "{debug}");
+        let store = Store {
+            install_id: Some(uuid.to_owned()),
+            ..Store::default()
+        };
+        let debug = format!("{store:?}");
+        assert!(!debug.contains(uuid), "{debug}");
+    }
+
+    #[test]
+    fn the_event_inbox_is_bounded_and_merges_secret_snapshots() {
+        let mut queued = Vec::new();
+        for index in 0..(STORE_EVENT_CAPACITY + 20) {
+            push_bounded(
+                &mut queued,
+                StoreEvent::Secret {
+                    reference: format!("ref-{index}"),
+                    secret: Some(format!("value-{index}")),
+                },
+            );
+        }
+        assert!(queued.len() <= STORE_EVENT_CAPACITY, "{}", queued.len());
+        assert!(
+            queued
+                .iter()
+                .any(|event| matches!(event, StoreEvent::Secret { reference, .. } if reference == &format!("ref-{}", STORE_EVENT_CAPACITY + 19))),
+            "the newest secret answer survived"
+        );
+    }
+
 }

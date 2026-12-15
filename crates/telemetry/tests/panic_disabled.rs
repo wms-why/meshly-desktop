@@ -12,6 +12,19 @@ use meshly_telemetry::{AppInfo, Options, Telemetry};
 
 #[test]
 fn a_panic_while_disabled_returns_promptly_and_sends_nothing() {
+    let crash_dir = std::env::temp_dir().join(format!(
+        "meshly-crash-test-{}-{}",
+        std::process::id(),
+        std::path::Path::new(file!())
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("panic")
+    ));
+    let _ = std::fs::remove_dir_all(&crash_dir);
+    // SAFETY: this test binary has a single test; no other thread reads the environment yet.
+    unsafe {
+        std::env::set_var("MESHLY_CRASH_LOG_DIR", &crash_dir);
+    }
     let server = FakeIngest::start();
     let mut options = Options {
         base_url: server.base_url.clone(),
@@ -45,4 +58,8 @@ fn a_panic_while_disabled_returns_promptly_and_sends_nothing() {
         "an opted-out install sends nothing"
     );
     assert!(!telemetry.is_enabled());
+    let crash = std::fs::read_to_string(crash_dir.join("crash.log")).expect("crash log");
+    assert!(crash.contains("opted out, but still a crash"), "{crash}");
+    let _ = std::fs::remove_dir_all(&crash_dir);
+
 }
