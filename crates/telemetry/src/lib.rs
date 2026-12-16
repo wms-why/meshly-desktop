@@ -74,12 +74,16 @@ use crate::kinds::{ErrorCode, ErrorSrc, Timing, Via};
 pub use panic_hook::{install_panic_hook, set_crash_record_sink};
 pub use wire::AppInfo;
 
-/// Default ingest origin, and the same provisional domain `meshly-net` falls back to.
+/// Default ingest origin, mirroring the placeholder `meshly-net` falls back to.
 ///
 /// The app never relies on this: it points the worker at the origin it actually talks to
 /// (`Telemetry::set_base_url`). The constant exists so the crate is usable on its own in a test and
-/// so the two crates cannot drift to different defaults.
-pub const DEFAULT_BASE_URL: &str = "https://meshly.invalid";
+/// so the two crates cannot drift to different defaults. Production origins are injected at build
+/// time via `MESHLY_DEFAULT_WEB_URL`; the committed fallback is an inert `.invalid` placeholder.
+pub const DEFAULT_BASE_URL: &str = match option_env!("MESHLY_DEFAULT_WEB_URL") {
+    Some(url) => url,
+    None => "https://meshly.invalid",
+};
 
 /// The environment variable that turns diagnostics off at startup.
 pub const OPT_OUT_ENV: &str = "MESHLY_DIAGNOSTICS";

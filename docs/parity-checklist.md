@@ -1,8 +1,7 @@
 # Feature parity checklist
 
-Every row comes from the Tauri client's actual code (`meshly-client/src/features/*`,
-`src/components/ClientShell.tsx`, `src-tauri/src/*`), not from a wish list. The milestone column
-matches `../the desktop plan`.
+Every row describes behaviour implemented and verified in this repository, not a wish list. The
+milestone column records the historical delivery stage.
 
 - [x] done and verified in this repo
 - [ ] not started

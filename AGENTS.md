@@ -22,7 +22,7 @@ scripts/make-icon                     # AppIcon.icns + AppIcon.ico from assets/i
 
 The pins script needs Python 3.11+ (`tomllib`); macOS's `/usr/bin/python3` is older, so use
 `/opt/homebrew/bin/python3.12`. On this machine, prefix shell commands with `rtk` when it has a
-filter (see the internal notes) — it is a wrapper, never a change in behaviour.
+filter — it is a wrapper, never a change in behaviour.
 
 ## The Rune pin
 
@@ -125,9 +125,9 @@ moves the bundle in with one rename. The bundle identifier `link.meshly.client` 
 and must stay equal to `system::APP_ID`: macOS keeps the login item and the notification identity per
 bundle id, so changing it throws away what a person already granted.
 
-`crates/app/assets/icon.svg` is a copy of `the legacy client/icons/icon-source.svg`. Change one,
-change both — and re-run `scripts/make-icon`, whose `.icns` and `.ico` are committed so a build needs
-no browser. The same trap as the umbrella's `brand/icon.svg`: the copy is the input, not the original.
+`crates/app/assets/icon.svg` is a copy of the product icon source. Change one, change both —
+and re-run `scripts/make-icon`, whose `.icns` and `.ico` are committed so a build needs no
+browser. The copy is the input, not the original.
 
 **Windows gets the icon as a Win32 resource, and Rune will not find it on its own.**
 `crates/app/assets/AppIcon.ico` (same master, `scripts/make-icon --ico`) is compiled into the `.exe`
@@ -171,13 +171,8 @@ of each built binary, and re-verifies the generated manifest (`meshly-manifest -
   the manifest's `key_id`; an unknown or malformed id is a hard error (no fallback try-every-key).
   A manifest without `key_id` is the legacy wire format and verifies only when the trust set has
   the default `v1` key; a new-format signature with `key_id` stripped fails.
-- Generate a pair with `cargo run -p meshly-updater --bin meshly-manifest -- --keygen`; it prints
-  `MESHLY_UPDATE_KEY_ID`, a `kid:64hex` `MESHLY_UPDATE_PUBKEY` and `MESHLY_UPDATE_SIGNING_KEY`.
-- The private half lives **outside** the repo — the private key storage outside the repo holds it. To
-  rotate: first ship a client build whose `MESHLY_UPDATE_PUBKEY` trusts both old and new
-  `kid:64hex` entries while still signing with the old `MESHLY_UPDATE_KEY_ID`; after clients have
-  updated, switch the signing secret and `MESHLY_UPDATE_KEY_ID` to the new kid; only then remove
-  the old `kid:64hex` entry. Never write real production keys into the repo.
+- Signing material lives outside the repository and is never committed; key generation, rotation
+  and secret provisioning are operator procedures, not checked-in documentation.
 - Both halves set or neither: the workflow fails when either is missing, and a build with no key
   fails closed when verification is attempted (there is no silent unsigned update).
 

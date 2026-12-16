@@ -12,7 +12,7 @@ becomes a consumer row; signing in through the browser adds this account's devic
 other people shared with it; Preferences owns launch-at-login, the Worker URL, the log and the About
 block; the tray, notifications and the single-instance guard are in; and `scripts/mac-app` builds,
 signs and notarises `meshly.app`. No dsh feature, no camera capture — both are fixed product
-decisions, see the umbrella plan.
+decisions.
 
 M5–M6 added what surrounds it: the login item, the tray, notifications and the single-instance guard
 (`crates/app/src/system.rs`), the log dialog fed by the process-wide `tracing` bus, and a signed
@@ -400,7 +400,7 @@ docs/usability-roadmap.md  what is not built yet, in priority order
 ## Not in this repo
 
 Auto-update, the Mac App Store (see above), and anything dsh-related. Each has a milestone and an
-owner in the umbrella plan, `../the desktop plan`.
+owner tracked outside this repository.
 
 ## The meshly-core pin
 

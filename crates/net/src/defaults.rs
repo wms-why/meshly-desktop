@@ -1,9 +1,10 @@
-//! The one place the meshly-web origin is spelled.
+//! The one place the meshly-web origin placeholder is spelled.
 //!
 //! `net` opens the only socket to meshly-web, so this is where the default lives — and nowhere
 //! else. It mirrors `meshly_core_common::defaults::DEFAULT_WEB_URL`, which the engine's own
-//! dependency spells for the control-plane side; the two are the same deployment, so a domain move
-//! edits one line in each crate and no view, test fixture or document carries a literal.
+//! dependency spells for the control-plane side. The committed fallback is an inert `.invalid`
+//! placeholder; production origins are injected at build time via `MESHLY_DEFAULT_WEB_URL` and are
+//! never committed.
 //!
 //! Precedence, highest first:
 //!
@@ -11,12 +12,12 @@
 //! 2. `MESHLY_DEFAULT_WEB_URL` at compile time;
 //! 3. `VITE_MESHLY_WEB_URL` at compile time (the name the Tauri-era build used, kept so an
 //!    existing packaging recipe keeps working);
-//! 4. [`FALLBACK_WEB_URL`], the current provisional default.
+//! 4. [`FALLBACK_WEB_URL`], the inert `.invalid` placeholder.
 //!
 //! The user's own override (`connection.webUrlOverride` in `settings.json`) is not this: it is a
 //! per-install setting and outranks all four.
 
-/// The provisional production origin. Change this and `meshly-web`'s `site-config.ts` together.
+/// Placeholder web origin used when no build/runtime override is set.
 pub const FALLBACK_WEB_URL: &str = "https://meshly.invalid";
 
 /// The build's origin, before the user's own override.
@@ -59,9 +60,9 @@ mod tests {
     }
 
     #[test]
-    fn the_fallback_is_the_provisional_domain_and_not_a_stale_one() {
+    fn the_fallback_is_an_inert_placeholder() {
         assert_eq!(FALLBACK_WEB_URL, "https://meshly.invalid");
-        // The literal the Tauri client shipped is not a default anywhere any more.
-        assert_ne!(COMPILE_TIME_WEB_URL, "https://meshly.example");
+        assert!(FALLBACK_WEB_URL.ends_with(".invalid"));
+        assert!(COMPILE_TIME_WEB_URL.starts_with("https://"));
     }
 }

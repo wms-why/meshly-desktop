@@ -464,10 +464,10 @@ def gate_d1():
         print("ok: D1 Rune pin %s agrees across %d line(s)" % (pin[:10], count))
 
 
-# --- D2: no hardcoded official domains outside single sources of truth -----
+# --- D2: placeholder default origins only in single sources of truth ---------
 
 DOMAIN_RE = re.compile(
-    r"(meshly\.mysoul\.fun|meshly-server\.mysoul\.fun|meshly\.link)",
+    r"(meshly\.invalid|meshly-server\.invalid)",
     re.IGNORECASE,
 )
 
@@ -518,11 +518,11 @@ def gate_d2():
         for hit in hits:
             print(hit, file=sys.stderr)
         fail(
-            "FAIL: D2 found %d hardcoded official domain literal(s) — use "
+            "FAIL: D2 found %d hardcoded placeholder default origin(s) — use "
             "crates/net/src/defaults.rs or crates/telemetry/src/lib.rs" % len(hits)
         )
     else:
-        print("ok: D2 official domains live only in their single source of truth")
+        print("ok: D2 placeholder origins live only in their single source of truth")
 
 
 # --- D3: no SystemTime fallback in secret generation -----------------------
