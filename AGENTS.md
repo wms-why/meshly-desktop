@@ -113,7 +113,7 @@ Bumping:
 ## NodeIDs
 
 The canonical NodeID is **64 lowercase hex characters**, matching
-`the shared contract §9`. The 52-character unpadded RFC 4648 base32 form is accepted on
+the shared contract. The 52-character unpadded RFC 4648 base32 form is accepted on
 input and normalized to hex; the legacy 56-character z-base32 form is rejected. Every surface
 (`overview`, devices, logs) prints the canonical hex form.
 
@@ -205,7 +205,7 @@ frame thread (where `Tx` and `bring_to_front` belong).
   edit the JSON under `crates/app/locales`. Rendered brand PNGs live in the umbrella and
   `meshly-web/public`; `meshly-web/scripts/regen-brand-pngs.mjs` embeds its own copy of the icon SVG,
   so change the script and the SVGs together. `crates/app/assets/tray.png` is a **copy** of
-  `the legacy client/icons/128x128.png` (the tray needs the bytes at compile time): an icon
+  the legacy client icon export (the tray needs the bytes at compile time): an icon
   change updates it by re-running the regen script and copying the new PNG over.
 - Icons are hand-drawn `rune::Icon` statics in `crates/theme/src/icons.rs`; there is no icon
   pipeline yet. Keep them `currentColor` strokes so they take the token colour of whatever they sit
