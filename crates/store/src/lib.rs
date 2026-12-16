@@ -48,7 +48,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -100,6 +100,11 @@ pub mod keys {
     /// Whether the person closed the first-run checklist on Overview. Only ever written when it is
     /// `true`, so an install that never dismissed it carries no trace of the feature.
     pub const ONBOARDING_DISMISSED: &str = "onboarding-dismissed";
+    /// Same-account remote exposure-config editing (`config-edit`, G4): the local opt-in
+    /// switch and the monotonic revision the three exposure tables are committed under.
+    pub const CONFIG_EDIT: &str = "config-edit";
+    /// Bounded audit ring of applied remote exposure edits (`config-edit-audit`, max 256).
+    pub const CONFIG_EDIT_AUDIT: &str = "config-edit-audit";
 }
 
 /// Every key this client knows, for the migration test and for a future "reset" action.
@@ -119,6 +124,8 @@ pub const ALL_KEYS: &[&str] = &[
     keys::INSTALL_ID,
     keys::DIAGNOSTICS,
     keys::ONBOARDING_DISMISSED,
+    keys::CONFIG_EDIT,
+    keys::CONFIG_EDIT_AUDIT,
 ];
 
 /// The keychain service-name prefix every secret is filed under.
@@ -576,6 +583,17 @@ pub struct Store {
         skip_serializing_if = "is_false"
     )]
     pub onboarding_dismissed: bool,
+    /// Same-account remote exposure-config editing: opt-in switch (default off) and the
+    /// monotonic revision committed with the three exposure tables.
+    #[serde(default, rename = "config-edit")]
+    pub config_edit: ConfigEditSettings,
+    /// Bounded audit ring of applied remote exposure edits (`config-edit-audit`).
+    #[serde(
+        default,
+        rename = "config-edit-audit",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub config_edit_audit: Vec<ConfigEditAuditEntry>,
 }
 
 impl fmt::Debug for Store {
@@ -599,7 +617,994 @@ impl fmt::Debug for Store {
             )
             .field("diagnostics", &self.diagnostics)
             .field("onboarding_dismissed", &self.onboarding_dismissed)
+            .field("config_edit", &self.config_edit)
+            .field("config_edit_audit", &self.config_edit_audit)
             .finish()
+    }
+}
+
+
+/// Same-account remote exposure-config editing settings (`config-edit`).
+///
+/// The opt-in switch defaults off and the revision is a monotonic `u64` shared by the three
+/// exposure tables (`expose-services`, `static-folders`, `ssh-servers`). A local edit to any
+/// of those tables and an applied remote edit both advance it by exactly one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigEditSettings {
+    /// Whether same-account devices may edit this device's exposure tables. Default off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_same_account_edits: bool,
+    /// Monotonic revision of the three exposure tables (initial 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// One applied remote-edit audit entry (`config-edit-audit`). Never carries secrets, uuids,
+/// tokens or directory contents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigEditAuditEntry {
+    pub at_ms: i64,
+    pub actor_node_id: String,
+    pub request_id: String,
+    pub added: u32,
+    pub updated: u32,
+    pub deleted: u32,
+    pub tables: Vec<String>,
+    pub new_revision: u64,
+}
+
+/// Maximum entries kept in the local audit ring.
+pub const CONFIG_EDIT_AUDIT_CAP: usize = 256;
+/// Maximum compact payload bytes (contract `maxPayloadBytes`).
+pub const CONFIG_EDIT_MAX_PAYLOAD_BYTES: usize = 16 * 1024;
+/// Maximum ops in one payload (contract `maxOpsPerRequest`).
+pub const CONFIG_EDIT_MAX_OPS: usize = 64;
+/// Maximum rows in one resulting exposure table (contract `maxRowsPerTable`).
+pub const CONFIG_EDIT_MAX_ROWS: usize = 256;
+
+/// One of the three editable exposure tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExposureTable {
+    Expose,
+    Static,
+    Ssh,
+}
+
+impl ExposureTable {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExposureTable::Expose => "expose",
+            ExposureTable::Static => "static",
+            ExposureTable::Ssh => "ssh",
+        }
+    }
+}
+
+impl std::str::FromStr for ExposureTable {
+    type Err = ();
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "expose" => Ok(ExposureTable::Expose),
+            "static" => Ok(ExposureTable::Static),
+            "ssh" => Ok(ExposureTable::Ssh),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Contract error kinds for a refused remote edit, in this crate's own vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConfigEditErrorKind {
+    NotAuthorized,
+    TargetOffline,
+    CapabilityUnsupported,
+    Disabled,
+    StaleRevision,
+    InvalidPayload,
+    InvalidConfig,
+    TooLarge,
+    PersistFailed,
+    RateLimited,
+    InternalError,
+}
+
+impl ConfigEditErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAuthorized => "not_authorized",
+            Self::TargetOffline => "target_offline",
+            Self::CapabilityUnsupported => "capability_unsupported",
+            Self::Disabled => "disabled",
+            Self::StaleRevision => "stale_revision",
+            Self::InvalidPayload => "invalid_payload",
+            Self::InvalidConfig => "invalid_config",
+            Self::TooLarge => "too_large",
+            Self::PersistFailed => "persist_failed",
+            Self::RateLimited => "rate_limited",
+            Self::InternalError => "internal_error",
+        }
+    }
+}
+
+/// A refused remote edit. `message` is always sanitized and bounded; it never carries secrets,
+/// uuids, payloads or directory contents.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfigEditError {
+    pub kind: ConfigEditErrorKind,
+    pub message: String,
+    pub current_revision: Option<u64>,
+}
+
+impl fmt::Debug for ConfigEditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigEditError")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .field("current_revision", &self.current_revision)
+            .finish()
+    }
+}
+
+impl ConfigEditError {
+    pub fn new(kind: ConfigEditErrorKind, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let message: String = message.chars().take(256).collect();
+        Self {
+            kind,
+            message,
+            current_revision: None,
+        }
+    }
+
+    pub fn stale(current_revision: u64) -> Self {
+        Self {
+            kind: ConfigEditErrorKind::StaleRevision,
+            message: "exposure configuration revision is stale".to_owned(),
+            current_revision: Some(current_revision),
+        }
+    }
+}
+
+impl fmt::Display for ConfigEditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConfigEditError {}
+
+/// A validated candidate for a remote edit: the complete next document (with the incremented
+/// revision and audit entry) plus the secrets to file before the atomic write.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreparedConfigEdit {
+    pub base_revision: u64,
+    pub new_revision: u64,
+    pub new_store: Store,
+    /// `(keychain reference, fresh secret)` for newly added rows. Debug redacts values.
+    pub new_secrets: Vec<(String, String)>,
+    /// References of rows removed by this edit (best-effort cleanup after commit).
+    pub deleted_secrets: Vec<String>,
+    pub added: u32,
+    pub updated: u32,
+    pub deleted: u32,
+    pub tables: Vec<String>,
+    pub audit_entry: ConfigEditAuditEntry,
+}
+
+impl fmt::Debug for PreparedConfigEdit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedConfigEdit")
+            .field("base_revision", &self.base_revision)
+            .field("new_revision", &self.new_revision)
+            .field("new_store", &self.new_store)
+            .field(
+                "new_secrets",
+                &self
+                    .new_secrets
+                    .iter()
+                    .map(|(reference, _)| (reference.as_str(), "\u{2026}"))
+                    .collect::<Vec<_>>(),
+            )
+            .field("deleted_secrets", &self.deleted_secrets)
+            .field("added", &self.added)
+            .field("updated", &self.updated)
+            .field("deleted", &self.deleted)
+            .field("tables", &self.tables)
+            .field("audit_entry", &self.audit_entry)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ParsedRow {
+    Expose {
+        name: String,
+        local_addr: String,
+        enabled: bool,
+    },
+    Static {
+        name: String,
+        root_dir: String,
+        allow_directory_listing: bool,
+    },
+    Ssh {
+        name: String,
+        local_addr: String,
+        user: Option<String>,
+        keepalive_secs: Option<u64>,
+        enabled: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum ParsedOp {
+    Upsert { table: ExposureTable, row: ParsedRow },
+    Delete { table: ExposureTable, name: String },
+}
+
+fn invalid_payload(message: &str) -> ConfigEditError {
+    ConfigEditError::new(ConfigEditErrorKind::InvalidPayload, message)
+}
+
+fn invalid_config(message: &str) -> ConfigEditError {
+    ConfigEditError::new(ConfigEditErrorKind::InvalidConfig, message)
+}
+
+fn too_large(message: &str) -> ConfigEditError {
+    ConfigEditError::new(ConfigEditErrorKind::TooLarge, message)
+}
+
+fn is_canonical_node_id(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_valid_request_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn row_object(
+    row: &serde_json::Value,
+    table: ExposureTable,
+) -> Result<&serde_json::Map<String, serde_json::Value>, ConfigEditError> {
+    let object = row
+        .as_object()
+        .ok_or_else(|| invalid_payload("row must be an object"))?;
+    let allowed: &[&str] = match table {
+        ExposureTable::Expose => &["name", "local_addr", "enabled"],
+        ExposureTable::Static => &["name", "root_dir", "allow_directory_listing"],
+        ExposureTable::Ssh => &["name", "local_addr", "user", "keepalive_secs", "enabled"],
+    };
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(invalid_payload("forbidden or unknown row field"));
+        }
+    }
+    Ok(object)
+}
+
+fn require_string(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<String, ConfigEditError> {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_payload("missing or invalid string field"))
+}
+
+fn require_bool(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<bool, ConfigEditError> {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| invalid_payload("missing or invalid boolean field"))
+}
+
+fn parse_row(table: ExposureTable, row: &serde_json::Value) -> Result<ParsedRow, ConfigEditError> {
+    let object = row_object(row, table)?;
+    let name = require_string(object, "name")?;
+    match table {
+        ExposureTable::Expose => {
+            if object.len() != 3 || !object.contains_key("local_addr") || !object.contains_key("enabled")
+            {
+                return Err(invalid_payload("expose row requires name, local_addr, enabled"));
+            }
+            Ok(ParsedRow::Expose {
+                name,
+                local_addr: require_string(object, "local_addr")?,
+                enabled: require_bool(object, "enabled")?,
+            })
+        }
+        ExposureTable::Static => {
+            if object.len() != 3
+                || !object.contains_key("root_dir")
+                || !object.contains_key("allow_directory_listing")
+            {
+                return Err(invalid_payload(
+                    "static row requires name, root_dir, allow_directory_listing",
+                ));
+            }
+            Ok(ParsedRow::Static {
+                name,
+                root_dir: require_string(object, "root_dir")?,
+                allow_directory_listing: require_bool(object, "allow_directory_listing")?,
+            })
+        }
+        ExposureTable::Ssh => {
+            if !object.contains_key("local_addr") || !object.contains_key("enabled") {
+                return Err(invalid_payload("ssh row requires name, local_addr, enabled"));
+            }
+            let user = match object.get("user") {
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid_payload("user must be a string"))?,
+                ),
+                None => None,
+            };
+            let keepalive_secs = match object.get("keepalive_secs") {
+                Some(serde_json::Value::Number(number)) => match number.as_u64() {
+                    Some(secs) => Some(secs),
+                    None if number.as_i64().is_some() => {
+                        return Err(invalid_config("ssh keepalive_secs is out of range"));
+                    }
+                    None => {
+                        return Err(invalid_payload(
+                            "keepalive_secs must be a non-negative integer",
+                        ));
+                    }
+                },
+                Some(_) => {
+                    return Err(invalid_payload(
+                        "keepalive_secs must be a non-negative integer",
+                    ));
+                }
+                None => None,
+            };
+            Ok(ParsedRow::Ssh {
+                name,
+                local_addr: require_string(object, "local_addr")?,
+                user,
+                keepalive_secs,
+                enabled: require_bool(object, "enabled")?,
+            })
+        }
+    }
+}
+
+fn parse_payload(payload: &serde_json::Value) -> Result<Vec<ParsedOp>, ConfigEditError> {
+    let size = serde_json::to_vec(payload)
+        .map_err(|_| invalid_payload("payload is not serializable"))?
+        .len();
+    if size > CONFIG_EDIT_MAX_PAYLOAD_BYTES {
+        return Err(too_large("payload exceeds the edit size limit"));
+    }
+    let object = payload
+        .as_object()
+        .ok_or_else(|| invalid_payload("payload must be a JSON object"))?;
+    for key in object.keys() {
+        if key != "schemaVersion" && key != "ops" {
+            return Err(invalid_payload("unknown or forbidden payload field"));
+        }
+    }
+    if object.get("schemaVersion").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err(invalid_payload("payload schemaVersion must be 1"));
+    }
+    let ops = object
+        .get("ops")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| invalid_payload("payload ops must be an array"))?;
+    if ops.is_empty() {
+        return Err(invalid_payload("payload ops must not be empty"));
+    }
+    if ops.len() > CONFIG_EDIT_MAX_OPS {
+        return Err(too_large("too many ops in payload"));
+    }
+    let mut parsed = Vec::with_capacity(ops.len());
+    for op in ops {
+        let op_object = op
+            .as_object()
+            .ok_or_else(|| invalid_payload("op must be an object"))?;
+        let kind = op_object
+            .get("op")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid_payload("op is missing a kind"))?;
+        let table = op_object
+            .get("table")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid_payload("op is missing a table"))?
+            .parse::<ExposureTable>()
+            .map_err(|_| invalid_payload("unknown exposure table"))?;
+        match kind {
+            "upsert" => {
+                if op_object.len() != 3
+                    || op_object
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "op" | "table" | "row"))
+                {
+                    return Err(invalid_payload("upsert op carries an unknown field"));
+                }
+                let row = op_object
+                    .get("row")
+                    .ok_or_else(|| invalid_payload("upsert op has no row"))?;
+                parsed.push(ParsedOp::Upsert {
+                    table,
+                    row: parse_row(table, row)?,
+                });
+            }
+            "delete" => {
+                if op_object.len() != 3
+                    || op_object
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "op" | "table" | "name"))
+                {
+                    return Err(invalid_payload("delete op carries an unknown field"));
+                }
+                let name = op_object
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| invalid_payload("delete op has no string name"))?
+                    .to_owned();
+                parsed.push(ParsedOp::Delete { table, name });
+            }
+            _ => return Err(invalid_payload("unknown op kind")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn row_name(row: &ParsedRow) -> &str {
+    match row {
+        ParsedRow::Expose { name, .. }
+        | ParsedRow::Static { name, .. }
+        | ParsedRow::Ssh { name, .. } => name,
+    }
+}
+
+fn validate_addr(raw: &str) -> Result<(), ConfigEditError> {
+    if !(7..=64).contains(&raw.len()) {
+        return Err(invalid_config("local_addr length is invalid"));
+    }
+    let addr = raw
+        .parse::<SocketAddr>()
+        .map_err(|_| invalid_config("local_addr is not an ip:port address"))?;
+    if addr.port() == 0 {
+        return Err(invalid_config("local_addr port must be 1..=65535"));
+    }
+    Ok(())
+}
+
+fn validate_ssh_user(user: &str) -> Result<(), ConfigEditError> {
+    if user.is_empty()
+        || user.chars().count() > 64
+        || user.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(invalid_config("ssh user is invalid"));
+    }
+    Ok(())
+}
+
+fn validate_static_root(raw: &str, settings_path: &Path) -> Result<(), ConfigEditError> {
+    if raw.is_empty() || raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return Err(invalid_config("static root_dir is invalid"));
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(invalid_config("static root_dir must be an absolute path"));
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::Normal(_) => {}
+            _ => return Err(invalid_config("static root_dir must be lexically normalized")),
+        }
+    }
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains("//")
+        || trimmed.split('/').any(|part| part == "." || part == "..")
+    {
+        return Err(invalid_config("static root_dir must be lexically normalized"));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|_| invalid_config("static root_dir must be an existing directory"))?;
+    if !canonical.is_dir() {
+        return Err(invalid_config("static root_dir must be an existing directory"));
+    }
+
+    let mut protected = Vec::new();
+    if let Some(parent) = settings_path.parent() {
+        protected.push(canonical_existing_or_lexical(parent));
+    }
+    if let Some(config) = config_dir() {
+        protected.push(canonical_existing_or_lexical(
+            &config.join("meshly-core"),
+        ));
+        protected.push(canonical_existing_or_lexical(
+            &config.join("meshly-desktop"),
+        ));
+    }
+    for dir in protected {
+        if canonical == dir || canonical.starts_with(&dir) || dir.starts_with(&canonical) {
+            return Err(invalid_config(
+                "static root_dir must not overlap configuration or identity directories",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn canonical_existing_or_lexical(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Some(parent) = absolute.parent()
+        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+        && let Some(name) = absolute.file_name()
+    {
+        return canonical_parent.join(name);
+    }
+    absolute
+}
+
+fn exposure_tables_equal(a: &Store, b: &Store) -> bool {
+    a.expose == b.expose && a.statics == b.statics && a.ssh == b.ssh
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl Store {
+    /// Whether same-account devices may edit this target's exposure tables (default off).
+    pub fn allow_same_account_edits(&self) -> bool {
+        self.config_edit.allow_same_account_edits
+    }
+
+    /// The persisted exposure configuration revision (initial 0).
+    pub fn config_edit_revision(&self) -> u64 {
+        self.config_edit.revision
+    }
+
+    /// Persist the target opt-in switch. Unrelated to the exposure revision.
+    pub fn set_allow_same_account_edits(&mut self, on: bool) {
+        self.config_edit.allow_same_account_edits = on;
+    }
+
+    /// Advances the exposure revision by one (checked). Used by every accepted local edit to
+    /// `expose`, `static` or `ssh`; a failure on overflow leaves the revision untouched.
+    pub fn advance_config_revision(&mut self) -> Result<u64, ConfigEditError> {
+        let next = self
+            .config_edit
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("exposure configuration revision overflow"))?;
+        self.config_edit.revision = next;
+        Ok(next)
+    }
+
+    /// Validates a remote edit payload against this document and returns the complete candidate
+    /// (revision incremented, audit appended, secrets to create, references to clean up) without
+    /// writing anything. `path` is the document's path, used to bound static `root_dir` paths
+    /// away from the config/identity directories.
+    pub fn prepare_config_edit(
+        &self,
+        path: &Path,
+        base_revision: u64,
+        actor_node_id: &str,
+        request_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<PreparedConfigEdit, ConfigEditError> {
+        if !self.config_edit.allow_same_account_edits {
+            return Err(ConfigEditError::new(
+                ConfigEditErrorKind::Disabled,
+                "same-account config editing is disabled",
+            ));
+        }
+        if !is_canonical_node_id(actor_node_id) || !is_valid_request_id(request_id) {
+            return Err(invalid_payload("invalid actor node id or request id"));
+        }
+        if base_revision != self.config_edit.revision {
+            return Err(ConfigEditError::stale(self.config_edit.revision));
+        }
+        let ops = parse_payload(payload)?;
+
+        let mut expose = self.expose.clone();
+        let mut statics = self.statics.clone();
+        let mut ssh = self.ssh.clone();
+        let original_refs: BTreeSet<String> = self
+            .expose
+            .iter()
+            .map(|row| secret_reference(SecretScope::Expose, "", &row.name))
+            .chain(
+                self.statics
+                    .iter()
+                    .map(|row| secret_reference(SecretScope::Static, "", &row.name)),
+            )
+            .chain(
+                self.ssh
+                    .iter()
+                    .map(|row| secret_reference(SecretScope::Ssh, "", &row.name)),
+            )
+            .collect();
+        let mut fresh_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut fresh_secrets: HashMap<String, String> = HashMap::new();
+        let mut added = 0u32;
+        let mut updated = 0u32;
+        let mut deleted = 0u32;
+        let mut tables: BTreeSet<String> = BTreeSet::new();
+
+        for op in ops {
+            match op {
+                ParsedOp::Upsert { table, row } => {
+                    let name = row_name(&row).to_owned();
+                    if !is_valid_service_name(&name) {
+                        return Err(invalid_config("invalid service name"));
+                    }
+                    let key = (table.as_str().to_owned(), name.clone());
+                    tables.insert(table.as_str().to_owned());
+                    match table {
+                        ExposureTable::Expose => {
+                            let ParsedRow::Expose {
+                                local_addr, enabled, ..
+                            } = row
+                            else {
+                                return Err(invalid_payload("row shape does not match table"));
+                            };
+                            validate_addr(&local_addr)?;
+                            if let Some(existing) = expose.iter_mut().find(|r| r.name == name) {
+                                existing.local_addr = local_addr;
+                                existing.enabled = enabled;
+                                updated = updated.saturating_add(1);
+                            } else {
+                                if statics.iter().any(|r| r.name == name)
+                                    || ssh.iter().any(|r| r.name == name)
+                                {
+                                    return Err(invalid_config("service name is used in another table"));
+                                }
+                                let reference =
+                                    secret_reference(SecretScope::Expose, "", &name);
+                                fresh_secrets.insert(reference, generate_secret());
+                                fresh_keys.insert(key);
+                                expose.push(ExposeService {
+                                    name,
+                                    local_addr,
+                                    enabled,
+                                    uuid: None,
+                                });
+                                added = added.saturating_add(1);
+                            }
+                        }
+                        ExposureTable::Static => {
+                            let ParsedRow::Static {
+                                root_dir,
+                                allow_directory_listing,
+                                ..
+                            } = row
+                            else {
+                                return Err(invalid_payload("row shape does not match table"));
+                            };
+                            validate_static_root(&root_dir, path)?;
+                            if let Some(existing) = statics.iter_mut().find(|r| r.name == name) {
+                                existing.root_dir = root_dir;
+                                existing.allow_directory_listing = allow_directory_listing;
+                                updated = updated.saturating_add(1);
+                            } else {
+                                if expose.iter().any(|r| r.name == name)
+                                    || ssh.iter().any(|r| r.name == name)
+                                {
+                                    return Err(invalid_config("service name is used in another table"));
+                                }
+                                let reference =
+                                    secret_reference(SecretScope::Static, "", &name);
+                                fresh_secrets.insert(reference, generate_secret());
+                                fresh_keys.insert(key);
+                                statics.push(StaticFolder {
+                                    name,
+                                    root_dir,
+                                    allow_directory_listing,
+                                    uuid: None,
+                                });
+                                added = added.saturating_add(1);
+                            }
+                        }
+                        ExposureTable::Ssh => {
+                            let ParsedRow::Ssh {
+                                local_addr,
+                                user,
+                                keepalive_secs,
+                                enabled,
+                                ..
+                            } = row
+                            else {
+                                return Err(invalid_payload("row shape does not match table"));
+                            };
+                            validate_addr(&local_addr)?;
+                            if let Some(user) = user.as_deref() {
+                                validate_ssh_user(user)?;
+                            }
+                            if keepalive_secs.is_some_and(|secs| secs > 3600) {
+                                return Err(invalid_config("ssh keepalive_secs is out of range"));
+                            }
+                            if let Some(existing) = ssh.iter_mut().find(|r| r.name == name) {
+                                existing.local_addr = local_addr;
+                                existing.user = user;
+                                existing.keepalive_secs = keepalive_secs;
+                                existing.enabled = enabled;
+                                updated = updated.saturating_add(1);
+                            } else {
+                                if expose.iter().any(|r| r.name == name)
+                                    || statics.iter().any(|r| r.name == name)
+                                {
+                                    return Err(invalid_config("service name is used in another table"));
+                                }
+                                let reference = secret_reference(SecretScope::Ssh, "", &name);
+                                fresh_secrets.insert(reference, generate_secret());
+                                fresh_keys.insert(key);
+                                ssh.push(SshServer {
+                                    name,
+                                    local_addr,
+                                    user,
+                                    keepalive_secs,
+                                    enabled,
+                                });
+                                added = added.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+                ParsedOp::Delete { table, name } => {
+                    if !is_valid_service_name(&name) {
+                        return Err(invalid_config("invalid service name"));
+                    }
+                    tables.insert(table.as_str().to_owned());
+                    let key = (table.as_str().to_owned(), name.clone());
+                    let removed = match table {
+                        ExposureTable::Expose => {
+                            if let Some(index) = expose.iter().position(|r| r.name == name) {
+                                expose.remove(index);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        ExposureTable::Static => {
+                            if let Some(index) = statics.iter().position(|r| r.name == name) {
+                                statics.remove(index);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        ExposureTable::Ssh => {
+                            if let Some(index) = ssh.iter().position(|r| r.name == name) {
+                                ssh.remove(index);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if !removed {
+                        return Err(invalid_config("delete targets a missing row"));
+                    }
+                    fresh_keys.remove(&key);
+                    let reference = secret_reference(table_scope(table), "", &name);
+                    fresh_secrets.remove(&reference);
+                    deleted = deleted.saturating_add(1);
+                }
+            }
+        }
+
+        if expose.len() > CONFIG_EDIT_MAX_ROWS
+            || statics.len() > CONFIG_EDIT_MAX_ROWS
+            || ssh.len() > CONFIG_EDIT_MAX_ROWS
+        {
+            return Err(too_large("resulting exposure table exceeds the row limit"));
+        }
+        // Whole resulting tables validate locally: unique names across all three tables, field
+        // rules, and every static root resolves privately.
+        let mut names: HashSet<&str> = HashSet::new();
+        for row in &expose {
+            if !is_valid_service_name(&row.name) || !names.insert(row.name.as_str()) {
+                return Err(invalid_config("invalid or duplicate service name"));
+            }
+            validate_addr(&row.local_addr)?;
+        }
+        for row in &statics {
+            if !is_valid_service_name(&row.name) || !names.insert(row.name.as_str()) {
+                return Err(invalid_config("invalid or duplicate service name"));
+            }
+            validate_static_root(&row.root_dir, path)?;
+        }
+        for row in &ssh {
+            if !is_valid_service_name(&row.name) || !names.insert(row.name.as_str()) {
+                return Err(invalid_config("invalid or duplicate service name"));
+            }
+            validate_addr(&row.local_addr)?;
+            if let Some(user) = row.user.as_deref() {
+                validate_ssh_user(user)?;
+            }
+            if row.keepalive_secs.is_some_and(|secs| secs > 3600) {
+                return Err(invalid_config("ssh keepalive_secs is out of range"));
+            }
+        }
+
+        let final_refs: BTreeSet<String> = expose
+            .iter()
+            .map(|row| secret_reference(SecretScope::Expose, "", &row.name))
+            .chain(
+                statics
+                    .iter()
+                    .map(|row| secret_reference(SecretScope::Static, "", &row.name)),
+            )
+            .chain(
+                ssh.iter()
+                    .map(|row| secret_reference(SecretScope::Ssh, "", &row.name)),
+            )
+            .collect();
+        let final_keys: BTreeSet<(String, String)> = expose
+            .iter()
+            .map(|row| ("expose".to_owned(), row.name.clone()))
+            .chain(
+                statics
+                    .iter()
+                    .map(|row| ("static".to_owned(), row.name.clone())),
+            )
+            .chain(ssh.iter().map(|row| ("ssh".to_owned(), row.name.clone())))
+            .collect();
+        let new_secrets: Vec<(String, String)> = fresh_keys
+            .iter()
+            .filter(|key| final_keys.contains(*key))
+            .map(|(table, name)| {
+                let scope = match table.as_str() {
+                    "expose" => SecretScope::Expose,
+                    "static" => SecretScope::Static,
+                    _ => SecretScope::Ssh,
+                };
+                let reference = secret_reference(scope, "", name);
+                let secret = fresh_secrets
+                    .get(&reference)
+                    .cloned()
+                    .unwrap_or_else(generate_secret);
+                (reference, secret)
+            })
+            .collect();
+        let deleted_secrets: Vec<String> = original_refs
+            .difference(&final_refs)
+            .cloned()
+            .collect();
+
+        let new_revision = self
+            .config_edit
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid_config("exposure configuration revision overflow"))?;
+        let tables: Vec<String> = tables.into_iter().collect();
+        let audit_entry = ConfigEditAuditEntry {
+            at_ms: now_unix_ms(),
+            actor_node_id: actor_node_id.to_owned(),
+            request_id: request_id.to_owned(),
+            added,
+            updated,
+            deleted,
+            tables: tables.clone(),
+            new_revision,
+        };
+        let mut new_store = self.clone();
+        new_store.expose = expose;
+        new_store.statics = statics;
+        new_store.ssh = ssh;
+        new_store.config_edit.revision = new_revision;
+        new_store.config_edit_audit.push(audit_entry.clone());
+        if new_store.config_edit_audit.len() > CONFIG_EDIT_AUDIT_CAP {
+            let overflow = new_store.config_edit_audit.len() - CONFIG_EDIT_AUDIT_CAP;
+            new_store.config_edit_audit.drain(0..overflow);
+        }
+        Ok(PreparedConfigEdit {
+            base_revision,
+            new_revision,
+            new_store,
+            new_secrets,
+            deleted_secrets,
+            added,
+            updated,
+            deleted,
+            tables,
+            audit_entry,
+        })
+    }
+
+    /// Applies a prepared remote edit: writes fresh keychain secrets first, atomically writes the
+    /// document, then cleans up removed secrets best effort. Any failure leaves the previous
+    /// document and keychain untouched (fresh secrets are rolled back).
+    pub fn apply_prepared_config_edit(
+        prepared: &PreparedConfigEdit,
+        path: &Path,
+        secrets: &dyn SecretStore,
+    ) -> Result<(), ConfigEditError> {
+        let mut written: Vec<&str> = Vec::new();
+        for (reference, secret) in &prepared.new_secrets {
+            if secrets.write(reference, secret).is_err() {
+                for reference in written {
+                    let _ = secrets.delete(reference);
+                }
+                return Err(ConfigEditError::new(
+                    ConfigEditErrorKind::PersistFailed,
+                    "keychain write failed",
+                ));
+            }
+            written.push(reference);
+        }
+        if prepared.new_store.save_to(path).is_err() {
+            for reference in written {
+                let _ = secrets.delete(reference);
+            }
+            return Err(ConfigEditError::new(
+                ConfigEditErrorKind::PersistFailed,
+                "atomic settings save failed",
+            ));
+        }
+        for reference in &prepared.deleted_secrets {
+            let _ = secrets.delete(reference);
+        }
+        Ok(())
+    }
+
+    /// Convenience synchronous pipeline for tests and tooling: prepare, apply, then replace the
+    /// in-memory document with the committed one. Returns the new revision.
+    pub fn apply_config_edit(
+        &mut self,
+        path: &Path,
+        base_revision: u64,
+        actor_node_id: &str,
+        request_id: &str,
+        payload: &serde_json::Value,
+        secrets: &dyn SecretStore,
+    ) -> Result<u64, ConfigEditError> {
+        let prepared = self.prepare_config_edit(
+            path,
+            base_revision,
+            actor_node_id,
+            request_id,
+            payload,
+        )?;
+        Self::apply_prepared_config_edit(&prepared, path, secrets)?;
+        let revision = prepared.new_revision;
+        *self = prepared.new_store;
+        Ok(revision)
+    }
+}
+
+fn table_scope(table: ExposureTable) -> SecretScope {
+    match table {
+        ExposureTable::Expose => SecretScope::Expose,
+        ExposureTable::Static => SecretScope::Static,
+        ExposureTable::Ssh => SecretScope::Ssh,
     }
 }
 
@@ -1302,6 +2307,18 @@ enum Job {
     ReadSecrets(Vec<String>),
     WriteSecret { reference: String, secret: String },
     DeleteSecret(String),
+    PrepareConfigEdit {
+        token: u64,
+        store: Box<Store>,
+        base_revision: u64,
+        actor_node_id: String,
+        request_id: String,
+        payload: serde_json::Value,
+    },
+    CommitConfigEdit(u64),
+    RollbackConfigEdit(u64),
+    ConfirmConfigEdit(u64),
+    DiscardConfigEdit(u64),
 }
 
 /// What the worker thread answers with.
@@ -1325,6 +2342,22 @@ pub enum StoreEvent {
     SecretsReady,
     /// A file or keychain call failed; the message is the platform's own.
     Failed(String),
+    /// The store worker validated a remote exposure edit and built the candidate document; no
+    /// secret has been filed and no document written yet.
+    ConfigEditPrepared {
+        token: u64,
+        result: Result<Box<PreparedConfigEdit>, ConfigEditError>,
+    },
+    /// The candidate document, its fresh secrets and audit entry committed atomically.
+    ConfigEditCommitted {
+        token: u64,
+        result: Result<Box<Store>, ConfigEditError>,
+    },
+    /// A committed edit rolled back to the prepared snapshot (activation failed).
+    ConfigEditRolledBack {
+        token: u64,
+        result: Result<(), ConfigEditError>,
+    },
 }
 
 impl fmt::Debug for StoreEvent {
@@ -1339,6 +2372,21 @@ impl fmt::Debug for StoreEvent {
                 .finish(),
             StoreEvent::SecretsReady => f.write_str("SecretsReady"),
             StoreEvent::Failed(message) => f.debug_tuple("Failed").field(message).finish(),
+            StoreEvent::ConfigEditPrepared { token, result } => f
+                .debug_struct("ConfigEditPrepared")
+                .field("token", token)
+                .field("result", result)
+                .finish(),
+            StoreEvent::ConfigEditCommitted { token, result } => f
+                .debug_struct("ConfigEditCommitted")
+                .field("token", token)
+                .field("result", result)
+                .finish(),
+            StoreEvent::ConfigEditRolledBack { token, result } => f
+                .debug_struct("ConfigEditRolledBack")
+                .field("token", token)
+                .field("result", result)
+                .finish(),
         }
     }
 }
@@ -1419,6 +2467,51 @@ impl StoreIo {
         self.send(Job::DeleteSecret(reference.to_owned()));
     }
 
+    /// Asks the store worker to validate a remote edit against `store` and build the candidate
+    /// document without writing anything. Answers with
+    /// [`StoreEvent::ConfigEditPrepared`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_config_edit(
+        &mut self,
+        token: u64,
+        store: &Store,
+        base_revision: u64,
+        actor_node_id: &str,
+        request_id: &str,
+        payload: serde_json::Value,
+    ) {
+        self.send(Job::PrepareConfigEdit {
+            token,
+            store: Box::new(store.clone()),
+            base_revision,
+            actor_node_id: actor_node_id.to_owned(),
+            request_id: request_id.to_owned(),
+            payload,
+        });
+    }
+
+    /// Commits the prepared edit (re-checks the revision, writes fresh secrets and atomically
+    /// writes the document). Answers with [`StoreEvent::ConfigEditCommitted`].
+    pub fn commit_config_edit(&mut self, token: u64) {
+        self.send(Job::CommitConfigEdit(token));
+    }
+
+    /// Reverts a committed edit to its prepared snapshot (used when engine activation fails).
+    /// Answers with [`StoreEvent::ConfigEditRolledBack`].
+    pub fn rollback_config_edit(&mut self, token: u64) {
+        self.send(Job::RollbackConfigEdit(token));
+    }
+
+    /// Forgets a prepared edit after its activation succeeded.
+    pub fn confirm_config_edit(&mut self, token: u64) {
+        self.send(Job::ConfirmConfigEdit(token));
+    }
+
+    /// Drops a prepared edit that was refused before commit.
+    pub fn discard_config_edit(&mut self, token: u64) {
+        self.send(Job::DiscardConfigEdit(token));
+    }
+
     /// Takes every event the worker produced since the last call.
     pub fn poll(&mut self) -> Vec<StoreEvent> {
         match self.link.as_ref() {
@@ -1450,6 +2543,8 @@ impl StoreIo {
             secrets: Arc::clone(&self.secrets),
             inbox: Arc::clone(&inbox),
             waker: Arc::clone(&waker),
+            latest: None,
+            prepared: BTreeMap::new(),
         };
         let served = rune::task::serve("meshly-store", jobs_rx, move |job: Job| {
             worker.handle(job);
@@ -1461,17 +2556,41 @@ impl StoreIo {
     }
 }
 
+struct PreparedJob {
+    prepared: PreparedConfigEdit,
+    base_store: Store,
+    /// Values of deleted secrets read before cleanup so a rollback can restore them.
+    old_deleted_values: Vec<(String, Option<String>)>,
+}
+
 struct Worker {
     path: PathBuf,
     secrets: Arc<dyn SecretStore>,
     inbox: Arc<Mutex<Vec<StoreEvent>>>,
     waker: Arc<Mutex<Option<Waker>>>,
+    /// Latest document the store worker has seen (saved or committed), for the commit revision
+    /// re-check that stops a local edit racing a remote edit.
+    latest: Option<Store>,
+    prepared: BTreeMap<u64, PreparedJob>,
 }
 
 impl Worker {
     fn handle(&mut self, job: Job) {
         match job {
             Job::Save(store) => {
+                // A snapshot built before a remote edit committed must not overwrite it. Equal
+                // revisions with unchanged exposure tables are ordinary settings saves; a lower
+                // revision, or a different table set at the same revision, is a stale local edit.
+                if let Some(latest) = self.latest.as_ref()
+                    && (store.config_edit.revision < latest.config_edit.revision
+                        || (store.config_edit.revision == latest.config_edit.revision
+                            && !exposure_tables_equal(&store, latest)))
+                {
+                    self.emit(StoreEvent::Failed(
+                        "a stale exposure configuration was not saved".to_owned(),
+                    ));
+                    return;
+                }
                 let started = std::time::Instant::now();
                 let outcome = store.save_to(&self.path);
                 meshly_telemetry::record_timing(
@@ -1480,6 +2599,7 @@ impl Worker {
                     outcome.is_ok(),
                     None,
                 );
+                self.latest = Some(*store);
                 match outcome {
                     Ok(()) => self.emit(StoreEvent::Saved),
                     Err(error) => {
@@ -1524,6 +2644,139 @@ impl Worker {
                     self.emit(StoreEvent::Failed(error.to_string()));
                 }
             }
+            Job::PrepareConfigEdit {
+                token,
+                store,
+                base_revision,
+                actor_node_id,
+                request_id,
+                payload,
+            } => {
+                let result = store
+                    .prepare_config_edit(
+                        &self.path,
+                        base_revision,
+                        &actor_node_id,
+                        &request_id,
+                        &payload,
+                    )
+                    .map(|prepared| {
+                        self.prepared.insert(
+                            token,
+                            PreparedJob {
+                                prepared: prepared.clone(),
+                                base_store: (*store).clone(),
+                                old_deleted_values: Vec::new(),
+                            },
+                        );
+                        while self.prepared.len() > 16 {
+                            let oldest = *self.prepared.keys().next().expect("prepared edit");
+                            self.prepared.remove(&oldest);
+                        }
+                        Box::new(prepared)
+                    });
+                self.emit(StoreEvent::ConfigEditPrepared { token, result });
+            }
+            Job::CommitConfigEdit(token) => {
+                let Some(mut job) = self.prepared.remove(&token) else {
+                    self.emit(StoreEvent::ConfigEditCommitted {
+                        token,
+                        result: Err(ConfigEditError::new(
+                            ConfigEditErrorKind::InternalError,
+                            "no prepared edit for token",
+                        )),
+                    });
+                    return;
+                };
+                let current_revision = self
+                    .latest
+                    .as_ref()
+                    .unwrap_or(&job.base_store)
+                    .config_edit
+                    .revision;
+                if current_revision != job.prepared.base_revision {
+                    self.emit(StoreEvent::ConfigEditCommitted {
+                        token,
+                        result: Err(ConfigEditError::stale(current_revision)),
+                    });
+                    return;
+                }
+                job.old_deleted_values = job
+                    .prepared
+                    .deleted_secrets
+                    .iter()
+                    .map(|reference| (reference.clone(), self.secrets.read(reference).ok().flatten()))
+                    .collect();
+                let outcome = Store::apply_prepared_config_edit(
+                    &job.prepared,
+                    &self.path,
+                    self.secrets.as_ref(),
+                );
+                match outcome {
+                    Ok(()) => {
+                        let committed = job.prepared.new_store.clone();
+                        self.latest = Some(committed.clone());
+                        self.prepared.insert(token, job);
+                        self.emit(StoreEvent::ConfigEditCommitted {
+                            token,
+                            result: Ok(Box::new(committed)),
+                        });
+                    }
+                    Err(error) => {
+                        self.emit(StoreEvent::ConfigEditCommitted {
+                            token,
+                            result: Err(error),
+                        });
+                    }
+                }
+            }
+            Job::RollbackConfigEdit(token) => {
+                let Some(job) = self.prepared.remove(&token) else {
+                    self.emit(StoreEvent::ConfigEditRolledBack {
+                        token,
+                        result: Err(ConfigEditError::new(
+                            ConfigEditErrorKind::InternalError,
+                            "no committed edit for token",
+                        )),
+                    });
+                    return;
+                };
+                if job.base_store.save_to(&self.path).is_err() {
+                    self.prepared.insert(token, job);
+                    self.emit(StoreEvent::ConfigEditRolledBack {
+                        token,
+                        result: Err(ConfigEditError::new(
+                            ConfigEditErrorKind::PersistFailed,
+                            "could not restore the previous settings document",
+                        )),
+                    });
+                    return;
+                }
+                for (reference, _) in &job.prepared.new_secrets {
+                    let _ = self.secrets.delete(reference);
+                }
+                for (reference, value) in &job.old_deleted_values {
+                    match value {
+                        Some(secret) => {
+                            let _ = self.secrets.write(reference, secret);
+                        }
+                        None => {
+                            let _ = self.secrets.delete(reference);
+                        }
+                    }
+                }
+                self.latest = Some(job.base_store);
+                self.emit(StoreEvent::ConfigEditRolledBack {
+                    token,
+                    result: Ok(()),
+                });
+            }
+            Job::ConfirmConfigEdit(token) => {
+                self.prepared.remove(&token);
+            }
+            Job::DiscardConfigEdit(token) => {
+                self.prepared.remove(&token);
+            }
         }
     }
 
@@ -1551,7 +2804,10 @@ fn push_bounded(queued: &mut Vec<StoreEvent>, event: StoreEvent) {
         }
         StoreEvent::Saved
         | StoreEvent::SecretsReady
-        | StoreEvent::Failed(_) => {
+        | StoreEvent::Failed(_)
+        | StoreEvent::ConfigEditPrepared { .. }
+        | StoreEvent::ConfigEditCommitted { .. }
+        | StoreEvent::ConfigEditRolledBack { .. } => {
             let same = |existing: &StoreEvent| {
                 matches!(
                     (&event, existing),
@@ -2815,4 +4071,517 @@ mod tests {
         );
     }
 
+
+    // --- Config edit (G4) --------------------------------------------------------------------
+
+    fn edit_store() -> Store {
+        let mut store = Store::default();
+        store.set_allow_same_account_edits(true);
+        store
+    }
+
+    fn setting(store: Store, dir: &Path) -> (Store, PathBuf) {
+        std::fs::create_dir_all(dir).expect("settings dir");
+        let path = dir.join("settings.json");
+        let _ = store.save_to(&path);
+        (store, path)
+    }
+
+    fn actor() -> String {
+        "a".repeat(64)
+    }
+
+    fn upsert_expose(name: &str, addr: &str, enabled: bool) -> serde_json::Value {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "ops": [{
+                "op": "upsert",
+                "table": "expose",
+                "row": {"name": name, "local_addr": addr, "enabled": enabled}
+            }]
+        })
+    }
+
+    #[test]
+    fn config_edit_switch_defaults_off_and_persists() {
+        let store = Store::default();
+        assert!(!store.allow_same_account_edits());
+        assert_eq!(store.config_edit_revision(), 0);
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("settings.json");
+        store.save_to(&path).expect("save default");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            !text.contains("allow_same_account_edits"),
+            "default off writes no opt-in: {text}"
+        );
+
+        let mut store = store;
+        store.set_allow_same_account_edits(true);
+        store.save_to(&path).expect("save opt-in");
+        let (loaded, _) = Store::load_from(&path).expect("load");
+        assert!(loaded.allow_same_account_edits());
+        assert_eq!(loaded.config_edit_revision(), 0);
+        assert!(
+            std::fs::read_to_string(&path)
+                .expect("read")
+                .contains("allow_same_account_edits")
+        );
+    }
+
+    #[test]
+    fn config_edit_revision_advances_locally_and_on_applied_edit() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (mut store, path) = setting(edit_store(), dir.path());
+        assert_eq!(store.advance_config_revision().expect("advance"), 1);
+        assert_eq!(store.config_edit_revision(), 1);
+        let secrets = MemorySecrets::new();
+        let payload = upsert_expose("web", "127.0.0.1:8080", true);
+        let prepared = store
+            .prepare_config_edit(&path, 1, &actor(), "req-1", &payload)
+            .expect("prepare");
+        assert_eq!(prepared.new_revision, 2);
+        let new_secret = prepared
+            .new_secrets
+            .iter()
+            .find(|(reference, _)| reference == "expose/web")
+            .map(|(_, secret)| secret.clone())
+            .expect("fresh secret for add");
+        assert_eq!(new_secret.len(), 32);
+        assert!(new_secret.chars().all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+        assert_eq!(prepared.new_store.expose[0].uuid, None);
+        assert_eq!(prepared.new_store.config_edit_audit.len(), 1);
+        assert_eq!(prepared.new_store.config_edit_audit[0].new_revision, 2);
+
+        Store::apply_prepared_config_edit(&prepared, &path, &secrets).expect("apply");
+        let saved_text = std::fs::read_to_string(&path).expect("read document");
+        assert!(
+            !saved_text.contains(&new_secret),
+            "a generated secret never lands in the document"
+        );
+        assert!(secrets.read("expose/web").expect("read").as_deref() == Some(new_secret.as_str()));
+        let (loaded, _) = Store::load_from(&path).expect("load");
+        assert_eq!(loaded.config_edit_revision(), 2);
+        assert_eq!(loaded.expose.len(), 1);
+        assert_eq!(loaded.expose[0].name, "web");
+        assert_eq!(loaded.config_edit_audit.len(), 1);
+        assert!(
+            !saved_text.contains("shared_secret") && !saved_text.contains("uuid"),
+            "audit/document carry no secret or uuid here: {saved_text}"
+        );
+    }
+
+    #[test]
+    fn config_edit_update_preserves_secret_uuid_and_groups() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut store = edit_store();
+        let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".to_owned();
+        store.expose.push(ExposeService {
+            name: "web".to_owned(),
+            local_addr: "127.0.0.1:8080".to_owned(),
+            enabled: true,
+            uuid: Some(uuid.clone()),
+        });
+        let (store, path) = setting(store, dir.path());
+        let secrets = MemorySecrets::new();
+        secrets.write("expose/web", "old-secret").expect("seed secret");
+        let payload = upsert_expose("web", "127.0.0.1:9090", false);
+        let prepared = store
+            .prepare_config_edit(&path, 0, &actor(), "req-up", &payload)
+            .expect("prepare update");
+        assert!(prepared.new_secrets.is_empty());
+        Store::apply_prepared_config_edit(&prepared, &path, &secrets).expect("apply");
+        assert_eq!(secrets.read("expose/web").expect("read").as_deref(), Some("old-secret"));
+        let (loaded, _) = Store::load_from(&path).expect("load");
+        assert_eq!(loaded.expose[0].local_addr, "127.0.0.1:9090");
+        assert!(!loaded.expose[0].enabled);
+        assert_eq!(loaded.expose[0].uuid.as_deref(), Some(uuid.as_str()));
+        assert_eq!(loaded.config_edit_revision(), 1);
+        let audit = format!("{:?}", loaded.config_edit_audit);
+        assert!(!audit.contains("old-secret") && !audit.contains(&uuid), "{audit}");
+    }
+
+    struct FailingWriteStore {
+        inner: MemorySecrets,
+        fail_writes: bool,
+    }
+
+    impl SecretStore for FailingWriteStore {
+        fn read(&self, reference: &str) -> Result<Option<String>, SecretError> {
+            self.inner.read(reference)
+        }
+        fn write(&self, reference: &str, secret: &str) -> Result<(), SecretError> {
+            if self.fail_writes {
+                return Err(SecretError("write refused".into()));
+            }
+            self.inner.write(reference, secret)
+        }
+        fn delete(&self, reference: &str) -> Result<(), SecretError> {
+            self.inner.delete(reference)
+        }
+    }
+
+    impl std::fmt::Debug for FailingWriteStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("FailingWriteStore")
+        }
+    }
+
+    #[test]
+    fn config_edit_failure_on_secret_write_persists_nothing() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (store, path) = setting(edit_store(), dir.path());
+        let before = std::fs::read_to_string(&path).expect("before");
+        let payload = upsert_expose("web", "127.0.0.1:8080", true);
+        let prepared = store
+            .prepare_config_edit(&path, 0, &actor(), "req-fail", &payload)
+            .expect("prepare");
+        let secrets = FailingWriteStore {
+            inner: MemorySecrets::new(),
+            fail_writes: true,
+        };
+        let error = Store::apply_prepared_config_edit(&prepared, &path, &secrets)
+            .expect_err("write failure");
+        assert_eq!(error.kind, ConfigEditErrorKind::PersistFailed);
+        assert_eq!(std::fs::read_to_string(&path).expect("after"), before);
+        assert!(secrets.inner.references().is_empty());
+
+        // A save failure after secrets were written rolls the secrets back too.
+        let mut prepared = prepared;
+        prepared.new_store = store.clone();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").expect("blocker file");
+        let failing_path = blocker.join("settings.json");
+        let secrets = FailingWriteStore {
+            inner: MemorySecrets::new(),
+            fail_writes: false,
+        };
+        let error = Store::apply_prepared_config_edit(&prepared, &failing_path, &secrets)
+            .expect_err("save failure");
+        assert_eq!(error.kind, ConfigEditErrorKind::PersistFailed);
+        assert!(
+            secrets.inner.references().is_empty(),
+            "fresh secrets are removed when the document save fails"
+        );
+    }
+
+    #[test]
+    fn config_edit_delete_removes_row_and_keychain_secret() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut store = edit_store();
+        store.expose.push(ExposeService {
+            name: "old".to_owned(),
+            local_addr: "127.0.0.1:7000".to_owned(),
+            enabled: true,
+            uuid: None,
+        });
+        let (store, path) = setting(store, dir.path());
+        let secrets = MemorySecrets::new();
+        secrets.write("expose/old", "old-secret").expect("seed");
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "ops": [{"op": "delete", "table": "expose", "name": "old"}]
+        });
+        let prepared = store
+            .prepare_config_edit(&path, 0, &actor(), "req-del", &payload)
+            .expect("prepare delete");
+        assert_eq!(prepared.deleted_secrets, vec!["expose/old".to_owned()]);
+        Store::apply_prepared_config_edit(&prepared, &path, &secrets).expect("apply");
+        assert!(secrets.read("expose/old").expect("read").is_none());
+        let (loaded, _) = Store::load_from(&path).expect("load");
+        assert!(loaded.expose.is_empty());
+        assert_eq!(loaded.config_edit_audit[0].deleted, 1);
+        assert_eq!(loaded.config_edit_revision(), 1);
+    }
+
+    #[test]
+    fn config_edit_rejects_forbidden_fields_unknown_tables_and_bad_values() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (mut store, path) = setting(edit_store(), dir.path());
+        store.expose.push(ExposeService {
+            name: "existing".to_owned(),
+            local_addr: "127.0.0.1:7000".to_owned(),
+            enabled: true,
+            uuid: None,
+        });
+        let forbidden = [
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"web","local_addr":"127.0.0.1:8080","enabled":true,"shared_secret":"x"}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"web","local_addr":"127.0.0.1:8080","enabled":true,"uuid":"x"}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"static","row":{"name":"web","root_dir":"/tmp","allow_directory_listing":false,"groups":[]}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"consume","row":{"name":"web"}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"delete","table":"expose","name":"existing"}],"extra":true}),
+            serde_json::json!({"schemaVersion":2,"ops":[{"op":"delete","table":"expose","name":"existing"}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[]}),
+        ];
+        for payload in &forbidden {
+            let error = store
+                .prepare_config_edit(&path, 0, &actor(), "req-bad", payload)
+                .expect_err("forbidden payload");
+            assert_eq!(error.kind, ConfigEditErrorKind::InvalidPayload, "{payload}");
+        }
+        let invalid = [
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"BadName","local_addr":"127.0.0.1:8080","enabled":true}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"web","local_addr":"127.0.0.1:0","enabled":true}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"web","local_addr":"not-an-addr","enabled":true}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"ssh","row":{"name":"shell","local_addr":"127.0.0.1:22","enabled":true,"keepalive_secs":3601}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"ssh","row":{"name":"shell","local_addr":"127.0.0.1:22","enabled":true,"user":"bad user"}}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"delete","table":"expose","name":"missing"}]}),
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"existing","local_addr":"127.0.0.1:8080","enabled":true}}]}),
+        ];
+        for (index, payload) in invalid.iter().enumerate() {
+            if index == 6 {
+                // Name already exists in the same table: that is an update, not a collision.
+                continue;
+            }
+            let error = store
+                .prepare_config_edit(&path, 0, &actor(), "req-invalid", payload)
+                .expect_err("invalid config");
+            assert_eq!(error.kind, ConfigEditErrorKind::InvalidConfig, "{payload}");
+        }
+        // Cross-table collision from an upsert is invalid_config.
+        let mut collision = store.clone();
+        collision.ssh.push(SshServer {
+            name: "taken".to_owned(),
+            local_addr: "127.0.0.1:22".to_owned(),
+            user: None,
+            keepalive_secs: None,
+            enabled: true,
+        });
+        let payload = upsert_expose("taken", "127.0.0.1:8080", true);
+        let error = collision
+            .prepare_config_edit(&path, 0, &actor(), "req-collision", &payload)
+            .expect_err("cross-table collision");
+        assert_eq!(error.kind, ConfigEditErrorKind::InvalidConfig);
+
+        // Ops cap and resulting row cap are too_large.
+        let ops: Vec<serde_json::Value> = (0..65)
+            .map(|_| serde_json::json!({"op":"delete","table":"expose","name":"existing"}))
+            .collect();
+        let error = store
+            .prepare_config_edit(
+                &path,
+                0,
+                &actor(),
+                "req-many",
+                &serde_json::json!({"schemaVersion":1,"ops":ops}),
+            )
+            .expect_err("too many ops");
+        assert_eq!(error.kind, ConfigEditErrorKind::TooLarge);
+
+        let ops: Vec<serde_json::Value> = (0..65)
+            .map(|index| {
+                serde_json::json!({"op":"upsert","table":"expose","row":{"name":format!("n{index}"),"local_addr":"127.0.0.1:8080","enabled":true}})
+            })
+            .collect();
+        let error = store
+            .prepare_config_edit(
+                &path,
+                0,
+                &actor(),
+                "req-rows",
+                &serde_json::json!({"schemaVersion":1,"ops":ops}),
+            )
+            .expect_err("too many rows");
+        assert_eq!(error.kind, ConfigEditErrorKind::TooLarge);
+
+        // Switch off and stale revision are rejected before payload application.
+        let mut off = store.clone();
+        off.set_allow_same_account_edits(false);
+        assert_eq!(
+            off.prepare_config_edit(&path, 0, &actor(), "r", &upsert_expose("new", "127.0.0.1:8080", true))
+                .expect_err("disabled")
+                .kind,
+            ConfigEditErrorKind::Disabled
+        );
+        let error = store
+            .prepare_config_edit(&path, 9, &actor(), "r", &upsert_expose("new", "127.0.0.1:8080", true))
+            .expect_err("stale");
+        assert_eq!(error.kind, ConfigEditErrorKind::StaleRevision);
+        assert_eq!(error.current_revision, Some(0));
+    }
+
+    #[test]
+    fn config_edit_static_root_must_exist_and_not_overlap_config_dirs() {
+        let dir = tempfile::tempdir().expect("temp");
+        let config_dir = dir.path().join("config");
+        let root_dir = dir.path().join("files");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::create_dir_all(&root_dir).expect("root dir");
+        let path = config_dir.join("settings.json");
+        let store = edit_store();
+        let payload_for = |root: &str| {
+            serde_json::json!({
+                "schemaVersion": 1,
+                "ops": [{
+                    "op": "upsert",
+                    "table": "static",
+                    "row": {
+                        "name": "files",
+                        "root_dir": root,
+                        "allow_directory_listing": false
+                    }
+                }]
+            })
+        };
+        let root_string = root_dir.to_string_lossy().to_string();
+        let prepared = store
+            .prepare_config_edit(&path, 0, &actor(), "req-static", &payload_for(&root_string))
+            .expect("valid static root");
+        assert_eq!(prepared.new_store.statics.len(), 1);
+        assert!(prepared.new_store.config_edit_audit[0]
+            .tables
+            .contains(&"static".to_owned()));
+
+        for bad in [
+            dir.path().to_string_lossy().to_string(),
+            config_dir.to_string_lossy().to_string(),
+            config_dir.join("inside").to_string_lossy().to_string(),
+            "/definitely/not/a/directory/here".to_owned(),
+            "relative/path".to_owned(),
+            format!("{}\0", root_string),
+        ] {
+            let error = store
+                .prepare_config_edit(&path, 0, &actor(), "req-bad-root", &payload_for(&bad))
+                .expect_err("bad static root");
+            assert_eq!(error.kind, ConfigEditErrorKind::InvalidConfig, "{bad}");
+            assert!(
+                !error.message.contains(&root_string),
+                "error must not echo directory paths: {}",
+                error.message
+            );
+        }
+    }
+
+    #[test]
+    fn config_edit_audit_ring_is_bounded_and_scrubbed() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut store = edit_store();
+        store.config_edit_audit = (0..CONFIG_EDIT_AUDIT_CAP)
+            .map(|index| ConfigEditAuditEntry {
+                at_ms: index as i64,
+                actor_node_id: actor(),
+                request_id: format!("old-{index}"),
+                added: 0,
+                updated: 0,
+                deleted: 0,
+                tables: vec!["expose".to_owned()],
+                new_revision: index as u64,
+            })
+            .collect();
+        let (store, path) = setting(store, dir.path());
+        let secrets = MemorySecrets::new();
+        let prepared = store
+            .prepare_config_edit(
+                &path,
+                0,
+                &actor(),
+                "req-new",
+                &upsert_expose("web", "127.0.0.1:8080", true),
+            )
+            .expect("prepare");
+        let new_secret = prepared.new_secrets[0].1.clone();
+        assert_eq!(prepared.new_store.config_edit_audit.len(), CONFIG_EDIT_AUDIT_CAP);
+        assert_eq!(prepared.new_store.config_edit_audit[0].at_ms, 1);
+        let last = prepared
+            .new_store
+            .config_edit_audit
+            .last()
+            .expect("newest audit");
+        assert_eq!(last.request_id, "req-new");
+        assert_eq!(last.added, 1);
+        assert_eq!(last.tables, vec!["expose".to_owned()]);
+        assert_eq!(last.new_revision, 1);
+        Store::apply_prepared_config_edit(&prepared, &path, &secrets).expect("apply");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains(&new_secret), "audit/doc leaked secret");
+        let audit_json = serde_json::to_string(&prepared.new_store.config_edit_audit).expect("json");
+        assert!(!audit_json.contains(&new_secret));
+        assert!(!audit_json.contains("shared_secret"));
+        assert!(!audit_json.contains("3f2a1c9e"));
+    }
+
+    #[test]
+    fn store_io_commit_rechecks_revision_and_rolls_back() {
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::create_dir_all(dir.path()).expect("dir");
+        let path = dir.path().join("settings.json");
+        let secrets = Arc::new(MemorySecrets::new());
+        let mut store = edit_store();
+        store.expose.push(ExposeService {
+            name: "web".to_owned(),
+            local_addr: "127.0.0.1:8080".to_owned(),
+            enabled: true,
+            uuid: None,
+        });
+        let mut io = StoreIo::new(path.clone(), secrets.clone());
+        io.save(&store);
+        wait_store_events(&mut io, |event| matches!(event, StoreEvent::Saved));
+        let payload = upsert_expose("web", "127.0.0.1:9090", true);
+        io.prepare_config_edit(7, &store, 0, &actor(), "req-stale", payload);
+        wait_store_events(&mut io, |event| matches!(event, StoreEvent::ConfigEditPrepared { .. }));
+
+        // A local edit advances the live store revision before commit.
+        store.advance_config_revision().expect("local bump");
+        io.save(&store);
+        wait_store_events(&mut io, |event| matches!(event, StoreEvent::Saved));
+        io.commit_config_edit(7);
+        let events = wait_store_events(&mut io, |event| {
+            matches!(event, StoreEvent::ConfigEditCommitted { .. })
+        });
+        let error = events
+            .into_iter()
+            .find_map(|event| match event {
+                StoreEvent::ConfigEditCommitted { result: Err(error), .. } => Some(error),
+                _ => None,
+            })
+            .expect("stale commit error");
+        assert_eq!(error.kind, ConfigEditErrorKind::StaleRevision);
+        assert_eq!(error.current_revision, Some(1));
+        let (loaded, _) = Store::load_from(&path).expect("load");
+        assert_eq!(loaded.expose[0].local_addr, "127.0.0.1:8080");
+        assert_eq!(loaded.config_edit_revision(), 1);
+
+        // A fresh prepare with the current revision commits, then rolls back cleanly.
+        let payload = upsert_expose("web", "127.0.0.1:9090", true);
+        io.prepare_config_edit(8, &store, 1, &actor(), "req-ok", payload);
+        wait_store_events(&mut io, |event| {
+            matches!(event, StoreEvent::ConfigEditPrepared { token: 8, result: Ok(_) })
+        });
+        io.commit_config_edit(8);
+        wait_store_events(&mut io, |event| {
+            matches!(event, StoreEvent::ConfigEditCommitted { token: 8, result: Ok(_) })
+        });
+        let (loaded, _) = Store::load_from(&path).expect("load");
+        assert_eq!(loaded.expose[0].local_addr, "127.0.0.1:9090");
+        assert_eq!(loaded.config_edit_revision(), 2);
+        io.rollback_config_edit(8);
+        wait_store_events(&mut io, |event| {
+            matches!(event, StoreEvent::ConfigEditRolledBack { token: 8, result: Ok(()) })
+        });
+        let (loaded, _) = Store::load_from(&path).expect("load after rollback");
+        assert_eq!(loaded.expose[0].local_addr, "127.0.0.1:8080");
+        assert_eq!(loaded.config_edit_revision(), 1);
+    }
+
+    fn wait_store_events(
+        io: &mut StoreIo,
+        mut done: impl FnMut(&StoreEvent) -> bool,
+    ) -> Vec<StoreEvent> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = Vec::new();
+        loop {
+            for event in io.poll() {
+                if done(&event) {
+                    seen.push(event);
+                    return seen;
+                }
+                seen.push(event);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for store event: {seen:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 }

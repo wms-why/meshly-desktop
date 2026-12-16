@@ -4601,6 +4601,8 @@ fn overview_renders_groups_peers_services_and_the_entitlement() {
                     kind: Some("tcp".to_owned()),
                     requires_service_secret: false,
                 }],
+                config_editable: false,
+                config_revision: None,
             }],
         },
     );
@@ -6738,4 +6740,502 @@ fn user_entered_node_ids_are_stored_in_canonical_lowercase_hex() {
         state.store.connection.self_hosted.node_id.as_deref(),
         Some(lower)
     );
+}
+
+// --- Config edit (G4): target pipeline, initiator state and affordance -----------------------
+
+fn config_edit_target_flow_state() -> State {
+    let (mut state, _) = isolated_state("config-edit-target");
+    state.engine.configure(EngineConfig {
+        identity_path: Some(identity_path().to_path_buf()),
+        group_token: Some("group".to_owned()),
+        offline: true,
+        ..EngineConfig::default()
+    });
+    state
+}
+
+fn config_edit_target_reject_state() -> State {
+    let (mut state, _) = isolated_state("config-edit-reject");
+    state.engine.configure(EngineConfig {
+        identity_path: Some(identity_path().to_path_buf()),
+        group_token: Some("group".to_owned()),
+        offline: true,
+        ..EngineConfig::default()
+    });
+    state
+}
+
+fn config_edit_initiator_state() -> State {
+    let (mut state, _) = isolated_state("config-edit-initiator");
+    state.engine.configure(EngineConfig {
+        identity_path: Some(identity_path().to_path_buf()),
+        offline: true,
+        ..EngineConfig::default()
+    });
+    state
+}
+
+fn config_edit_runtime(init: fn() -> State) -> Runtime<State> {
+    let mut rt = crate::app_with(init).headless_runtime(TALL, Env::new(true, 1.0));
+    rt.update(|s, _| {
+        if let Some(en) = i18n::index_of("en") {
+            s.set_locale(en);
+        }
+    });
+    rt.frame(0.0);
+    rt
+}
+
+fn inject_config_edit_request(
+    rt: &mut Runtime<State>,
+    request_id: &str,
+    base_revision: u64,
+    payload: &str,
+) {
+    let request_id = request_id.to_owned();
+    let payload = payload.to_owned();
+    rt.update(|s, _| {
+        s.engine
+            .apply(EngineEvent::ConfigEditRequest(meshly_engine::ConfigEditRequest {
+                request_id,
+                actor_node_id: "a".repeat(64),
+                base_revision,
+                payload,
+            }));
+    });
+}
+
+fn wait_target_responses(
+    rt: &mut Runtime<State>,
+    what: &str,
+) -> Vec<(String, meshly_engine::ConfigEditResponse)> {
+    let start = Instant::now();
+    let mut out = Vec::new();
+    loop {
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, _| out.extend(s.engine.take_config_edit_responses()));
+        if !out.is_empty() {
+            return out;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for target response: {what}; notice={:?}",
+            rt.state.notice
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn config_edit_switch_defaults_off_and_persists_in_settings() {
+    let _guard = lock_locale();
+    let (mut state, path) = isolated_state("config-edit-switch");
+    assert!(!state.allow_same_account_config_edits());
+    assert_eq!(state.store.config_edit_revision(), 0);
+    assert_eq!(state.engine.config_edit_state(), (false, 0));
+
+    state.set_allow_same_account_config_edits(true);
+    assert!(state.allow_same_account_config_edits());
+    assert_eq!(state.engine.config_edit_state(), (true, 0));
+    let saved = wait_document(&path, |store| store.allow_same_account_edits());
+    assert!(saved.config_edit_audit.is_empty());
+    assert_eq!(saved.config_edit_revision(), 0);
+}
+
+#[test]
+fn config_edit_peer_affordance_requires_editable_flag_and_account_group() {
+    let _guard = lock_locale();
+    let mut rt = app_runtime_sized(TALL);
+    let peer = |editable: bool| DiscoveredPeer {
+        node_id: "ab".repeat(32),
+        label: Some("box-two".to_owned()),
+        services: Vec::new(),
+        config_editable: editable,
+        config_revision: editable.then_some(4),
+    };
+    let status = |editable: bool, prefix: &str, signed_in: bool| {
+        let mut groups = std::collections::BTreeMap::new();
+        groups.insert(
+            "account".to_owned(),
+            GroupStatus {
+                kind: "derived".to_owned(),
+                scope_key_prefix: prefix.to_owned(),
+                control_phase: meshly_engine::ControlPhase::Registered,
+                last_error: None,
+                peers: vec![peer(editable)],
+            },
+        );
+        EngineEvent::status(EngineStatus {
+            groups,
+            auth: AuthStatus {
+                signed_in,
+                ..AuthStatus::default()
+            },
+            ..EngineStatus::default()
+        })
+    };
+    let has_edit = |rt: &mut Runtime<State>| {
+        let nodes = nodes(rt);
+        let expected = format!("peer-{}-edit", "ab".repeat(32));
+        nodes
+            .iter()
+            .any(|node| node.key.as_deref() == Some(expected.as_str()))
+    };
+    rt.update(|s, _| {
+        s.tab = Tab::Overview;
+        s.engine.apply(status(true, "u1:01234567", true));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(has_edit(&mut rt), "eligible editable peer shows the edit affordance");
+
+    rt.update(|s, _| s.engine.apply(status(false, "u1:01234567", true)));
+    rt.frame(1.0 / 60.0);
+    assert!(!has_edit(&mut rt), "non-editable peer has no affordance");
+
+    rt.update(|s, _| s.engine.apply(status(true, "g1:01234567", false)));
+    rt.frame(1.0 / 60.0);
+    assert!(!has_edit(&mut rt), "manual/unauthenticated peer has no affordance");
+
+    rt.update(|s, _| s.engine.apply(status(true, "u1:01234567", false)));
+    rt.frame(1.0 / 60.0);
+    assert!(!has_edit(&mut rt), "anonymous session has no affordance");
+
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        nodes(&mut rt)
+            .iter()
+            .any(|node| node.key.as_deref() == Some("preferences-config-edit-switch")),
+        "Preferences exposes the opt-in target switch"
+    );
+}
+
+#[test]
+fn target_applies_valid_remote_edit_atomically_with_revision_audit_and_engine_refresh() {
+    let _guard = lock_locale();
+    let mut rt = config_edit_runtime(config_edit_target_flow_state);
+    let root = static_root().to_string_lossy().to_string();
+    let uuid = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
+    rt.update(|s, _| {
+        s.store.expose.push(meshly_store::ExposeService {
+            name: "ce-old".to_owned(),
+            local_addr: "127.0.0.1:7000".to_owned(),
+            enabled: true,
+            uuid: Some(uuid.to_owned()),
+        });
+        s.store.statics.push(meshly_store::StaticFolder {
+            name: "ce-files".to_owned(),
+            root_dir: root.clone(),
+            allow_directory_listing: false,
+            uuid: None,
+        });
+        s.store.ssh.push(meshly_store::SshServer {
+            name: "ce-shell".to_owned(),
+            local_addr: "127.0.0.1:2200".to_owned(),
+            user: Some("root".to_owned()),
+            keepalive_secs: Some(10),
+            enabled: true,
+        });
+        s.secrets.insert("expose/ce-old".to_owned(), "old-expose-secret".to_owned());
+        s.secrets.insert("static/ce-files".to_owned(), "old-static-secret".to_owned());
+        s.secrets.insert("ssh/ce-shell".to_owned(), "old-ssh-secret".to_owned());
+        s.set_allow_same_account_config_edits(true);
+    });
+    let payload = serde_json::json!({
+        "schemaVersion": 1,
+        "ops": [
+            {"op": "upsert", "table": "expose", "row": {"name": "ce-old", "local_addr": "127.0.0.1:7001", "enabled": false}},
+            {"op": "upsert", "table": "expose", "row": {"name": "ce-web", "local_addr": "127.0.0.1:7002", "enabled": true}},
+            {"op": "delete", "table": "static", "name": "ce-files"},
+            {"op": "upsert", "table": "static", "row": {"name": "ce-docs", "root_dir": root, "allow_directory_listing": true}},
+            {"op": "delete", "table": "ssh", "name": "ce-shell"},
+            {"op": "upsert", "table": "ssh", "row": {"name": "ce-new", "local_addr": "127.0.0.1:2222", "enabled": true, "user": "ops", "keepalive_secs": 30}}
+        ]
+    })
+    .to_string();
+    inject_config_edit_request(&mut rt, "req-valid", 0, &payload);
+    let responses = wait_target_responses(&mut rt, "valid edit");
+    assert_eq!(responses.len(), 1, "{responses:?}");
+    assert_eq!(responses[0].0, "req-valid");
+    let response = &responses[0].1;
+    assert!(response.ok, "{response:?}");
+    assert_eq!(response.new_revision, Some(1));
+
+    let new_secret;
+    {
+        let state = &rt.state;
+        assert_eq!(state.store.config_edit_revision(), 1);
+        assert_eq!(state.engine.config_edit_state(), (true, 1));
+        assert_eq!(state.store.expose.len(), 2);
+        let old = state.store.expose.iter().find(|r| r.name == "ce-old").expect("old");
+        assert_eq!(old.local_addr, "127.0.0.1:7001");
+        assert!(!old.enabled);
+        assert_eq!(old.uuid.as_deref(), Some(uuid), "update preserves uuid");
+        let new = state.store.expose.iter().find(|r| r.name == "ce-web").expect("new");
+        assert_eq!(new.uuid, None, "remote add never publishes a uuid");
+        assert!(state.store.statics.iter().all(|r| r.name != "ce-files"));
+        assert!(state.store.statics.iter().any(|r| r.name == "ce-docs"));
+        assert!(state.store.ssh.iter().all(|r| r.name != "ce-shell"));
+        assert!(state.store.ssh.iter().any(|r| r.name == "ce-new"));
+        // Secrets: update/unchanged keep their value, adds get fresh 32-hex, deletes are gone.
+        assert_eq!(state.secrets.get("expose/ce-old").map(String::as_str), Some("old-expose-secret"));
+        assert!(!state.secrets.contains_key("static/ce-files"));
+        assert!(!state.secrets.contains_key("ssh/ce-shell"));
+        new_secret = state.secrets.get("expose/ce-web").expect("new expose secret").clone();
+        assert_eq!(new_secret.len(), 32);
+        assert!(new_secret.chars().all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+        assert!(state.secrets.contains_key("static/ce-docs"));
+        assert!(state.secrets.contains_key("ssh/ce-new"));
+
+        let audit = state.store.config_edit_audit.last().expect("audit entry");
+        assert_eq!(audit.actor_node_id, "a".repeat(64));
+        assert_eq!(audit.request_id, "req-valid");
+        assert_eq!(audit.added, 3);
+        assert_eq!(audit.updated, 1);
+        assert_eq!(audit.deleted, 2);
+        assert_eq!(audit.new_revision, 1);
+        assert_eq!(audit.tables, vec!["expose", "ssh", "static"]);
+
+        // The engine applied the validated candidate tables (only enabled expose/ssh rows).
+        let services = state.engine.config().services.clone();
+        assert!(services.expose.iter().any(|r| r.name == "ce-web"));
+        assert!(!services.expose.iter().any(|r| r.name == "ce-old"));
+        assert!(services.statics.iter().any(|r| r.name == "ce-docs"));
+        assert!(services.ssh.iter().any(|r| r.name == "ce-new"));
+        assert!(services.ssh.iter().all(|r| r.name != "ce-shell"));
+    }
+
+    // UI audit history never shows secrets or uuids.
+    rt.update(|s, _| s.tab = Tab::Preferences);
+    rt.frame(1.0 / 60.0);
+    let rendered = nodes(&mut rt)
+        .into_iter()
+        .map(|node| format!("{} {} {}", node.role, node.label.unwrap_or_default(), node.key.unwrap_or_default()))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(rendered.contains("config-edit-audit-0"), "{rendered}");
+    assert!(!rendered.contains(&new_secret), "new secret leaked to UI: {rendered}");
+    assert!(!rendered.contains("old-expose-secret"), "old secret leaked to UI");
+    assert!(!rendered.contains(uuid), "uuid leaked to UI: {rendered}");
+    assert!(!rendered.contains("shared_secret"), "secret field leaked to UI");
+}
+
+#[test]
+fn target_rejects_closed_switch_stale_revision_and_invalid_payloads_without_state_change() {
+    let _guard = lock_locale();
+    let mut rt = config_edit_runtime(config_edit_target_reject_state);
+    let valid = serde_json::json!({
+        "schemaVersion": 1,
+        "ops": [{"op": "upsert", "table": "expose", "row": {"name": "ce-web", "local_addr": "127.0.0.1:8080", "enabled": true}}]
+    })
+    .to_string();
+
+    // Default off: rejected with disabled, nothing persisted.
+    inject_config_edit_request(&mut rt, "req-off", 0, &valid);
+    let response = wait_target_responses(&mut rt, "disabled")[0].1.clone();
+    assert_eq!(
+        response.error.expect("error").kind,
+        meshly_engine::ConfigEditErrorKind::Disabled
+    );
+    assert_eq!(rt.state.store.config_edit_revision(), 0);
+    assert!(rt.state.store.expose.is_empty());
+    assert!(rt.state.store.config_edit_audit.is_empty());
+
+    rt.update(|s, _| s.set_allow_same_account_config_edits(true));
+
+    let cases: Vec<(&str, u64, String, meshly_engine::ConfigEditErrorKind, Option<u64>)> = vec![
+        ("req-stale", 7, valid.clone(), meshly_engine::ConfigEditErrorKind::StaleRevision, Some(0)),
+        (
+            "req-secret",
+            0,
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"ce-web","local_addr":"127.0.0.1:8080","enabled":true,"shared_secret":"leak"}}]}).to_string(),
+            meshly_engine::ConfigEditErrorKind::InvalidPayload,
+            None,
+        ),
+        (
+            "req-uuid",
+            0,
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"ce-web","local_addr":"127.0.0.1:8080","enabled":true,"uuid":"leak"}}]}).to_string(),
+            meshly_engine::ConfigEditErrorKind::InvalidPayload,
+            None,
+        ),
+        (
+            "req-groups",
+            0,
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"ssh","row":{"name":"ce-ssh","local_addr":"127.0.0.1:22","enabled":true,"groups":["x"]}}]}).to_string(),
+            meshly_engine::ConfigEditErrorKind::InvalidPayload,
+            None,
+        ),
+        (
+            "req-unknown",
+            0,
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"consume","row":{"name":"ce-web"}}]}).to_string(),
+            meshly_engine::ConfigEditErrorKind::InvalidPayload,
+            None,
+        ),
+        (
+            "req-extra",
+            0,
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"delete","table":"expose","name":"x"}],"extra":true}).to_string(),
+            meshly_engine::ConfigEditErrorKind::InvalidPayload,
+            None,
+        ),
+        (
+            "req-invalid",
+            0,
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"upsert","table":"expose","row":{"name":"ce-web","local_addr":"127.0.0.1:0","enabled":true}}]}).to_string(),
+            meshly_engine::ConfigEditErrorKind::InvalidConfig,
+            None,
+        ),
+        (
+            "req-missing",
+            0,
+            serde_json::json!({"schemaVersion":1,"ops":[{"op":"delete","table":"ssh","name":"missing"}]}).to_string(),
+            meshly_engine::ConfigEditErrorKind::InvalidConfig,
+            None,
+        ),
+        (
+            "req-large",
+            0,
+            format!("{{\"schemaVersion\":1,\"ops\":[{{\"op\":\"delete\",\"table\":\"ssh\",\"name\":\"x\"}}],\"pad\":\"{}\"}}", "x".repeat(17_000)),
+            meshly_engine::ConfigEditErrorKind::TooLarge,
+            None,
+        ),
+    ];
+    for (request_id, base, payload, expected, current) in cases {
+        inject_config_edit_request(&mut rt, request_id, base, &payload);
+        let response = wait_target_responses(&mut rt, request_id)[0].1.clone();
+        assert!(!response.ok, "{request_id}");
+        let error = response.error.expect("error");
+        assert_eq!(error.kind, expected, "{request_id}: {error:?}");
+        assert_eq!(error.current_revision, current, "{request_id}");
+        assert_eq!(rt.state.store.config_edit_revision(), 0, "{request_id}");
+        assert!(rt.state.store.expose.is_empty(), "{request_id}");
+        assert!(rt.state.store.ssh.is_empty(), "{request_id}");
+        assert!(rt.state.store.config_edit_audit.is_empty(), "{request_id}");
+    }
+}
+
+#[test]
+fn initiator_editor_builds_allowlisted_payload_and_handles_success_conflict_errors() {
+    let _guard = lock_locale();
+    let mut rt = config_edit_runtime(config_edit_initiator_state);
+    let root = static_root().to_string_lossy().to_string();
+    rt.update(|s, _| {
+        s.config_edit_open("account", &"b".repeat(64), "remote", 5);
+        assert!(s.config_edit_add_expose("ce-web", "127.0.0.1:8080", true));
+        assert!(s.config_edit_add_static("ce-files", &root, false));
+        assert!(s.config_edit_add_ssh("ce-ssh", "127.0.0.1:22", true, Some("ops"), Some(15)));
+        assert!(s.config_edit_delete("expose", "ce-old"));
+        let payload = s.config_edit_payload_json().expect("payload");
+        for required in ["schemaVersion", "ce-web", "ce-files", "ce-ssh", "ce-old", "local_addr", "root_dir", "keepalive_secs"] {
+            assert!(payload.contains(required), "payload missing {required}: {payload}");
+        }
+        for forbidden in ["shared_secret", "uuid", "public_uuid", "groups", "group_token"] {
+            assert!(!payload.contains(forbidden), "payload leaked {forbidden}: {payload}");
+        }
+        // Success updates base revision and clears the queued ops.
+        if let Some(editor) = s.config_edit.as_mut() {
+            editor.pending_request_id = Some("req-ok".to_owned());
+        }
+        s.engine.apply(EngineEvent::ConfigEditResult(meshly_engine::ConfigEditResult {
+            request_id: "req-ok".to_owned(),
+            ok: true,
+            new_revision: Some(6),
+            error: None,
+        }));
+    });
+    rt.frame(1.0 / 60.0);
+    let editor = rt.state.config_edit.as_ref().expect("editor");
+    assert_eq!(editor.base_revision, 6);
+    assert!(editor.ops.is_empty());
+    assert!(editor.notice.as_deref().unwrap_or_default().contains('6'));
+
+    rt.update(|s, _| {
+        assert!(s.config_edit_add_expose("ce-web", "127.0.0.1:8080", true));
+        if let Some(editor) = s.config_edit.as_mut() {
+            editor.pending_request_id = Some("req-stale".to_owned());
+        }
+        s.engine.apply(EngineEvent::ConfigEditResult(meshly_engine::ConfigEditResult {
+            request_id: "req-stale".to_owned(),
+            ok: false,
+            new_revision: None,
+            error: Some(meshly_engine::ConfigEditError::stale(9)),
+        }));
+    });
+    rt.frame(1.0 / 60.0);
+    let editor = rt.state.config_edit.as_ref().expect("editor");
+    assert_eq!(editor.base_revision, 9, "stale conflict refreshes the base revision");
+    assert_eq!(editor.ops.len(), 1, "stale conflict keeps the draft for reapply");
+    assert!(editor.notice.as_deref().unwrap_or_default().contains('9'));
+    assert!(!editor.notice.as_deref().unwrap_or_default().contains("secret"));
+
+    rt.update(|s, _| {
+        if let Some(editor) = s.config_edit.as_mut() {
+            editor.pending_request_id = Some("req-disabled".to_owned());
+        }
+        s.engine.apply(EngineEvent::ConfigEditResult(meshly_engine::ConfigEditResult {
+            request_id: "req-disabled".to_owned(),
+            ok: false,
+            new_revision: None,
+            error: Some(meshly_engine::ConfigEditError::new(
+                meshly_engine::ConfigEditErrorKind::Disabled,
+                "disabled",
+            )),
+        }));
+    });
+    rt.frame(1.0 / 60.0);
+    let notice = rt.state.config_edit.as_ref().and_then(|e| e.notice.clone()).unwrap_or_default();
+    assert!(notice.contains("not enabled"), "{notice}");
+
+    // Sending without a live session maps to the localized offline error without blocking.
+    rt.update(|s, _| {
+        if let Some(editor) = s.config_edit.as_mut() {
+            editor.pending_request_id = None;
+        }
+        assert!(s.config_edit_send());
+    });
+    let start = Instant::now();
+    loop {
+        rt.frame(1.0 / 60.0);
+        let editor = rt.state.config_edit.as_ref().expect("editor");
+        if editor.pending_request_id.is_none() && editor.notice.is_some() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "send never answered");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let notice = rt
+        .state
+        .config_edit
+        .as_ref()
+        .and_then(|e| e.notice.clone())
+        .unwrap_or_default();
+    assert!(notice.contains("offline"), "{notice}");
+    assert!(!notice.contains("secret"));
+}
+
+#[test]
+fn local_exposure_changes_advance_revision_and_publish_engine_state() {
+    let _guard = lock_locale();
+    let (mut state, path) = isolated_state("config-edit-local-revision");
+    assert_eq!(state.store.config_edit_revision(), 0);
+    state.forms.expose_name.text = "ce-local".to_owned();
+    state.forms.expose_addr.text = "127.0.0.1:8080".to_owned();
+    assert!(state.add_expose(), "{:?}", state.notice);
+    assert_eq!(state.store.config_edit_revision(), 1);
+    assert_eq!(state.engine.config_edit_state(), (false, 1));
+    state.toggle_expose(0);
+    assert_eq!(state.store.config_edit_revision(), 2);
+    assert_eq!(state.engine.config_edit_state(), (false, 2));
+    state.remove_expose(0);
+    assert_eq!(state.store.config_edit_revision(), 3);
+    assert_eq!(state.engine.config_edit_state(), (false, 3));
+    let saved = wait_document(&path, |store| store.config_edit_revision() == 3);
+    assert!(saved.expose.is_empty());
+    // Turning the target switch on is a consent change, not an exposure-table change.
+    state.set_allow_same_account_config_edits(true);
+    assert_eq!(state.store.config_edit_revision(), 3);
+    assert_eq!(state.engine.config_edit_state(), (true, 3));
 }

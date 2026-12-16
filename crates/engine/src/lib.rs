@@ -57,7 +57,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -69,6 +69,8 @@ use rune::Waker;
 
 use meshly_core_client as core_client;
 
+mod client;
+use client::ConfigEditBridge;
 pub mod logs;
 mod share;
 
@@ -268,6 +270,24 @@ pub enum Command {
     /// document once more, check that it really offers `node_id`, pin it in `server-cache.json` and
     /// reconnect. Runs on the engine thread — the frame thread never touches the cache.
     TrustServer { url: String, node_id: String },
+    /// Initiator: send one same-account remote exposure-config edit through the live control
+    /// session of `group`. Answered by [`EngineEvent::ConfigEditResult`].
+    ConfigEdit {
+        group: String,
+        target_node_id: String,
+        request_id: String,
+        base_revision: u64,
+        /// Compact JSON edit payload (`{"schemaVersion":1,"ops":[...]}`).
+        payload: String,
+    },
+    /// Validate candidate service tables against the current engine config without touching the
+    /// running services. Answered by [`EngineEvent::ServicesValidated`].
+    ValidateServices { token: u64, services: Services },
+    /// Activate a previously validated candidate token (after the store commit succeeded).
+    /// Answered by [`EngineEvent::PreparedActivated`].
+    ActivatePrepared { token: u64 },
+    /// Discard a validated candidate token without activating it.
+    DiscardPrepared { token: u64 },
 }
 
 /// Events the engine pushes to the UI. Batched per frame.
@@ -322,6 +342,22 @@ pub enum EngineEvent {
     Trusted { url: String, node_id: String },
     /// The answer to [`Command::TrustServer`] when the pin was **not** moved; the string is why.
     TrustRefused(String),
+    /// A same-account peer asked this target to edit its exposure config. The app validates the
+    /// local opt-in switch, revision and payload and answers through
+    /// [`Engine::respond_config_edit`].
+    ConfigEditRequest(ConfigEditRequest),
+    /// The answer to [`Command::ConfigEdit`].
+    ConfigEditResult(ConfigEditResult),
+    /// The answer to [`Command::ValidateServices`].
+    ServicesValidated {
+        token: u64,
+        result: Result<(), String>,
+    },
+    /// The answer to [`Command::ActivatePrepared`].
+    PreparedActivated {
+        token: u64,
+        result: Result<(), String>,
+    },
     /// The worker finished the job numbered `job`. Tooling only ([`Engine::wait_settled`]): the UI
     /// has no use for it, and `poll` reports it as no visual change.
     Done {
@@ -342,6 +378,249 @@ pub enum LogLevel {
     Info,
     Warn,
     Error,
+}
+
+// --- Config edit (G4) -------------------------------------------------------------------------
+
+/// Contract error kinds for config-edit, in this crate's own vocabulary. The app never sees a
+/// `meshly-core` type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConfigEditErrorKind {
+    NotAuthorized,
+    TargetOffline,
+    CapabilityUnsupported,
+    Disabled,
+    StaleRevision,
+    InvalidPayload,
+    InvalidConfig,
+    TooLarge,
+    PersistFailed,
+    RateLimited,
+    InternalError,
+}
+
+impl ConfigEditErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotAuthorized => "not_authorized",
+            Self::TargetOffline => "target_offline",
+            Self::CapabilityUnsupported => "capability_unsupported",
+            Self::Disabled => "disabled",
+            Self::StaleRevision => "stale_revision",
+            Self::InvalidPayload => "invalid_payload",
+            Self::InvalidConfig => "invalid_config",
+            Self::TooLarge => "too_large",
+            Self::PersistFailed => "persist_failed",
+            Self::RateLimited => "rate_limited",
+            Self::InternalError => "internal_error",
+        }
+    }
+
+    fn from_core(kind: core_client::ConfigEditErrorKind) -> Self {
+        use core_client::ConfigEditErrorKind as K;
+        match kind {
+            K::NotAuthorized => Self::NotAuthorized,
+            K::TargetOffline => Self::TargetOffline,
+            K::CapabilityUnsupported => Self::CapabilityUnsupported,
+            K::Disabled => Self::Disabled,
+            K::StaleRevision => Self::StaleRevision,
+            K::InvalidPayload => Self::InvalidPayload,
+            K::InvalidConfig => Self::InvalidConfig,
+            K::TooLarge => Self::TooLarge,
+            K::PersistFailed => Self::PersistFailed,
+            K::RateLimited => Self::RateLimited,
+            K::InternalError => Self::InternalError,
+        }
+    }
+
+    fn to_core(self) -> core_client::ConfigEditErrorKind {
+        use core_client::ConfigEditErrorKind as K;
+        match self {
+            Self::NotAuthorized => K::NotAuthorized,
+            Self::TargetOffline => K::TargetOffline,
+            Self::CapabilityUnsupported => K::CapabilityUnsupported,
+            Self::Disabled => K::Disabled,
+            Self::StaleRevision => K::StaleRevision,
+            Self::InvalidPayload => K::InvalidPayload,
+            Self::InvalidConfig => K::InvalidConfig,
+            Self::TooLarge => K::TooLarge,
+            Self::PersistFailed => K::PersistFailed,
+            Self::RateLimited => K::RateLimited,
+            Self::InternalError => K::InternalError,
+        }
+    }
+}
+
+/// One config-edit error, sanitized and bounded. Never carries secrets, uuids or the payload.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfigEditError {
+    pub kind: ConfigEditErrorKind,
+    pub message: Option<String>,
+    pub current_revision: Option<u64>,
+}
+
+impl fmt::Debug for ConfigEditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigEditError")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .field("current_revision", &self.current_revision)
+            .finish()
+    }
+}
+
+impl ConfigEditError {
+    pub fn new(kind: ConfigEditErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: Some(message.into().chars().take(256).collect()),
+            current_revision: None,
+        }
+    }
+
+    pub fn stale(current_revision: u64) -> Self {
+        Self {
+            kind: ConfigEditErrorKind::StaleRevision,
+            message: Some("exposure configuration revision is stale".to_owned()),
+            current_revision: Some(current_revision),
+        }
+    }
+
+    fn from_core(error: core_client::ConfigEditError) -> Self {
+        Self {
+            kind: ConfigEditErrorKind::from_core(error.kind),
+            message: error.message,
+            current_revision: error.current_revision,
+        }
+    }
+}
+
+/// Response a target app hands back to the core client for one forwarded request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigEditResponse {
+    pub ok: bool,
+    pub new_revision: Option<u64>,
+    pub error: Option<ConfigEditError>,
+}
+
+impl ConfigEditResponse {
+    pub fn ok(new_revision: u64) -> Self {
+        Self {
+            ok: true,
+            new_revision: Some(new_revision),
+            error: None,
+        }
+    }
+
+    pub fn failed(error: ConfigEditError) -> Self {
+        Self {
+            ok: false,
+            new_revision: None,
+            error: Some(error),
+        }
+    }
+
+    fn into_core(
+        self,
+        request_id: String,
+        base_revision: u64,
+    ) -> core_client::ConfigEditResponse {
+        if self.ok {
+            if self.error.is_none()
+                && self.new_revision == base_revision.checked_add(1)
+            {
+                return core_client::ConfigEditResponse {
+                    request_id,
+                    ok: true,
+                    new_revision: self.new_revision,
+                    error: None,
+                };
+            }
+        } else if self.new_revision.is_none()
+            && let Some(error) = self.error.as_ref()
+        {
+            let valid_revision = if error.kind == ConfigEditErrorKind::StaleRevision {
+                error.current_revision.is_some()
+            } else {
+                error.current_revision.is_none()
+            };
+            if valid_revision {
+                return core_client::ConfigEditResponse {
+                    request_id,
+                    ok: false,
+                    new_revision: None,
+                    error: Some(core_client::ConfigEditError {
+                        kind: error.kind.to_core(),
+                        message: error.message.clone(),
+                        current_revision: error.current_revision,
+                    }),
+                };
+            }
+        }
+        core_client::ConfigEditResponse {
+            request_id,
+            ok: false,
+            new_revision: None,
+            error: Some(core_client::ConfigEditError::new(
+                core_client::ConfigEditErrorKind::InternalError,
+                "config-edit handler returned an invalid response",
+            )),
+        }
+    }
+}
+
+/// One forwarded remote-edit request, owned by this crate. The payload is compact JSON text;
+/// `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfigEditRequest {
+    pub request_id: String,
+    pub actor_node_id: String,
+    pub base_revision: u64,
+    pub payload: String,
+}
+
+impl fmt::Debug for ConfigEditRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigEditRequest")
+            .field("request_id", &self.request_id)
+            .field("actor_node_id", &self.actor_node_id)
+            .field("base_revision", &self.base_revision)
+            .field("payload", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The initiator-side answer to [`Command::ConfigEdit`], owned by this crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigEditResult {
+    pub request_id: String,
+    pub ok: bool,
+    pub new_revision: Option<u64>,
+    pub error: Option<ConfigEditError>,
+}
+
+impl ConfigEditResult {
+    fn from_core(result: core_client::ConfigEditResult) -> Self {
+        Self {
+            request_id: result.request_id,
+            ok: result.ok,
+            new_revision: result.new_revision,
+            error: result.error.map(ConfigEditError::from_core),
+        }
+    }
+
+    fn local_error(
+        request_id: impl Into<String>,
+        kind: ConfigEditErrorKind,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            ok: false,
+            new_revision: None,
+            error: Some(ConfigEditError::new(kind, message)),
+        }
+    }
 }
 
 // --- Invites ----------------------------------------------------------------------------------
@@ -651,6 +930,11 @@ pub struct DiscoveredPeer {
     pub node_id: String,
     pub label: Option<String>,
     pub services: Vec<DiscoveredService>,
+    /// Same-account target advertised config-edit and reported editable. Only such a peer may
+    /// show the remote exposure-config edit affordance.
+    pub config_editable: bool,
+    /// The target's last reported exposure revision (advisory; present only when editable).
+    pub config_revision: Option<u64>,
 }
 
 /// Per-group connection + discovery status. The app never sees a meshly-core type.
@@ -1133,6 +1417,27 @@ pub struct Engine {
     done_job: u64,
     /// Test seam: every [`BuiltTables`] the engine thread built, in order.
     spy: Option<SpySink>,
+    /// Whether the config-edit target handler is installed (advertised as `"config-edit"`).
+    config_edit_installed: bool,
+    /// This target's local opt-in + exposure revision advertised to the control plane.
+    config_edit_editable: bool,
+    config_edit_revision: u64,
+    /// Upper bound on waiting for the app to answer one forwarded request.
+    config_edit_timeout: Duration,
+    /// Forwarded target requests waiting for the app.
+    config_edit_requests: VecDeque<ConfigEditRequest>,
+    /// Outbound edit answers waiting for the app.
+    config_edit_results: Vec<ConfigEditResult>,
+    /// Answers the app gave through [`Engine::respond_config_edit`] (inspection/test seam).
+    config_edit_responses: Vec<(String, ConfigEditResponse)>,
+    /// `ValidateServices` answers waiting for the app.
+    services_validated: Vec<(u64, Result<(), String>)>,
+    /// `ActivatePrepared` answers waiting for the app.
+    prepared_activated: Vec<(u64, Result<(), String>)>,
+    /// Candidate configs validated by the app, keyed by token.
+    prepared_configs: BTreeMap<u64, EngineConfig>,
+    /// Candidate configs whose activation job is in flight (applied on success).
+    activating_configs: BTreeMap<u64, EngineConfig>,
     link: Option<Link>,
 }
 
@@ -1143,6 +1448,8 @@ struct Link {
     waker: Arc<Mutex<Option<Waker>>>,
     /// The test seam's sink, shared with the worker thread.
     spy: SpySlot,
+    /// Config-edit state/responder bridge, shared with the control loop.
+    config_edit: Arc<ConfigEditBridge>,
 }
 
 impl Link {
@@ -1187,6 +1494,29 @@ enum Job {
         node_id: String,
         config: EngineConfig,
     },
+    ConfigEdit {
+        job: u64,
+        target_node_id: String,
+        request_id: String,
+        base_revision: u64,
+        payload: String,
+    },
+    ValidateServices {
+        job: u64,
+        token: u64,
+        config: EngineConfig,
+    },
+    ActivatePrepared {
+        job: u64,
+        token: u64,
+    },
+    DiscardPrepared {
+        job: u64,
+        token: u64,
+    },
+    RefreshPeers {
+        job: u64,
+    },
 }
 
 impl Job {
@@ -1199,7 +1529,12 @@ impl Job {
             | Job::Stop { job }
             | Job::ClearConfigError { job }
             | Job::Pair { job, .. }
-            | Job::TrustServer { job, .. } => job,
+            | Job::TrustServer { job, .. }
+            | Job::ConfigEdit { job, .. }
+            | Job::ValidateServices { job, .. }
+            | Job::ActivatePrepared { job, .. }
+            | Job::DiscardPrepared { job, .. }
+            | Job::RefreshPeers { job, .. } => job,
         }
     }
 }
@@ -1236,6 +1571,17 @@ impl Engine {
             next_job: 0,
             done_job: 0,
             spy: None,
+            config_edit_installed: false,
+            config_edit_editable: false,
+            config_edit_revision: 0,
+            config_edit_timeout: Duration::from_secs(12),
+            config_edit_requests: VecDeque::new(),
+            config_edit_results: Vec::new(),
+            config_edit_responses: Vec::new(),
+            services_validated: Vec::new(),
+            prepared_activated: Vec::new(),
+            prepared_configs: BTreeMap::new(),
+            activating_configs: BTreeMap::new(),
             link: None,
         }
     }
@@ -1249,6 +1595,152 @@ impl Engine {
         {
             *slot = Some(sink);
         }
+    }
+
+    /// Installs the config-edit target handler (advertises the core capability and accepts
+    /// same-account forwarded requests). Without this, no capability is advertised and no
+    /// request is accepted — the pre-G4 behaviour.
+    pub fn install_config_edit_handler(&mut self) {
+        self.config_edit_installed = true;
+        if let Some(link) = self.link.as_ref() {
+            link.config_edit.set_installed(true);
+        }
+    }
+
+    /// Whether the config-edit target handler is installed.
+    pub fn config_edit_handler_installed(&self) -> bool {
+        self.config_edit_installed
+    }
+
+    /// Publishes this target's local config-edit state (`editable` = opt-in switch; `revision` =
+    /// persisted exposure revision) to the live control session. Call on startup and whenever
+    /// either changes.
+    pub fn set_config_edit_state(&mut self, editable: bool, revision: u64) {
+        self.config_edit_editable = editable;
+        self.config_edit_revision = revision;
+        if let Some(link) = self.link.as_ref() {
+            link.config_edit.set_state(editable, revision);
+        }
+    }
+
+    /// The last target state set through [`Engine::set_config_edit_state`].
+    pub fn config_edit_state(&self) -> (bool, u64) {
+        (self.config_edit_editable, self.config_edit_revision)
+    }
+
+    /// Test/tooling bound on how long the target waits for the app to answer a forwarded request.
+    pub fn set_config_edit_timeout(&mut self, timeout: Duration) {
+        self.config_edit_timeout = timeout;
+        if let Some(link) = self.link.as_ref() {
+            link.config_edit.set_timeout(timeout);
+        }
+    }
+
+    /// Answers one forwarded [`ConfigEditRequest`]. Returns whether a live pending request
+    /// received it (late answers after timeout/drop are ignored and still recorded for tests).
+    pub fn respond_config_edit(&mut self, request_id: &str, response: ConfigEditResponse) -> bool {
+        self.config_edit_responses
+            .push((request_id.to_owned(), response.clone()));
+        match self.link.as_ref() {
+            Some(link) => link.config_edit.respond(request_id, response),
+            None => false,
+        }
+    }
+
+    /// Drained forwarded target requests waiting for the app.
+    pub fn take_config_edit_requests(&mut self) -> Vec<ConfigEditRequest> {
+        self.config_edit_requests.drain(..).collect()
+    }
+
+    /// Drained initiator results waiting for the app.
+    pub fn take_config_edit_results(&mut self) -> Vec<ConfigEditResult> {
+        std::mem::take(&mut self.config_edit_results)
+    }
+
+    /// Drained validate-only answers.
+    pub fn take_services_validated(&mut self) -> Vec<(u64, Result<(), String>)> {
+        std::mem::take(&mut self.services_validated)
+    }
+
+    /// Drained activation answers.
+    pub fn take_prepared_activated(&mut self) -> Vec<(u64, Result<(), String>)> {
+        std::mem::take(&mut self.prepared_activated)
+    }
+
+    /// Drained recorded `respond_config_edit` answers (inspection/test seam).
+    pub fn take_config_edit_responses(&mut self) -> Vec<(String, ConfigEditResponse)> {
+        std::mem::take(&mut self.config_edit_responses)
+    }
+
+    /// Sends one outbound same-account config edit through the live session of `group`.
+    pub fn config_edit(
+        &mut self,
+        _group: impl Into<String>,
+        target_node_id: impl Into<String>,
+        request_id: impl Into<String>,
+        base_revision: u64,
+        payload: impl Into<String>,
+    ) -> bool {
+        let job = self.next_job();
+        self.send_job(Job::ConfigEdit {
+            job,
+            target_node_id: target_node_id.into(),
+            request_id: request_id.into(),
+            base_revision,
+            payload: payload.into(),
+        })
+    }
+
+    /// Validates candidate service tables against this engine's current settings without tearing
+    /// down the running services. Answers through [`Engine::take_services_validated`]. `token` is
+    /// chosen by the caller (the store's prepared-edit token) and is echoed on activation.
+    pub fn validate_services(&mut self, token: u64, services: Services) -> bool {
+        let mut config = self.config.clone();
+        config.services = services;
+        self.prepared_configs.insert(token, config.clone());
+        if self.prepared_configs.len() > 16 {
+            let oldest = *self.prepared_configs.keys().next().unwrap_or(&token);
+            self.prepared_configs.remove(&oldest);
+        }
+        let job = self.next_job();
+        if !self.send_job(Job::ValidateServices { job, token, config }) {
+            self.services_validated
+                .push((token, Err(FAILED_THREAD.to_owned())));
+            return false;
+        }
+        true
+    }
+
+    /// Activates a previously validated candidate token. The store commit must already have
+    /// succeeded; on refusal the caller rolls the store back.
+    pub fn activate_prepared(&mut self, token: u64) -> bool {
+        if let Some(config) = self.prepared_configs.remove(&token) {
+            self.activating_configs.insert(token, config);
+            self.config_error = None;
+            self.config_warning = None;
+        }
+        let job = self.next_job();
+        if !self.send_job(Job::ActivatePrepared { job, token }) {
+            self.prepared_activated
+                .push((token, Err(FAILED_THREAD.to_owned())));
+            return false;
+        }
+        self.phase = Phase::Starting;
+        true
+    }
+
+    /// Drops a validated candidate token without applying it.
+    pub fn discard_prepared(&mut self, token: u64) {
+        self.prepared_configs.remove(&token);
+        let job = self.next_job();
+        let _ = self.send_job(Job::DiscardPrepared { job, token });
+    }
+
+    /// Refreshes discovered peers for one group (or every group when `None`) through the live
+    /// control session. The updated status arrives as a normal status snapshot.
+    pub fn refresh_peers(&mut self, _group: Option<String>) -> bool {
+        let job = self.next_job();
+        self.send_job(Job::RefreshPeers { job })
     }
 
     /// The last config rejection, if the last start or apply could not start.
@@ -1488,6 +1980,22 @@ impl Engine {
             Command::PairImage { png } => self.import(ImportInput::Image(png)),
             Command::PairFile { path } => self.import(ImportInput::File(path)),
             Command::TrustServer { url, node_id } => self.trust_server(url, node_id),
+            Command::ConfigEdit {
+                group,
+                target_node_id,
+                request_id,
+                base_revision,
+                payload,
+            } => {
+                self.config_edit(group, target_node_id, request_id, base_revision, payload);
+            }
+            Command::ValidateServices { token, services } => {
+                self.validate_services(token, services);
+            }
+            Command::ActivatePrepared { token } => {
+                self.activate_prepared(token);
+            }
+            Command::DiscardPrepared { token } => self.discard_prepared(token),
         }
     }
 
@@ -1631,6 +2139,37 @@ impl Engine {
                     changed
                 }
             },
+            EngineEvent::ConfigEditRequest(request) => {
+                self.config_edit_requests.push_back(request);
+                true
+            }
+            EngineEvent::ConfigEditResult(result) => {
+                self.config_edit_results.push(result);
+                true
+            }
+            EngineEvent::ServicesValidated { token, result } => {
+                if result.is_err() {
+                    self.prepared_configs.remove(&token);
+                }
+                self.services_validated.push((token, result));
+                true
+            }
+            EngineEvent::PreparedActivated { token, result } => {
+                match &result {
+                    Ok(()) => {
+                        if let Some(config) = self.activating_configs.remove(&token) {
+                            self.config = config;
+                        }
+                    }
+                    Err(_) => {
+                        // A refused activation leaves the previous services configured.
+                        self.prepared_configs.remove(&token);
+                        self.activating_configs.remove(&token);
+                    }
+                }
+                self.prepared_activated.push((token, result));
+                true
+            }
             EngineEvent::Done { job } => {
                 self.done_job = self.done_job.max(job);
                 false
@@ -1667,6 +2206,14 @@ impl Engine {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let waker = Arc::new(Mutex::new(None));
         let spy: SpySlot = Arc::new(Mutex::new(self.spy.clone()));
+        let config_edit = ConfigEditBridge::new(
+            self.config_edit_editable,
+            self.config_edit_revision,
+            self.config_edit_installed,
+            self.config_edit_timeout,
+            Arc::clone(&inbox),
+            Arc::clone(&waker),
+        );
         let mut worker = Worker {
             inbox: Arc::clone(&inbox),
             waker: Arc::clone(&waker),
@@ -1679,6 +2226,9 @@ impl Engine {
             warning: None,
             config: None,
             node_id: None,
+            config_edit: Arc::clone(&config_edit),
+            command_tx: None,
+            prepared: BTreeMap::new(),
         };
         let served = rune::task::serve(ENGINE_THREAD, jobs_rx, move |job: Job| {
             worker.handle(job);
@@ -1690,6 +2240,7 @@ impl Engine {
                 inbox,
                 waker,
                 spy,
+                config_edit,
             });
         }
     }
@@ -1702,6 +2253,11 @@ const FAILED_THREAD: &str = "the engine thread could not be started";
 /// Everything the serve thread owns. Dropped when the UI drops the last [`Engine`] (the job
 /// channel disconnects), which is where a quit without Stop cancels `run` and lets it close its
 /// endpoint instead of being cancelled mid-flight by the runtime.
+struct PreparedActivation {
+    config: EngineConfig,
+    client: Option<CoreConfig>,
+}
+
 struct Worker {
     inbox: Arc<Mutex<Vec<EngineEvent>>>,
     waker: Arc<Mutex<Option<Waker>>>,
@@ -1709,6 +2265,12 @@ struct Worker {
     spy: SpySlot,
     runtime: Option<tokio::runtime::Runtime>,
     running: Option<Running>,
+    /// Target state + forwarded-request responders, shared with the UI handle.
+    config_edit: Arc<ConfigEditBridge>,
+    /// Command channel to the running meshly-core client; `None` when no run is live.
+    command_tx: Option<tokio::sync::mpsc::UnboundedSender<core_client::ClientCommand>>,
+    /// Validated candidate configs waiting for activation, keyed by token.
+    prepared: BTreeMap<u64, PreparedActivation>,
     /// The connection a stopped engine reports: the one the last *started* config named.
     connection: ConnectionStatus,
     /// Whether the last started config had a group credential to register with: an engine with
@@ -1783,6 +2345,55 @@ impl Worker {
                 config,
                 ..
             } => self.trust_server(url, node_id, config),
+            Job::ConfigEdit {
+                target_node_id,
+                request_id,
+                base_revision,
+                payload,
+                ..
+            } => {
+                self.send_config_edit_command(
+                    target_node_id,
+                    request_id,
+                    base_revision,
+                    payload,
+                );
+            }
+            Job::ValidateServices { token, config, .. } => {
+                let result = match self.prepare(&config) {
+                    Ok(client) => {
+                        self.prepared
+                            .insert(token, PreparedActivation { config, client });
+                        if self.prepared.len() > 16 {
+                            let oldest = *self.prepared.keys().next().unwrap_or(&token);
+                            self.prepared.remove(&oldest);
+                        }
+                        Ok(())
+                    }
+                    Err(refusal) => {
+                        let (_, message) = *refusal;
+                        Err(message)
+                    }
+                };
+                self.emit(EngineEvent::ServicesValidated { token, result });
+            }
+            Job::ActivatePrepared { token, .. } => {
+                let result = match self.prepared.remove(&token) {
+                    Some(prepared) => {
+                        self.stop();
+                        self.start(prepared.config, prepared.client);
+                        Ok(())
+                    }
+                    None => Err("no validated configuration for that token".to_owned()),
+                };
+                self.emit(EngineEvent::PreparedActivated { token, result });
+            }
+            Job::DiscardPrepared { token, .. } => {
+                self.prepared.remove(&token);
+            }
+            Job::RefreshPeers { .. } => {
+                let _ = self.send_command(core_client::ClientCommand::RefreshPeers);
+            }
         }
         // The authority on both config facts: the job says what the engine now holds, `None`
         // included, so a refusal or warning from the job before this one cannot be re-applied
@@ -1793,6 +2404,58 @@ impl Worker {
         self.emit(EngineEvent::Done { job: id });
     }
 
+    fn send_command(&mut self, command: core_client::ClientCommand) -> bool {
+        match self.command_tx.as_ref() {
+            Some(tx) => tx.send(command).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Outbound config edit: validate locally, then hand it to meshly-core's command channel.
+    /// Core runs it off the heartbeat/control loop and emits `ClientEvent::ConfigEditResult`,
+    /// which the pump translates into the engine's own result event with the request id intact.
+    fn send_config_edit_command(
+        &mut self,
+        target_node_id: String,
+        request_id: String,
+        base_revision: u64,
+        payload: String,
+    ) {
+        if let Err(error) = meshly_core_common::config_edit::validate_request_id(&request_id) {
+            let message = error.message.unwrap_or_else(|| "invalid request_id".to_owned());
+            self.emit(EngineEvent::ConfigEditResult(ConfigEditResult::local_error(
+                request_id,
+                ConfigEditErrorKind::InvalidPayload,
+                message,
+            )));
+            return;
+        }
+        let payload_value: serde_json::Value = match serde_json::from_str(&payload) {
+            Ok(value) => value,
+            Err(_) => {
+                self.emit(EngineEvent::ConfigEditResult(ConfigEditResult::local_error(
+                    request_id,
+                    ConfigEditErrorKind::InvalidPayload,
+                    "payload is not valid JSON",
+                )));
+                return;
+            }
+        };
+        let command = core_client::ClientCommand::ConfigEdit {
+            target_node_id,
+            request_id: request_id.clone(),
+            base_revision,
+            payload: payload_value,
+        };
+        if !self.send_command(command) {
+            self.emit(EngineEvent::ConfigEditResult(ConfigEditResult::local_error(
+                request_id,
+                ConfigEditErrorKind::TargetOffline,
+                "no live control session",
+            )));
+        }
+    }
+
     /// Brings `config` up. `prepared` is the client config an apply already built and validated
     /// *before* it tore the old run down: `meshly-core` is handed that exact value, so a config
     /// that passed the pre-check cannot fail a second one behind a dead tunnel.
@@ -1800,6 +2463,8 @@ impl Worker {
         if self.running.is_some() {
             return;
         }
+        self.command_tx = None;
+        self.config_edit.cancel_pending();
         // This job decides afresh what is refused and what is staged; the previous job's answer
         // is not this run's.
         self.error = None;
@@ -1948,8 +2613,17 @@ impl Worker {
             }
             _ => core_client::auth::AuthCredential::None,
         };
+        let (command_tx, commands) = tokio::sync::mpsc::unbounded_channel();
+        self.command_tx = Some(command_tx);
+        let config_edit = self
+            .config_edit
+            .installed()
+            .then(|| client::build_endpoint(Arc::clone(&self.config_edit)));
         let driven = handle.spawn(async move {
-            let outcome = core_client::run_with_auth(client, auth, token, events).await;
+            let outcome = client::run(
+                client, auth, config_edit, commands, token, events,
+            )
+            .await;
             // `anyhow::Error` down to a `String` here: the UI shows the engine's message, and no
             // other part of this crate names an error type. The one exception is the TOFU verdict,
             // which is a *decision* the user has to make rather than a sentence to read: it is
@@ -2146,6 +2820,8 @@ impl Worker {
     fn stop(&mut self) {
         // A stopped engine stages nothing, whatever the run before it staged.
         self.warning = None;
+        self.command_tx = None;
+        self.config_edit.cancel_pending();
         let mut ending = EngineEvent::Phase(Phase::Stopped);
         match self.running.take() {
             None | Some(Running::IdentityOnly) => {}
@@ -2669,6 +3345,9 @@ fn translate(event: core_client::ClientEvent) -> Option<EngineEvent> {
         core_client::ClientEvent::Status(status) => {
             Some(EngineEvent::Status(Box::new(translate_status(status))))
         }
+        core_client::ClientEvent::ConfigEditResult(result) => {
+            Some(EngineEvent::ConfigEditResult(ConfigEditResult::from_core(result)))
+        }
     }
 }
 
@@ -2734,6 +3413,8 @@ fn translate_status(status: core_client::RuntimeSnapshot) -> EngineStatus {
                         .map(|peer| DiscoveredPeer {
                             node_id: peer.node_id,
                             label: (!peer.label.is_empty()).then_some(peer.label),
+                            config_editable: peer.config_editable,
+                            config_revision: peer.config_revision,
                             services: peer
                                 .services
                                 .into_iter()
@@ -3575,6 +4256,8 @@ mod tests {
                         kind: "tcp".to_owned(),
                         requires_service_secret: true,
                     }],
+                    config_editable: false,
+                    config_revision: None,
                 }],
             },
         );
@@ -4797,6 +5480,325 @@ mod tests {
         };
         let debug = format!("{row:?}");
         assert!(!debug.contains(uuid), "{debug}");
+    }
+
+
+    // --- Config edit (G4) --------------------------------------------------------------------
+
+    fn wait_config_edit_results(engine: &mut Engine) -> Vec<ConfigEditResult> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            engine.poll();
+            let results = engine.take_config_edit_results();
+            if !results.is_empty() {
+                return results;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for config-edit result");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn config_edit_target_handler_is_opt_in_and_state_is_tracked() {
+        let mut engine = Engine::new();
+        assert!(!engine.config_edit_handler_installed());
+        assert_eq!(engine.config_edit_state(), (false, 0));
+        engine.set_config_edit_state(true, 7);
+        assert_eq!(engine.config_edit_state(), (true, 7));
+        engine.install_config_edit_handler();
+        assert!(engine.config_edit_handler_installed());
+    }
+
+    #[test]
+    fn config_edit_bridge_forwards_request_and_sends_the_app_response() {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let waker = Arc::new(Mutex::new(None));
+        let bridge = ConfigEditBridge::new(
+            true,
+            7,
+            true,
+            Duration::from_secs(1),
+            Arc::clone(&inbox),
+            Arc::clone(&waker),
+        );
+        let request = core_client::ConfigEditRequest {
+            from_node_id: "a".repeat(64),
+            request_id: "req-1".to_owned(),
+            base_revision: 7,
+            payload: serde_json::json!({
+                "schemaVersion": 1,
+                "ops": [{"op": "delete", "table": "ssh", "name": "old"}]
+            }),
+        };
+        let handler_bridge = Arc::clone(&bridge);
+        let dispatched = std::thread::spawn(move || {
+            crate::client::handle_request(&handler_bridge, request)
+        });
+        let event = loop {
+            if let Some(event) = inbox.lock().expect("inbox").pop() {
+                break event;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let EngineEvent::ConfigEditRequest(forwarded) = event else {
+            panic!("expected ConfigEditRequest, got {event:?}");
+        };
+        assert_eq!(forwarded.request_id, "req-1");
+        assert_eq!(forwarded.actor_node_id, "a".repeat(64));
+        assert_eq!(forwarded.base_revision, 7);
+        assert!(forwarded.payload.contains("old"));
+        assert!(!format!("{forwarded:?}").contains("old"));
+        assert!(bridge.respond("req-1", ConfigEditResponse::ok(8)));
+        let response = dispatched.join().expect("handler thread");
+        assert!(response.ok);
+        assert_eq!(response.new_revision, Some(8));
+        assert_eq!(response.request_id, "req-1");
+    }
+
+    #[test]
+    fn config_edit_bridge_absence_timeout_and_drop_are_safe_errors() {
+        let inbox = Arc::new(Mutex::new(Vec::new()));
+        let waker = Arc::new(Mutex::new(None));
+        let request = |id: &str| core_client::ConfigEditRequest {
+            from_node_id: "a".repeat(64),
+            request_id: id.to_owned(),
+            base_revision: 0,
+            payload: serde_json::json!({
+                "schemaVersion": 1,
+                "ops": [{"op": "delete", "table": "ssh", "name": "a"}]
+            }),
+        };
+        // No handler installed: capability_unsupported, no event emitted.
+        let absent = ConfigEditBridge::new(
+            false,
+            0,
+            false,
+            Duration::from_millis(50),
+            Arc::clone(&inbox),
+            Arc::clone(&waker),
+        );
+        let response = crate::client::handle_request(&absent, request("req-absent"));
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.expect("error").kind,
+            core_client::ConfigEditErrorKind::CapabilityUnsupported
+        );
+        assert!(inbox.lock().expect("inbox").is_empty());
+
+        // Timeout: no app answer becomes internal_error and drops the pending entry.
+        let slow = ConfigEditBridge::new(
+            true,
+            0,
+            true,
+            Duration::from_millis(20),
+            Arc::clone(&inbox),
+            Arc::clone(&waker),
+        );
+        let response = crate::client::handle_request(&slow, request("req-slow"));
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.expect("error").kind,
+            core_client::ConfigEditErrorKind::InternalError
+        );
+        assert!(!slow.respond("req-slow", ConfigEditResponse::ok(1)));
+        inbox.lock().expect("inbox").clear();
+
+        // Dropped responder channel: internal_error, never a panic.
+        let dropped = ConfigEditBridge::new(
+            true,
+            0,
+            true,
+            Duration::from_secs(1),
+            Arc::clone(&inbox),
+            Arc::clone(&waker),
+        );
+        let handler_bridge = Arc::clone(&dropped);
+        let handle = std::thread::spawn(move || {
+            crate::client::handle_request(&handler_bridge, request("req-drop"))
+        });
+        loop {
+            if inbox.lock().expect("inbox").pop().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        dropped.cancel_pending();
+        let response = handle.join().expect("handler thread");
+        assert!(!response.ok);
+        assert_eq!(
+            response.error.expect("error").kind,
+            core_client::ConfigEditErrorKind::InternalError
+        );
+    }
+
+    #[test]
+    fn validate_only_does_not_interrupt_running_services_and_activate_applies() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = Engine::new();
+        engine.spy(Arc::clone(&sink));
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("config-edit-validate")),
+            group_token: Some("group".to_owned()),
+            offline: true,
+            services: Services::default(),
+            ..EngineConfig::default()
+        });
+        engine.start();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        let before = sink.lock().expect("spy").len();
+
+        let candidate = Services {
+            statics: Vec::new(),
+            ..tables()
+        };
+        assert!(engine.validate_services(41, candidate));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            engine.poll();
+            if let Some((_, result)) = engine
+                .take_services_validated()
+                .into_iter()
+                .find(|(token, _)| *token == 41)
+            {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "validation never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            sink.lock().expect("spy").len(),
+            before,
+            "validate-only must not tear down or rebuild the run"
+        );
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        assert!(engine.is_running());
+
+        // An invalid candidate is refused without touching the running state.
+        let mut bad = Services {
+            statics: Vec::new(),
+            ..tables()
+        };
+        bad.expose[0].local_addr = "not-an-address".to_owned();
+        assert!(engine.validate_services(42, bad));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            engine.poll();
+            if let Some((_, result)) = engine
+                .take_services_validated()
+                .into_iter()
+                .find(|(token, _)| *token == 42)
+            {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "validation never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(result.is_err());
+
+        // Activating the valid token applies the new tables and keeps the engine running.
+        assert!(engine.activate_prepared(41));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let result = loop {
+            engine.poll();
+            if let Some((_, result)) = engine
+                .take_prepared_activated()
+                .into_iter()
+                .find(|(token, _)| *token == 41)
+            {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "activation never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(result.is_ok(), "{result:?}");
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+        assert!(matches!(engine.phase(), Phase::Running { .. }));
+        let recorded = sink.lock().expect("spy");
+        assert!(recorded.len() > before, "activation started a new run");
+        assert_eq!(recorded.last().expect("run").expose, ["tcp"]);
+        drop(recorded);
+        engine.stop();
+        assert!(engine.wait_settled(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn outbound_config_edit_maps_local_validation_and_core_results() {
+        let mut engine = Engine::new();
+        engine.configure(EngineConfig {
+            identity_path: Some(temp_identity("config-edit-outbound")),
+            offline: true,
+            ..EngineConfig::default()
+        });
+        // Invalid request id and malformed payload are local invalid_payload results.
+        assert!(engine.config_edit("group", "b".repeat(64), "bad id!", 0, "{}"));
+        let results = wait_config_edit_results(&mut engine);
+        assert_eq!(results[0].error.as_ref().expect("error").kind, ConfigEditErrorKind::InvalidPayload);
+        assert!(engine.config_edit("group", "b".repeat(64), "req-1", 0, "not json"));
+        let results = wait_config_edit_results(&mut engine);
+        assert_eq!(results[0].error.as_ref().expect("error").kind, ConfigEditErrorKind::InvalidPayload);
+
+        // Without a live group control handle, a well-formed request is target_offline.
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "ops": [{"op": "delete", "table": "ssh", "name": "old"}]
+        })
+        .to_string();
+        assert!(engine.config_edit("group", "b".repeat(64), "req-2", 0, payload));
+        let results = wait_config_edit_results(&mut engine);
+        assert_eq!(results[0].request_id, "req-2");
+        assert_eq!(results[0].error.as_ref().expect("error").kind, ConfigEditErrorKind::TargetOffline);
+
+        // Successful and stale core results map without leaking core types.
+        let ok = ConfigEditResult::from_core(core_client::ConfigEditResult {
+            request_id: "req-ok".to_owned(),
+            ok: true,
+            new_revision: Some(8),
+            error: None,
+        });
+        assert!(ok.ok);
+        assert_eq!(ok.new_revision, Some(8));
+        let stale = ConfigEditResult::from_core(core_client::ConfigEditResult {
+            request_id: "req-stale".to_owned(),
+            ok: false,
+            new_revision: None,
+            error: Some(core_client::ConfigEditError::stale_revision(8)),
+        });
+        let error = stale.error.expect("error");
+        assert_eq!(error.kind, ConfigEditErrorKind::StaleRevision);
+        assert_eq!(error.current_revision, Some(8));
+    }
+
+    #[test]
+    fn discovered_peer_translates_config_edit_advertisement() {
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            "account".to_owned(),
+            core_client::GroupStatus {
+                name: "account".to_owned(),
+                kind: "derived".to_owned(),
+                scope_key_prefix: "u1:01234567".to_owned(),
+                control: core_client::ControlStatus {
+                    state: core_client::ControlState::Registered,
+                    ..core_client::ControlStatus::default()
+                },
+                peers: vec![core_client::PeerStatus {
+                    node_id: "ab".repeat(32),
+                    label: "laptop".to_owned(),
+                    services: Vec::new(),
+                    config_editable: true,
+                    config_revision: Some(12),
+                }],
+            },
+        );
+        let status = translate_status(core_client::RuntimeSnapshot {
+            groups,
+            ..core_client::RuntimeSnapshot::default()
+        });
+        let peer = &status.groups["account"].peers[0];
+        assert!(peer.config_editable);
+        assert_eq!(peer.config_revision, Some(12));
     }
 
 }

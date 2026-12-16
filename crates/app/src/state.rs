@@ -41,18 +41,21 @@ use rune_kit::shell::PaneState;
 
 use meshly_engine::logs::{LogRecord, LogSource};
 use meshly_engine::{
-    Command, ConnectionStatus, ConsumeRow, ConsumerPhase, ControlPhase, Engine, EngineConfig,
-    ExposeRow, GroupCredential, ImportOutcome, ImportedInvite, JoinedGroup, LogLevel, Phase,
-    ServerTarget, ServiceInviteRow, ServiceShareBundle, ServiceShareRequest, Services,
-    ShareGroupCredential, SshForwardRow, SshRow, StaticRow,
+    Command, ConfigEditError, ConfigEditErrorKind, ConfigEditResponse, ConfigEditResult,
+    ConnectionStatus, ConsumeRow, ConsumerPhase, ControlPhase, DiscoveredPeer, Engine,
+    EngineConfig, ExposeRow, GroupCredential, GroupStatus, ImportOutcome, ImportedInvite,
+    JoinedGroup, LogLevel, Phase, ServerTarget, ServiceInviteRow, ServiceShareBundle,
+    ServiceShareRequest, Services, ShareGroupCredential, SshForwardRow, SshRow, StaticRow,
 };
 use meshly_net::{
     ApiError, Client, Device, Endpoint, EndpointError, ReportedGroup, ServiceRow, Session,
     SignInPhase,
 };
 use meshly_store::{
-    ConnectionMode, ConnectionSettings, DirectConnection, ExposeService, GroupSecretKind,
-    MemorySecrets, SecretScope, SecretStore, SelfHostedSettings, ServiceKind, SshServer,
+    ConfigEditError as StoreConfigEditError, ConfigEditErrorKind as StoreConfigEditKind,
+    ConnectionMode,
+    ConnectionSettings, DirectConnection, ExposeService, GroupSecretKind, MemorySecrets,
+    PreparedConfigEdit, SecretScope, SecretStore, SelfHostedSettings, ServiceKind, SshServer,
     StaticFolder, Store, StoreEvent, StoreIo, StoredGroup, Theme, generate_secret, is_valid_addr,
     is_valid_group_name, is_valid_service_name, normalize_node_id, secret_reference, service_key,
 };
@@ -506,6 +509,98 @@ pub fn cloud_row(row: &ServiceRow) -> CloudRow {
 }
 
 /// Everything the app knows. Cheap to construct (`State::new`), never sent anywhere.
+/// One draft op in the remote-edit initiator editor. Only contract-allowlisted editable fields
+/// are ever placed in `payload`.
+#[derive(Clone, PartialEq)]
+pub struct ConfigEditDraftOp {
+    pub table: String,
+    pub kind: String,
+    pub name: String,
+    payload: serde_json::Value,
+}
+
+impl std::fmt::Debug for ConfigEditDraftOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigEditDraftOp")
+            .field("table", &self.table)
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// Initiator-side editor for one editable discovered peer's three exposure tables.
+pub struct ConfigEditEditor {
+    pub group: String,
+    pub target_node_id: String,
+    pub label: String,
+    pub base_revision: u64,
+    /// 0 = expose, 1 = static, 2 = ssh.
+    pub table: usize,
+    pub name: TextEdit,
+    pub local_addr: TextEdit,
+    pub root_dir: TextEdit,
+    pub enabled: bool,
+    pub allow_directory_listing: bool,
+    pub user: TextEdit,
+    pub keepalive: TextEdit,
+    pub ops: Vec<ConfigEditDraftOp>,
+    pub pending_request_id: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl ConfigEditEditor {
+    fn new(group: String, target_node_id: String, label: String, base_revision: u64) -> Self {
+        Self {
+            group,
+            target_node_id,
+            label,
+            base_revision,
+            table: 0,
+            name: TextEdit::new(String::new()),
+            local_addr: TextEdit::new(String::new()),
+            root_dir: TextEdit::new(String::new()),
+            enabled: true,
+            allow_directory_listing: false,
+            user: TextEdit::new(String::new()),
+            keepalive: TextEdit::new(String::new()),
+            ops: Vec::new(),
+            pending_request_id: None,
+            notice: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteEditStage {
+    Preparing,
+    Validating,
+    Committing,
+    Activating,
+    RollingBack,
+}
+
+struct PendingRemoteEdit {
+    token: u64,
+    request_id: String,
+    stage: RemoteEditStage,
+    base_store: Store,
+    base_revision: u64,
+    new_revision: Option<u64>,
+    new_secrets: Vec<(String, String)>,
+    deleted_secrets: Vec<String>,
+    committed_store: Option<Store>,
+}
+
+impl PendingRemoteEdit {
+    fn respond_failure(&self, engine: &mut Engine, error: ConfigEditError) {
+        engine.respond_config_edit(
+            &self.request_id,
+            ConfigEditResponse::failed(error),
+        );
+    }
+}
+
 pub struct State {
     pub tab: Tab,
     /// Index into `i18n::I18N.locales()`; `state.locale` is the *resolved* choice, not the stored
@@ -557,6 +652,13 @@ pub struct State {
     /// Whether a rename or delete is on the wire, so its answer (either event, or the failure) is
     /// what the section's line will be about.
     pub device_pending: bool,
+    /// Target-side: the one remote edit currently being validated/committed/applied, if any.
+    pending_remote_edit: Option<PendingRemoteEdit>,
+    /// Initiator-side editor for a chosen editable same-account peer.
+    pub config_edit: Option<ConfigEditEditor>,
+    /// Monotonic token/request-id counters for config edits.
+    config_edit_token: u64,
+    config_edit_seq: u64,
     /// Whether the keychain's stored session cookie has been handed to the net client. It is
     /// handed over once per launch: a later read (after the cloud rows appear) must not restart a
     /// session that is already running.
@@ -759,7 +861,7 @@ impl State {
             net.set_enabled(false);
             updater.set_enabled(false);
         }
-        State {
+        let mut state = State {
             tab: Tab::Overview,
             locale,
             // Wide enough for "Preferences" plus its icon, and never narrower than the word.
@@ -784,6 +886,10 @@ impl State {
             device_delete_confirm: None,
             device_notice: None,
             device_pending: false,
+            pending_remote_edit: None,
+            config_edit: None,
+            config_edit_token: 1,
+            config_edit_seq: 1,
             session_restored: false,
             entitlement_key: None,
             entitlement_in_flight: false,
@@ -810,7 +916,13 @@ impl State {
             diagnostics_allowed,
             group_reports_allowed: unattended_network_allowed(),
             telemetry_timing: TelemetryTiming::default(),
-        }
+        };
+        state.engine.install_config_edit_handler();
+        state.engine.set_config_edit_state(
+            state.store.allow_same_account_edits(),
+            state.store.config_edit_revision(),
+        );
+        state
     }
 
     /// A state whose document and secrets live in memory: no keychain, no prompt, and the file it
@@ -969,6 +1081,686 @@ impl State {
         if let Err(error) = meshly_net::open_browser(url) {
             tracing::warn!("could not open the release page: {error}");
         }
+    }
+
+    // --- Remote exposure-config editing (G4) --------------------------------------------------
+
+    /// Whether same-account devices may edit this target's three exposure tables (default off).
+    pub fn allow_same_account_config_edits(&self) -> bool {
+        self.store.allow_same_account_edits()
+    }
+
+    /// Turns the target opt-in switch on/off, persists it and immediately publishes the new
+    /// `ConfigEditState` (editable=false stops advertisement without waiting for a reconnect).
+    pub fn set_allow_same_account_config_edits(&mut self, on: bool) {
+        if self.store.allow_same_account_edits() == on {
+            return;
+        }
+        self.store.set_allow_same_account_edits(on);
+        self.engine.set_config_edit_state(on, self.store.config_edit_revision());
+        self.persist();
+    }
+
+    /// Advances the exposure revision for an accepted local table change and pushes the new state.
+    fn advance_exposure_revision(&mut self) -> bool {
+        match self.store.advance_config_revision() {
+            Ok(_) => {
+                self.engine.set_config_edit_state(
+                    self.store.allow_same_account_edits(),
+                    self.store.config_edit_revision(),
+                );
+                true
+            }
+            Err(error) => {
+                self.set_notice(error.message);
+                false
+            }
+        }
+    }
+
+    /// Whether a discovered peer may show the remote exposure-config edit affordance: the target
+    /// advertised editable AND this core session is authenticated (the server only marks
+    /// same-account account-group peers editable; manual and anonymous sessions are never
+    /// authenticated and never show the affordance).
+    pub fn config_edit_peer_editable(&self, _group: &GroupStatus, peer: &DiscoveredPeer) -> bool {
+        peer.config_editable && self.engine.status().auth.signed_in
+    }
+
+    /// Opens the initiator editor for one editable discovered peer using its advertised revision.
+    pub fn config_edit_open(
+        &mut self,
+        group: &str,
+        target_node_id: &str,
+        label: &str,
+        base_revision: u64,
+    ) {
+        self.config_edit = Some(ConfigEditEditor::new(
+            group.to_owned(),
+            target_node_id.to_owned(),
+            label.to_owned(),
+            base_revision,
+        ));
+    }
+
+    /// Closes the initiator editor (pending outbound edits are left to answer and ignored).
+    pub fn config_edit_close(&mut self) {
+        self.config_edit = None;
+    }
+
+    /// Adds an `expose` upsert op to the editor draft, carrying only allowed fields.
+    pub fn config_edit_add_expose(&mut self, name: &str, local_addr: &str, enabled: bool) -> bool {
+        let Some(editor) = self.config_edit.as_mut() else {
+            return false;
+        };
+        editor.ops.push(ConfigEditDraftOp {
+            table: "expose".to_owned(),
+            kind: "upsert".to_owned(),
+            name: name.to_owned(),
+            payload: serde_json::json!({
+                "op": "upsert",
+                "table": "expose",
+                "row": {
+                    "name": name,
+                    "local_addr": local_addr,
+                    "enabled": enabled,
+                }
+            }),
+        });
+        true
+    }
+
+    /// Adds a `static` upsert op to the editor draft, carrying only allowed fields.
+    pub fn config_edit_add_static(
+        &mut self,
+        name: &str,
+        root_dir: &str,
+        allow_directory_listing: bool,
+    ) -> bool {
+        let Some(editor) = self.config_edit.as_mut() else {
+            return false;
+        };
+        editor.ops.push(ConfigEditDraftOp {
+            table: "static".to_owned(),
+            kind: "upsert".to_owned(),
+            name: name.to_owned(),
+            payload: serde_json::json!({
+                "op": "upsert",
+                "table": "static",
+                "row": {
+                    "name": name,
+                    "root_dir": root_dir,
+                    "allow_directory_listing": allow_directory_listing,
+                }
+            }),
+        });
+        true
+    }
+
+    /// Adds an `ssh` upsert op to the editor draft, carrying only allowed fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn config_edit_add_ssh(
+        &mut self,
+        name: &str,
+        local_addr: &str,
+        enabled: bool,
+        user: Option<&str>,
+        keepalive_secs: Option<u64>,
+    ) -> bool {
+        let Some(editor) = self.config_edit.as_mut() else {
+            return false;
+        };
+        let mut row = serde_json::Map::new();
+        row.insert("name".into(), serde_json::Value::String(name.to_owned()));
+        row.insert(
+            "local_addr".into(),
+            serde_json::Value::String(local_addr.to_owned()),
+        );
+        row.insert("enabled".into(), serde_json::Value::Bool(enabled));
+        if let Some(user) = user {
+            row.insert("user".into(), serde_json::Value::String(user.to_owned()));
+        }
+        if let Some(secs) = keepalive_secs {
+            row.insert("keepalive_secs".into(), serde_json::Value::from(secs));
+        }
+        editor.ops.push(ConfigEditDraftOp {
+            table: "ssh".to_owned(),
+            kind: "upsert".to_owned(),
+            name: name.to_owned(),
+            payload: serde_json::json!({
+                "op": "upsert",
+                "table": "ssh",
+                "row": serde_json::Value::Object(row),
+            }),
+        });
+        true
+    }
+
+    /// Adds a `delete` op to the editor draft.
+    pub fn config_edit_delete(&mut self, table: &str, name: &str) -> bool {
+        if !matches!(table, "expose" | "static" | "ssh") {
+            return false;
+        }
+        let Some(editor) = self.config_edit.as_mut() else {
+            return false;
+        };
+        editor.ops.push(ConfigEditDraftOp {
+            table: table.to_owned(),
+            kind: "delete".to_owned(),
+            name: name.to_owned(),
+            payload: serde_json::json!({
+                "op": "delete",
+                "table": table,
+                "name": name,
+            }),
+        });
+        true
+    }
+
+    /// Removes one draft op by index.
+    pub fn config_edit_remove_op(&mut self, index: usize) -> bool {
+        let Some(editor) = self.config_edit.as_mut() else {
+            return false;
+        };
+        if index >= editor.ops.len() {
+            return false;
+        }
+        editor.ops.remove(index);
+        true
+    }
+
+    /// Adds the row named by the editor form's current fields as a draft op.
+    pub fn config_edit_add_from_form(&mut self) -> bool {
+        let Some(editor) = self.config_edit.as_ref() else {
+            return false;
+        };
+        let name = trimmed(&editor.name);
+        let table = editor.table;
+        let local_addr = trimmed(&editor.local_addr);
+        let root_dir = trimmed(&editor.root_dir);
+        let user = trimmed(&editor.user);
+        let keepalive = trimmed(&editor.keepalive).parse::<u64>().ok();
+        let enabled = editor.enabled;
+        let listing = editor.allow_directory_listing;
+        let ok = match table {
+            0 => self.config_edit_add_expose(&name, &local_addr, enabled),
+            1 => self.config_edit_add_static(&name, &root_dir, listing),
+            _ => self.config_edit_add_ssh(
+                &name,
+                &local_addr,
+                enabled,
+                (!user.is_empty()).then_some(user.as_str()),
+                keepalive,
+            ),
+        };
+        if ok
+            && let Some(editor) = self.config_edit.as_mut()
+        {
+            editor.name.text.clear();
+            editor.local_addr.text.clear();
+            editor.root_dir.text.clear();
+            editor.user.text.clear();
+            editor.keepalive.text.clear();
+        }
+        ok
+    }
+
+    /// Removes the draft row with the form's current name from the selected table.
+    pub fn config_edit_delete_from_form(&mut self) -> bool {
+        let Some(editor) = self.config_edit.as_ref() else {
+            return false;
+        };
+        let name = trimmed(&editor.name);
+        let table = match editor.table {
+            0 => "expose",
+            1 => "static",
+            _ => "ssh",
+        };
+        let ok = self.config_edit_delete(table, &name);
+        if ok && let Some(editor) = self.config_edit.as_mut() {
+            editor.name.text.clear();
+        }
+        ok
+    }
+
+    /// The compact JSON payload the editor's draft ops would send right now. Only
+    /// contract-allowlisted editable fields are included (never secrets, uuids or groups).
+    pub fn config_edit_payload_json(&self) -> Option<String> {
+        let editor = self.config_edit.as_ref()?;
+        let ops: Vec<serde_json::Value> =
+            editor.ops.iter().map(|op| op.payload.clone()).collect();
+        serde_json::to_string(&serde_json::json!({
+            "schemaVersion": 1,
+            "ops": ops,
+        }))
+        .ok()
+    }
+
+    /// Builds one `ConfigEdit` payload from the draft ops and sends it through the live group
+    /// session with the editor's `base_revision`. Only contract-allowlisted editable fields are
+    /// ever put in the payload (never secrets, uuids or groups).
+    pub fn config_edit_send(&mut self) -> bool {
+        let Some(editor) = self.config_edit.as_ref() else {
+            return false;
+        };
+        if editor.pending_request_id.is_some() {
+            return false;
+        }
+        if editor.ops.is_empty() {
+            if let Some(editor) = self.config_edit.as_mut() {
+                editor.notice = Some(t!("config_edit.error.empty").to_owned());
+            }
+            return false;
+        }
+        let payload_text = match self.config_edit_payload_json() {
+            Some(text) => text,
+            None => {
+                if let Some(editor) = self.config_edit.as_mut() {
+                    editor.notice = Some(t!("config_edit.error.invalid_payload").to_owned());
+                }
+                return false;
+            }
+        };
+        let seq = self.config_edit_seq;
+        self.config_edit_seq = self.config_edit_seq.wrapping_add(1);
+        let request_id = format!("ui-{}-{}", std::process::id(), seq);
+        let Some(editor) = self.config_edit.as_mut() else {
+            return false;
+        };
+        let group = editor.group.clone();
+        let target = editor.target_node_id.clone();
+        let base_revision = editor.base_revision;
+        editor.pending_request_id = Some(request_id.clone());
+        editor.notice = None;
+        self.engine
+            .config_edit(group, target, request_id, base_revision, payload_text)
+    }
+
+    fn handle_engine_config_edit_result(&mut self, result: ConfigEditResult) -> bool {
+        let message = if result.ok {
+            let revision = result.new_revision.unwrap_or(0);
+            if let Some(editor) = self.config_edit.as_mut() {
+                editor.base_revision = revision;
+                editor.pending_request_id = None;
+                editor.ops.clear();
+                editor.notice = Some(tf!(
+                    "config_edit.sent",
+                    "revision" => revision.to_string()
+                ));
+            }
+            self.engine.refresh_peers(None);
+            Some(tf!("config_edit.sent", "revision" => revision.to_string()))
+        } else if let Some(error) = result.error.as_ref() {
+            let message = config_edit_error_message(error);
+            if let Some(editor) = self.config_edit.as_mut() {
+                editor.pending_request_id = None;
+                if error.kind == ConfigEditErrorKind::StaleRevision
+                    && let Some(current) = error.current_revision
+                {
+                    editor.base_revision = current;
+                }
+                editor.notice = Some(message.clone());
+            }
+            Some(message)
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            self.notice = Some(message);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_store_config_edit_prepared(
+        &mut self,
+        token: u64,
+        result: Result<Box<PreparedConfigEdit>, StoreConfigEditError>,
+    ) -> bool {
+        let Some(pending) = self.pending_remote_edit.as_ref() else {
+            self.io.discard_config_edit(token);
+            return false;
+        };
+        if pending.token != token || pending.stage != RemoteEditStage::Preparing {
+            self.io.discard_config_edit(token);
+            return false;
+        }
+        match result {
+            Ok(prepared) => {
+                let services = self.services_from_store(&prepared.new_store, &prepared.new_secrets);
+                let Some(pending) = self.pending_remote_edit.as_mut() else {
+                    return false;
+                };
+                pending.new_revision = Some(prepared.new_revision);
+                pending.new_secrets = prepared.new_secrets.clone();
+                pending.deleted_secrets = prepared.deleted_secrets.clone();
+                pending.stage = RemoteEditStage::Validating;
+                self.engine.validate_services(token, services);
+            }
+            Err(error) => {
+                let mapped = engine_config_edit_error(error);
+                if let Some(pending) = self.pending_remote_edit.take() {
+                    pending.respond_failure(&mut self.engine, mapped);
+                }
+                // Nothing was persisted.
+            }
+        }
+        true
+    }
+
+    fn handle_store_config_edit_committed(
+        &mut self,
+        token: u64,
+        result: Result<Box<Store>, StoreConfigEditError>,
+    ) -> bool {
+        let Some(pending) = self.pending_remote_edit.as_ref() else {
+            return false;
+        };
+        if pending.token != token || pending.stage != RemoteEditStage::Committing {
+            return false;
+        }
+        match result {
+            Ok(store) => {
+                let new_secrets = pending.new_secrets.clone();
+                for (reference, secret) in new_secrets {
+                    self.secrets.insert(reference, secret);
+                }
+                if let Some(pending) = self.pending_remote_edit.as_mut() {
+                    pending.committed_store = Some(*store);
+                    pending.new_revision = Some(
+                        pending
+                            .committed_store
+                            .as_ref()
+                            .map(|store| store.config_edit_revision())
+                            .unwrap_or(pending.base_revision + 1),
+                    );
+                    pending.stage = RemoteEditStage::Activating;
+                }
+                self.engine.activate_prepared(token);
+            }
+            Err(error) => {
+                self.engine.discard_prepared(token);
+                let mapped = engine_config_edit_error(error);
+                if let Some(pending) = self.pending_remote_edit.take() {
+                    pending.respond_failure(&mut self.engine, mapped);
+                }
+            }
+        }
+        true
+    }
+
+    fn handle_store_config_edit_rolled_back(
+        &mut self,
+        token: u64,
+        result: Result<(), StoreConfigEditError>,
+    ) -> bool {
+        let Some(pending) = self.pending_remote_edit.as_ref() else {
+            return false;
+        };
+        if pending.token != token || pending.stage != RemoteEditStage::RollingBack {
+            return false;
+        }
+        let Some(pending) = self.pending_remote_edit.take() else {
+            return false;
+        };
+        for (reference, _) in &pending.new_secrets {
+            self.secrets.remove(reference);
+        }
+        self.store = pending.base_store.clone();
+        let error = match result {
+            Ok(()) => ConfigEditError::new(
+                ConfigEditErrorKind::PersistFailed,
+                "engine activation failed and the edit was rolled back",
+            ),
+            Err(_) => ConfigEditError::new(
+                ConfigEditErrorKind::PersistFailed,
+                "engine activation and rollback both failed",
+            ),
+        };
+        pending.respond_failure(&mut self.engine, error);
+        true
+    }
+
+    fn handle_engine_services_validated(&mut self, token: u64, result: Result<(), String>) -> bool {
+        let Some(pending) = self.pending_remote_edit.as_ref() else {
+            return false;
+        };
+        if pending.token != token || pending.stage != RemoteEditStage::Validating {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                if let Some(pending) = self.pending_remote_edit.as_mut() {
+                    pending.stage = RemoteEditStage::Committing;
+                }
+                self.io.commit_config_edit(token);
+            }
+            Err(_) => {
+                self.io.discard_config_edit(token);
+                self.engine.discard_prepared(token);
+                let error = ConfigEditError::new(
+                    ConfigEditErrorKind::InvalidConfig,
+                    "resulting exposure configuration failed local validation",
+                );
+                if let Some(pending) = self.pending_remote_edit.take() {
+                    pending.respond_failure(&mut self.engine, error);
+                }
+            }
+        }
+        true
+    }
+
+    fn handle_engine_prepared_activated(
+        &mut self,
+        token: u64,
+        result: Result<(), String>,
+    ) -> bool {
+        let Some(pending) = self.pending_remote_edit.as_ref() else {
+            return false;
+        };
+        if pending.token != token || pending.stage != RemoteEditStage::Activating {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                let Some(pending) = self.pending_remote_edit.take() else {
+                    return false;
+                };
+                let revision = pending
+                    .committed_store
+                    .as_ref()
+                    .map(|store| store.config_edit_revision())
+                    .unwrap_or(pending.base_revision + 1);
+                if let Some(store) = pending.committed_store.as_ref() {
+                    self.store = (*store).clone();
+                }
+                for reference in &pending.deleted_secrets {
+                    self.secrets.remove(reference);
+                }
+                self.io.confirm_config_edit(token);
+                self.dirty = false;
+                self.engine.set_config_edit_state(
+                    self.store.allow_same_account_edits(),
+                    self.store.config_edit_revision(),
+                );
+                self.engine.respond_config_edit(
+                    &pending.request_id,
+                    ConfigEditResponse::ok(revision),
+                );
+                if let Some(editor) = self.config_edit.as_mut() {
+                    // If an editor is open for a peer, refresh on next discover; keep notice.
+                    editor.notice = None;
+                }
+                self.notice = Some(tf!(
+                    "config_edit.received",
+                    "revision" => revision.to_string()
+                ));
+            }
+            Err(_) => {
+                self.io.rollback_config_edit(token);
+                if let Some(pending) = self.pending_remote_edit.as_mut() {
+                    pending.stage = RemoteEditStage::RollingBack;
+                }
+            }
+        }
+        true
+    }
+
+    /// Processes forwarded target requests, outbound initiator answers, validate/activation
+    /// answers and store-worker config-edit events. Never blocks and never touches disk here.
+    fn sync_config_edit_events(&mut self) -> bool {
+        let mut changed = false;
+        for request in self.engine.take_config_edit_requests() {
+            changed = true;
+            if self.pending_remote_edit.is_some() {
+                self.engine.respond_config_edit(
+                    &request.request_id,
+                    ConfigEditResponse::failed(ConfigEditError::new(
+                        ConfigEditErrorKind::InternalError,
+                        "another remote edit is already in progress",
+                    )),
+                );
+                continue;
+            }
+            if !self.store.allow_same_account_edits() {
+                self.engine.respond_config_edit(
+                    &request.request_id,
+                    ConfigEditResponse::failed(ConfigEditError::new(
+                        ConfigEditErrorKind::Disabled,
+                        "same-account config editing is disabled",
+                    )),
+                );
+                continue;
+            }
+            if request.base_revision != self.store.config_edit_revision() {
+                self.engine.respond_config_edit(
+                    &request.request_id,
+                    ConfigEditResponse::failed(ConfigEditError::stale(
+                        self.store.config_edit_revision(),
+                    )),
+                );
+                continue;
+            }
+            let payload: serde_json::Value = match serde_json::from_str(&request.payload) {
+                Ok(value) => value,
+                Err(_) => {
+                    self.engine.respond_config_edit(
+                        &request.request_id,
+                        ConfigEditResponse::failed(ConfigEditError::new(
+                            ConfigEditErrorKind::InvalidPayload,
+                            "payload is not valid JSON",
+                        )),
+                    );
+                    continue;
+                }
+            };
+            let token = self.config_edit_token;
+            self.config_edit_token = self.config_edit_token.wrapping_add(1);
+            let base_store = self.store.clone();
+            self.pending_remote_edit = Some(PendingRemoteEdit {
+                token,
+                request_id: request.request_id.clone(),
+                stage: RemoteEditStage::Preparing,
+                base_store,
+                base_revision: request.base_revision,
+                new_revision: None,
+                new_secrets: Vec::new(),
+                deleted_secrets: Vec::new(),
+                committed_store: None,
+            });
+            self.io.prepare_config_edit(
+                token,
+                &self.store,
+                request.base_revision,
+                &request.actor_node_id,
+                &request.request_id,
+                payload,
+            );
+        }
+        for result in self.engine.take_config_edit_results() {
+            changed |= self.handle_engine_config_edit_result(result);
+        }
+        for (token, result) in self.engine.take_services_validated() {
+            changed |= self.handle_engine_services_validated(token, result);
+        }
+        for (token, result) in self.engine.take_prepared_activated() {
+            changed |= self.handle_engine_prepared_activated(token, result);
+        }
+        changed
+    }
+
+    fn services_from_store(&self, store: &Store, extra_secrets: &[(String, String)]) -> Services {
+        let secret_for = |reference: String| -> String {
+            extra_secrets
+                .iter()
+                .find(|(r, _)| *r == reference)
+                .map(|(_, secret)| secret.clone())
+                .or_else(|| self.secrets.get(&reference).cloned())
+                .unwrap_or_default()
+        };
+        let mut services = Services::default();
+        for row in &store.expose {
+            if !row.enabled {
+                continue;
+            }
+            services.expose.push(ExposeRow {
+                name: row.name.clone(),
+                local_addr: row.local_addr.clone(),
+                shared_secret: secret_for(secret_reference(SecretScope::Expose, "", &row.name)),
+                groups: Vec::new(),
+                uuid: row.uuid.clone(),
+            });
+        }
+        for row in &store.statics {
+            services.statics.push(StaticRow {
+                name: row.name.clone(),
+                root_dir: PathBuf::from(&row.root_dir),
+                allow_directory_listing: row.allow_directory_listing,
+                shared_secret: secret_for(secret_reference(SecretScope::Static, "", &row.name)),
+                groups: Vec::new(),
+                uuid: row.uuid.clone(),
+            });
+        }
+        for row in &store.ssh {
+            if !row.enabled {
+                continue;
+            }
+            services.ssh.push(SshRow {
+                name: row.name.clone(),
+                local_addr: row.local_addr.clone(),
+                shared_secret: secret_for(secret_reference(SecretScope::Ssh, "", &row.name)),
+                user: row.user.clone(),
+                keepalive_secs: row.keepalive_secs,
+                groups: Vec::new(),
+            });
+        }
+        for row in self.candidates() {
+            if !self.is_enabled(&row.key) {
+                continue;
+            }
+            let secret = self
+                .secret(&secret_reference(SecretScope::Consume, &row.id, &row.service))
+                .unwrap_or_default()
+                .to_owned();
+            if row.kind == ServiceKind::Ssh {
+                services.ssh_forward.push(SshForwardRow {
+                    name: row.service.clone(),
+                    local_bind: row.local_bind.clone(),
+                    shared_secret: secret,
+                    user: row.user.clone(),
+                    keepalive_secs: row.keepalive_secs,
+                    group: None,
+                });
+            } else {
+                services.consume.push(ConsumeRow {
+                    name: row.service.clone(),
+                    local_bind: row.local_bind.clone(),
+                    shared_secret: secret,
+                    group: None,
+                });
+            }
+        }
+        services
     }
 
     // --- Persistence --------------------------------------------------------------------------
@@ -1178,6 +1970,9 @@ impl State {
             self.set_notice(t!("services.error.duplicate").to_owned());
             return false;
         }
+        if !self.advance_exposure_revision() {
+            return false;
+        }
         self.store.expose.push(ExposeService {
             name: name.clone(),
             local_addr: addr,
@@ -1200,6 +1995,9 @@ impl State {
         if index >= self.store.expose.len() {
             return;
         }
+        if !self.advance_exposure_revision() {
+            return;
+        }
         let row = self.store.expose.remove(index);
         self.public_revealed.remove(&row.name);
         self.close_share_for(PublishKind::Expose, &row.name);
@@ -1213,6 +2011,12 @@ impl State {
     /// Switches one local TCP service on or off. The row, its secret and its uuid stay in the
     /// document: off means "do not hand this table to the engine", not "forget it".
     pub fn toggle_expose(&mut self, index: usize) {
+        if index >= self.store.expose.len() {
+            return;
+        }
+        if !self.advance_exposure_revision() {
+            return;
+        }
         let Some(row) = self.store.expose.get_mut(index) else {
             return;
         };
@@ -1254,6 +2058,9 @@ impl State {
             return false;
         }
         let listing = self.forms.static_listing;
+        if !self.advance_exposure_revision() {
+            return false;
+        }
         self.store.statics.push(StaticFolder {
             name: name.clone(),
             root_dir: dir,
@@ -1277,6 +2084,9 @@ impl State {
         if index >= self.store.statics.len() {
             return;
         }
+        if !self.advance_exposure_revision() {
+            return;
+        }
         let row = self.store.statics.remove(index);
         self.public_revealed.remove(&row.name);
         self.close_share_for(PublishKind::Static, &row.name);
@@ -1296,6 +2106,14 @@ impl State {
     /// The uuid lives in the document: it has to reach `ClientConfig`, and it is not a credential.
     /// The endpoint appears on the next Apply & Start, like every other table change.
     pub fn publish_static(&mut self, index: usize) {
+        let needs_uuid = self
+            .store
+            .statics
+            .get(index)
+            .is_some_and(|row| row.uuid.is_none());
+        if needs_uuid && !self.advance_exposure_revision() {
+            return;
+        }
         let Some(row) = self.store.statics.get_mut(index) else {
             return;
         };
@@ -1311,6 +2129,17 @@ impl State {
     /// Stops publishing one static folder. The uuid goes, so the endpoint disappears on the next
     /// Apply & Start; group access is untouched.
     pub fn unpublish_static(&mut self, index: usize) {
+        let has_uuid = self
+            .store
+            .statics
+            .get(index)
+            .is_some_and(|row| row.uuid.is_some());
+        if !has_uuid {
+            return;
+        }
+        if !self.advance_exposure_revision() {
+            return;
+        }
         let Some(row) = self.store.statics.get_mut(index) else {
             return;
         };
@@ -1322,6 +2151,14 @@ impl State {
     /// [`State::publish_static`], for a local TCP service: the same mint, the same idempotence, the
     /// same "shows at once" reveal.
     pub fn publish_expose(&mut self, index: usize) {
+        let needs_uuid = self
+            .store
+            .expose
+            .get(index)
+            .is_some_and(|row| row.uuid.is_none());
+        if needs_uuid && !self.advance_exposure_revision() {
+            return;
+        }
         let Some(row) = self.store.expose.get_mut(index) else {
             return;
         };
@@ -1334,6 +2171,17 @@ impl State {
 
     /// [`State::unpublish_static`], for a local TCP service.
     pub fn unpublish_expose(&mut self, index: usize) {
+        let has_uuid = self
+            .store
+            .expose
+            .get(index)
+            .is_some_and(|row| row.uuid.is_some());
+        if !has_uuid {
+            return;
+        }
+        if !self.advance_exposure_revision() {
+            return;
+        }
         let Some(row) = self.store.expose.get_mut(index) else {
             return;
         };
@@ -1768,6 +2616,9 @@ impl State {
             (!typed.is_empty()).then_some(typed)
         };
         let keepalive = trimmed(&self.forms.ssh_keepalive).parse::<u64>().ok();
+        if !self.advance_exposure_revision() {
+            return false;
+        }
         self.store.ssh.push(SshServer {
             name: name.clone(),
             local_addr: addr,
@@ -1792,6 +2643,12 @@ impl State {
     /// engine" — plus the share panel, which would otherwise offer a code for a service the server
     /// does not know.
     pub fn toggle_ssh(&mut self, index: usize) {
+        if index >= self.store.ssh.len() {
+            return;
+        }
+        if !self.advance_exposure_revision() {
+            return;
+        }
         let Some(row) = self.store.ssh.get_mut(index) else {
             return;
         };
@@ -1806,6 +2663,9 @@ impl State {
     /// Removes a published SSH server and its secret.
     pub fn remove_ssh(&mut self, index: usize) {
         if index >= self.store.ssh.len() {
+            return;
+        }
+        if !self.advance_exposure_revision() {
             return;
         }
         let row = self.store.ssh.remove(index);
@@ -3573,6 +4433,57 @@ fn updater_code(message: &str) -> ErrorCode {
     }
 }
 
+fn engine_config_edit_error(error: StoreConfigEditError) -> ConfigEditError {
+    let kind = match error.kind {
+        StoreConfigEditKind::NotAuthorized => ConfigEditErrorKind::NotAuthorized,
+        StoreConfigEditKind::TargetOffline => ConfigEditErrorKind::TargetOffline,
+        StoreConfigEditKind::CapabilityUnsupported => {
+            ConfigEditErrorKind::CapabilityUnsupported
+        }
+        StoreConfigEditKind::Disabled => ConfigEditErrorKind::Disabled,
+        StoreConfigEditKind::StaleRevision => ConfigEditErrorKind::StaleRevision,
+        StoreConfigEditKind::InvalidPayload => ConfigEditErrorKind::InvalidPayload,
+        StoreConfigEditKind::InvalidConfig => ConfigEditErrorKind::InvalidConfig,
+        StoreConfigEditKind::TooLarge => ConfigEditErrorKind::TooLarge,
+        StoreConfigEditKind::PersistFailed => ConfigEditErrorKind::PersistFailed,
+        StoreConfigEditKind::RateLimited => ConfigEditErrorKind::RateLimited,
+        StoreConfigEditKind::InternalError => ConfigEditErrorKind::InternalError,
+    };
+    ConfigEditError {
+        kind,
+        message: (!error.message.is_empty()).then_some(error.message),
+        current_revision: error.current_revision,
+    }
+}
+
+fn config_edit_error_message(error: &ConfigEditError) -> String {
+    let detail = error.message.clone().unwrap_or_default();
+    match error.kind {
+        ConfigEditErrorKind::TargetOffline => t!("config_edit.error.offline").to_owned(),
+        ConfigEditErrorKind::Disabled => t!("config_edit.error.disabled").to_owned(),
+        ConfigEditErrorKind::StaleRevision => tf!(
+            "config_edit.error.stale",
+            "revision" => error.current_revision.unwrap_or(0).to_string()
+        ),
+        ConfigEditErrorKind::NotAuthorized => t!("config_edit.error.not_authorized").to_owned(),
+        ConfigEditErrorKind::CapabilityUnsupported => {
+            t!("config_edit.error.capability_unsupported").to_owned()
+        }
+        ConfigEditErrorKind::InvalidPayload => t!("config_edit.error.invalid_payload").to_owned(),
+        ConfigEditErrorKind::InvalidConfig => t!("config_edit.error.invalid_config").to_owned(),
+        ConfigEditErrorKind::TooLarge => t!("config_edit.error.too_large").to_owned(),
+        ConfigEditErrorKind::PersistFailed => t!("config_edit.error.persist_failed").to_owned(),
+        ConfigEditErrorKind::RateLimited => t!("config_edit.error.rate_limited").to_owned(),
+        ConfigEditErrorKind::InternalError => {
+            if detail.is_empty() {
+                t!("config_edit.error.internal").to_owned()
+            } else {
+                detail
+            }
+        }
+    }
+}
+
 /// The log dialog's level column. Not localized: a log line is verbatim, and so is the level a
 /// reader greps for.
 pub fn level_label(level: LogLevel) -> &'static str {
@@ -3990,6 +4901,7 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     if let Some(outcome) = state.engine.take_imported() {
         changed |= state.apply_import_report(outcome);
     }
+    changed |= state.sync_config_edit_events();
     changed |= state.sync_tofu();
     changed |= state.sync_net();
     changed |= state.sync_telemetry(&phase_before, control_before, &signin_before);
@@ -4028,6 +4940,15 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
                 }
             }
             StoreEvent::Saved => {}
+            StoreEvent::ConfigEditPrepared { token, result } => {
+                changed |= state.handle_store_config_edit_prepared(token, result);
+            }
+            StoreEvent::ConfigEditCommitted { token, result } => {
+                changed |= state.handle_store_config_edit_committed(token, result);
+            }
+            StoreEvent::ConfigEditRolledBack { token, result } => {
+                changed |= state.handle_store_config_edit_rolled_back(token, result);
+            }
             StoreEvent::Failed(message) => {
                 let code = store_error_code(&message);
                 state.telemetry.error(ErrorSrc::Store, code, message.clone());
@@ -4036,6 +4957,7 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    changed |= state.sync_config_edit_events();
     changed |= state.system.poll();
     if let Some((tag, result)) = state.system.take_saved() {
         changed |= state.apply_share_saved(tag, result);

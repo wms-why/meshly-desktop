@@ -366,6 +366,9 @@ fn overview(s: &State, k: &Kit) -> El {
     }
     sections.push(identity_card(s, k));
     sections.push(groups_card(s, k));
+    if s.config_edit.is_some() {
+        sections.push(config_edit_panel(s, k));
+    }
     if let Some(banner) = session_expired_banner(s, k) {
         sections.push(banner);
     }
@@ -683,7 +686,7 @@ fn groups_card(s: &State, k: &Kit) -> El {
                     .center_y()
                     .child(icon(&icons::DEVICES, 14.0).color(k.c.icon_muted))
                     .child(
-                        text(who)
+                        text(who.clone())
                             .key("peer-label")
                             .font(k.ty.caption())
                             .color(k.c.text_base),
@@ -702,11 +705,248 @@ fn groups_card(s: &State, k: &Kit) -> El {
                             .key(format!("peer-service-{}", service.name)),
                     );
                 }
+                if s.config_edit_peer_editable(group, peer) {
+                    let group_name = name.clone();
+                    let node_id = peer.node_id.clone();
+                    let label = who.clone();
+                    let revision = peer.config_revision.unwrap_or(0);
+                    peer_row = peer_row.child(
+                        Button::new(t!("overview.peer.edit"))
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.config_edit_open(&group_name, &node_id, &label, revision);
+                            })
+                            .build(k)
+                            .key(format!("peer-{}-edit", peer.node_id)),
+                    );
+                }
                 body.push(peer_row);
             }
         }
     }
     surface(body, k).key("overview-groups")
+}
+
+/// Overview: initiator draft editor for one editable discovered peer.
+fn config_edit_panel(s: &State, k: &Kit) -> El {
+    let Some(editor) = s.config_edit.as_ref() else {
+        return el();
+    };
+    let target = tf!(
+        "config_edit.target",
+        "label" => editor.label.clone(),
+        "revision" => editor.base_revision.to_string()
+    );
+    let table_names = [
+        t!("config_edit.table.expose").to_string(),
+        t!("config_edit.table.static").to_string(),
+        t!("config_edit.table.ssh").to_string(),
+    ];
+    let table_picker = SegmentedControl::new(&table_names, Some(editor.table))
+        .label(t!("config_edit.table.label"))
+        .width(Some(300.0))
+        .on_pick(|s: &mut State, index: usize, _: &mut Tx| {
+            if let Some(editor) = s.config_edit.as_mut() {
+                editor.table = index;
+            }
+        })
+        .build(k)
+        .key("config-edit-table");
+
+    let name_input = TextInput::new(&editor.name)
+        .label(t!("config_edit.name.label"))
+        .placeholder(t!("config_edit.name.label"))
+        .width(Some(160.0))
+        .on_edit(|s: &mut State| &mut s.config_edit.as_mut().expect("editor").name)
+        .build(k)
+        .key("config-edit-name");
+    let addr_input = TextInput::new(&editor.local_addr)
+        .label(t!("config_edit.addr.label"))
+        .placeholder("127.0.0.1:8080")
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.config_edit.as_mut().expect("editor").local_addr)
+        .build(k)
+        .key("config-edit-addr")
+        .grow(1.0);
+    let root_input = TextInput::new(&editor.root_dir)
+        .label(t!("config_edit.root.label"))
+        .placeholder("/srv/files")
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.config_edit.as_mut().expect("editor").root_dir)
+        .build(k)
+        .key("config-edit-root")
+        .grow(1.0);
+    let user_input = TextInput::new(&editor.user)
+        .label(t!("config_edit.user.label"))
+        .placeholder(t!("config_edit.user.label"))
+        .width(Some(150.0))
+        .on_edit(|s: &mut State| &mut s.config_edit.as_mut().expect("editor").user)
+        .build(k)
+        .key("config-edit-user");
+    let keepalive_input = TextInput::new(&editor.keepalive)
+        .label(t!("config_edit.keepalive.label"))
+        .placeholder(t!("config_edit.keepalive.label"))
+        .width(Some(150.0))
+        .on_edit(|s: &mut State| &mut s.config_edit.as_mut().expect("editor").keepalive)
+        .build(k)
+        .key("config-edit-keepalive");
+    let enabled_switch = Switch::new(editor.enabled)
+        .label(t!("config_edit.enabled.label"))
+        .on_toggle(|s: &mut State| {
+            if let Some(editor) = s.config_edit.as_mut() {
+                editor.enabled = !editor.enabled;
+            }
+        })
+        .build(k)
+        .key("config-edit-enabled");
+    let listing_switch = Switch::new(editor.allow_directory_listing)
+        .label(t!("config_edit.listing.label"))
+        .on_toggle(|s: &mut State| {
+            if let Some(editor) = s.config_edit.as_mut() {
+                editor.allow_directory_listing = !editor.allow_directory_listing;
+            }
+        })
+        .build(k)
+        .key("config-edit-listing");
+
+    let mut fields = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(name_input);
+    match editor.table {
+        0 => {
+            fields = fields.child(addr_input).child(enabled_switch);
+        }
+        1 => {
+            fields = fields.child(root_input).child(listing_switch);
+        }
+        _ => {
+            fields = fields
+                .child(addr_input)
+                .child(user_input)
+                .child(keepalive_input)
+                .child(enabled_switch);
+        }
+    }
+    fields = fields
+        .child(
+            Button::new(t!("config_edit.add"))
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.config_edit_add_from_form();
+                })
+                .build(k)
+                .key("config-edit-add-op"),
+        )
+        .child(
+            Button::new(t!("config_edit.delete"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.config_edit_delete_from_form();
+                })
+                .build(k)
+                .key("config-edit-delete-op"),
+        );
+
+    let mut body = vec![
+        card_header(
+            &icons::SEND,
+            t!("config_edit.title"),
+            Some(t!("config_edit.help")),
+            None,
+            k,
+        ),
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(target)
+                    .key("config-edit-target")
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted),
+            )
+            .child(el().grow(1.0).a11y_hidden()),
+        table_picker,
+        fields,
+    ];
+    if editor.ops.is_empty() {
+        body.push(
+            text(t!("config_edit.ops.empty"))
+                .key("config-edit-ops-empty")
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        );
+    } else {
+        body.push(
+            text(tf!("config_edit.ops.count", "count" => editor.ops.len().to_string()))
+                .key("config-edit-ops-count")
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        );
+        for (index, op) in editor.ops.iter().enumerate() {
+            body.push(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!("{} {} {}", op.kind, op.table, op.name))
+                            .key(format!("config-edit-op-{index}"))
+                            .font(k.ty.mono)
+                            .color(k.c.text_base),
+                    )
+                    .child(el().grow(1.0).a11y_hidden())
+                    .child(
+                        Button::new(t!("config_edit.remove_op"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| {
+                                s.config_edit_remove_op(index);
+                            })
+                            .build(k)
+                            .key(format!("config-edit-op-remove-{index}")),
+                    ),
+            );
+        }
+    }
+    if let Some(notice) = editor.notice.as_ref() {
+        body.push(
+            text(notice.clone())
+                .key("config-edit-notice")
+                .font(k.ty.caption())
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full(),
+        );
+    }
+    body.push(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new(t!("config_edit.send"))
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s: &mut State| {
+                        s.config_edit_send();
+                    })
+                    .build(k)
+                    .key("config-edit-send"),
+            )
+            .child(
+                Button::new(t!("config_edit.close"))
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| s.config_edit_close())
+                    .build(k)
+                    .key("config-edit-close"),
+            ),
+    );
+    surface(body, k).key("config-edit-panel")
 }
 
 /// Overview: what this install may do right now, with or without an account.
@@ -3535,6 +3775,75 @@ fn preferences(s: &State, k: &Kit) -> El {
 
     let about = surface(about_section(s, k), k).key("preferences-about");
 
+    let config_edit_switch = Switch::new(s.allow_same_account_config_edits())
+        .label(t!("preferences.config_edit.label"))
+        .hide_label()
+        .on_toggle(|s: &mut State| {
+            let on = !s.allow_same_account_config_edits();
+            s.set_allow_same_account_config_edits(on);
+        })
+        .build(k)
+        .key("preferences-config-edit-switch");
+    let config_edit = surface(
+        vec![
+            text(t!("preferences.config_edit.title"))
+                .font(meshly_theme::SECTION_TITLE)
+                .color(k.c.text_base),
+            setting_row(
+                t!("preferences.config_edit.label"),
+                t!("preferences.config_edit.help"),
+                config_edit_switch,
+                k,
+            ),
+        ],
+        k,
+    )
+    .key("preferences-config-edit");
+
+    let mut audit_body = vec![card_header(
+        &icons::INFO,
+        t!("preferences.config_edit_audit.title"),
+        Some(t!("preferences.config_edit_audit.help")),
+        None,
+        k,
+    )];
+    if s.store.config_edit_audit.is_empty() {
+        audit_body.push(
+            text(t!("preferences.config_edit_audit.empty"))
+                .key("config-edit-audit-empty")
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        );
+    } else {
+        for (index, entry) in s
+            .store
+            .config_edit_audit
+            .iter()
+            .rev()
+            .take(20)
+            .enumerate()
+        {
+            let tables = entry.tables.join(", ");
+            audit_body.push(
+                text(tf!(
+                    "config_edit.audit.row",
+                    "at" => format_day(entry.at_ms),
+                    "actor" => short_node(&entry.actor_node_id),
+                    "added" => entry.added.to_string(),
+                    "updated" => entry.updated.to_string(),
+                    "deleted" => entry.deleted.to_string(),
+                    "revision" => entry.new_revision.to_string(),
+                    "tables" => tables
+                ))
+                .key(format!("config-edit-audit-{index}"))
+                .font(k.ty.mono)
+                .color(k.c.text_muted)
+                .w_full(),
+            );
+        }
+    }
+    let config_edit_audit = surface(audit_body, k).key("preferences-config-edit-audit");
+
     let connection = connection_surface(s, k);
     let groups = joined_groups_surface(s, k);
     let logs = log_card(s, k);
@@ -3548,6 +3857,8 @@ fn preferences(s: &State, k: &Kit) -> El {
         connection,
         system,
         account,
+        config_edit,
+        config_edit_audit,
         groups,
         logs,
         about,
