@@ -1109,7 +1109,11 @@ fn validate_static_root(raw: &str, settings_path: &Path) -> Result<(), ConfigEdi
     }
     for component in path.components() {
         match component {
-            std::path::Component::RootDir | std::path::Component::Normal(_) => {}
+            // `Prefix` is the Windows drive/UNC component; a normalized absolute path there
+            // starts with it, just as RootDir starts one on Unix.
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::Normal(_) => {}
             _ => return Err(invalid_config("static root_dir must be lexically normalized")),
         }
     }

@@ -3796,6 +3796,14 @@ fn the_log_dialog_keeps_the_tail_and_copies_it() {
     wait_for(&mut rt, "the log backfill snapshot", |s| {
         s.logs_open && !s.logs_loading
     });
+    // Other tests in the same process run app runtimes that may still emit a warning onto the
+    // process-global log bus while this test waits for its snapshot. Clear again now that the
+    // loading frame has settled, so the empty-state assertion is about this dialog, not a
+    // concurrent test's last line.
+    rt.update(|s, _| s.clear_logs());
+    wait_for(&mut rt, "the cleared log snapshot", |s| {
+        s.logs_open && !s.logs_loading
+    });
     let tree = nodes(&mut rt);
     assert!(node(&tree, "logs-dialog").is_some(), "the dialog opened");
     assert!(node(&tree, "logs-rows").is_some(), "the virtual list is present");
