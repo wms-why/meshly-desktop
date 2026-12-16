@@ -4243,12 +4243,20 @@ fn cmd_b_collapses_the_sidebar() {
     assert!(rt.state.sidebar.is_open());
 
     let before = nodes(&mut rt).len();
-    rt.key(KeyEvent {
-        key: Key::Text("b".into()),
-        mods: Mods {
+    let primary = if cfg!(target_os = "macos") {
+        Mods {
             cmd: true,
             ..Mods::default()
-        },
+        }
+    } else {
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        }
+    };
+    rt.key(KeyEvent {
+        key: Key::Text("b".into()),
+        mods: primary,
     });
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.sidebar.is_open(), "⌘B collapses the sidebar");
@@ -4259,9 +4267,16 @@ fn cmd_b_collapses_the_sidebar() {
 
     rt.key(KeyEvent {
         key: Key::Text("b".into()),
-        mods: Mods {
-            cmd: true,
-            ..Mods::default()
+        mods: if cfg!(target_os = "macos") {
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            }
+        } else {
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            }
         },
     });
     rt.frame(1.0 / 60.0);

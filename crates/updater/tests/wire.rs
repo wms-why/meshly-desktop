@@ -14,8 +14,10 @@ use tokio::net::{TcpListener, TcpStream};
 
 use meshly_updater::{
     AssetFormat, DEFAULT_RELEASES_URL, FeedConfig, InstallTarget, PlatformAsset, ReleaseManifest,
-    UpdatePhase, Updater, legacy_signing_payload, parse_trusted_keys, signing_payload,
+    UpdatePhase, Updater, legacy_signing_payload, signing_payload,
 };
+#[cfg(unix)]
+use meshly_updater::parse_trusted_keys;
 
 struct FakeReleaseServer {
     addr: String,
