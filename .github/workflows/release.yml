@@ -11,6 +11,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Active signing key id; override with a repository variable during rotation (default v1).
+  MESHLY_UPDATE_KEY_ID: ${{ vars.MESHLY_UPDATE_KEY_ID || 'v1' }}
 
 jobs:
   check-version:
@@ -61,8 +63,55 @@ jobs:
             echo "::error::MESHLY_UPDATE_PUBKEY and MESHLY_UPDATE_SIGNING_KEY must be set together (public key as a repository *variable*, signing key as a *secret*). Only one is set, which publishes releases no client will install."
             exit 1
           fi
-          if ! [[ "${pubkey}" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "::error::MESHLY_UPDATE_PUBKEY must be a 32-byte Ed25519 key as 64 hex characters, got ${#pubkey}"
+          key_id="${MESHLY_UPDATE_KEY_ID}"
+          if ! [[ "${key_id}" =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]]; then
+            echo "::error::MESHLY_UPDATE_KEY_ID must match ^[a-z0-9][a-z0-9._-]{0,31}$, got '${key_id}'"
+            exit 1
+          fi
+          # MESHLY_UPDATE_PUBKEY is either one legacy 64-hex key (key id v1) or a
+          # comma-separated kid:64hex trust set. The active key id must be in it.
+          kids=""
+          if [[ "${pubkey}" == *,* || "${pubkey}" == *:* ]]; then
+            if [[ "${pubkey}" == ,* || "${pubkey}" == *, || "${pubkey}" == *,,* ]]; then
+              echo "::error::MESHLY_UPDATE_PUBKEY contains an empty entry"
+              exit 1
+            fi
+            IFS=',' read -r -a entries <<< "${pubkey}"
+            for entry in "${entries[@]}"; do
+              entry="${entry//[[:space:]]/}"
+              if [ -z "${entry}" ]; then
+                echo "::error::MESHLY_UPDATE_PUBKEY contains an empty entry"
+                exit 1
+              fi
+              if [[ "${entry}" != *:* ]]; then
+                echo "::error::MESHLY_UPDATE_PUBKEY entries must be kid:64hex (got a bare entry in a list)"
+                exit 1
+              fi
+              kid="${entry%%:*}"
+              entry_hex="${entry#*:}"
+              if ! [[ "${kid}" =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]]; then
+                echo "::error::MESHLY_UPDATE_PUBKEY has an invalid key id '${kid}'"
+                exit 1
+              fi
+              if ! [[ "${entry_hex}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+                echo "::error::MESHLY_UPDATE_PUBKEY entry '${kid}' must be a 32-byte Ed25519 key as 64 hex characters"
+                exit 1
+              fi
+              if [[ ",${kids}," == *",${kid},"* ]]; then
+                echo "::error::MESHLY_UPDATE_PUBKEY has duplicate key id '${kid}'"
+                exit 1
+              fi
+              kids="${kids:+${kids},}${kid}"
+            done
+          else
+            if ! [[ "${pubkey}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "::error::MESHLY_UPDATE_PUBKEY must be a 32-byte Ed25519 key as 64 hex characters (or a comma-separated kid:64hex key set), got ${#pubkey} characters"
+              exit 1
+            fi
+            kids="v1"
+          fi
+          if [[ ",${kids}," != *",${key_id},"* ]]; then
+            echo "::error::MESHLY_UPDATE_KEY_ID (${key_id}) is not present in the MESHLY_UPDATE_PUBKEY trust set (${kids})"
             exit 1
           fi
           if ! [[ "${key}" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -147,12 +196,14 @@ jobs:
       - name: Check the binary embeds the update key
         if: needs.check-version.outputs.signing == 'true'
         shell: bash
+        env:
+          PUBKEY: ${{ vars.MESHLY_UPDATE_PUBKEY }}
         run: |
           set -euo pipefail
           bin="target/${{ matrix.target }}/release/meshly"
           [ -f "${bin}.exe" ] && bin="${bin}.exe"
-          grep -qaF "${{ vars.MESHLY_UPDATE_PUBKEY }}" "${bin}"
-          echo "update key embedded in ${bin}"
+          grep -qaF "${PUBKEY}" "${bin}"
+          echo "update key set embedded in ${bin}"
 
       - name: Package macOS .app bundle
         if: runner.os == 'macOS'

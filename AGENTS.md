@@ -154,19 +154,32 @@ that must survive a crash on Windows belongs in the panic hook, not in an `eprin
 
 ## Self-update
 
-A release is two artefacts that must agree: every binary embeds an Ed25519 verifying key at
-compile time (`MESHLY_UPDATE_PUBKEY`, a repository **variable**) and `latest.json` is signed with
-the matching secret (`MESHLY_UPDATE_SIGNING_KEY`, a repository **secret**). With a key embedded, a
-missing or mismatched signature is a hard error in the client — every installed app refuses the
-release — so `release.yml` refuses to build when only one of the two is set, greps the key back out
+A release is two artefacts that must agree: every binary embeds an Ed25519 trust key set at
+compile time (`MESHLY_UPDATE_PUBKEY`, a repository **variable**) and `latest.json` carries a
+top-level `key_id` and is signed with the matching secret (`MESHLY_UPDATE_SIGNING_KEY`, a
+repository **secret**). With a key embedded, a missing or mismatched signature is a hard error in
+the client — every installed app refuses the release — so `release.yml` refuses to build when only
+one of the two is set, validates the active key id is in the trust set, greps the key set back out
 of each built binary, and re-verifies the generated manifest (`meshly-manifest --verify`).
 
-- Generate a pair with `cargo run -p meshly-updater --bin meshly-manifest -- --keygen`.
-- The private half lives **outside** the repo — the private key storage outside the repo holds it. Losing
-  it is a rotation, and a rotation strands every installed client: they pin the old public key and
-  reject manifests signed with the new one.
-- Both halves set or neither: "neither" publishes an unsigned `latest.json` with a `::warning` and
-  clients fall back to sha256-only. "One" is an outage, which is why the workflow fails on it.
+- `MESHLY_UPDATE_KEY_ID` names the active signing key id (default `v1`, repository variable
+  override); `meshly-manifest` validates it against `^[a-z0-9][a-z0-9._-]{0,31}$` and writes it into
+  the manifest's `key_id` before signing. The `key_id` is part of the signed payload.
+- `MESHLY_UPDATE_PUBKEY` accepts either one legacy 64-hex key (mapped to key id `v1`) or a
+  comma-separated list of `kid:64hex` entries. The parser rejects empty entries, duplicate ids,
+  invalid id patterns and invalid key hex. Verification selects exactly the trusted key named by
+  the manifest's `key_id`; an unknown or malformed id is a hard error (no fallback try-every-key).
+  A manifest without `key_id` is the legacy wire format and verifies only when the trust set has
+  the default `v1` key; a new-format signature with `key_id` stripped fails.
+- Generate a pair with `cargo run -p meshly-updater --bin meshly-manifest -- --keygen`; it prints
+  `MESHLY_UPDATE_KEY_ID`, a `kid:64hex` `MESHLY_UPDATE_PUBKEY` and `MESHLY_UPDATE_SIGNING_KEY`.
+- The private half lives **outside** the repo — the private key storage outside the repo holds it. To
+  rotate: first ship a client build whose `MESHLY_UPDATE_PUBKEY` trusts both old and new
+  `kid:64hex` entries while still signing with the old `MESHLY_UPDATE_KEY_ID`; after clients have
+  updated, switch the signing secret and `MESHLY_UPDATE_KEY_ID` to the new kid; only then remove
+  the old `kid:64hex` entry. Never write real production keys into the repo.
+- Both halves set or neither: the workflow fails when either is missing, and a build with no key
+  fails closed when verification is attempted (there is no silent unsigned update).
 
 ## Threading
 

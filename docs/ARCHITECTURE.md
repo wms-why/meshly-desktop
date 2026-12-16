@@ -26,7 +26,7 @@ the milestones grow into, so M5–M6 add code instead of re-deciding structure.
 | `engine` | the **only** crate that names `meshly-core`: the engine thread, identity, the pairing codec, typed commands and events | real |
 | `net` | `reqwest` + cookie jar, the loopback sign-in handoff | real (M4): session, devices, cloud rows and reported manual groups on its own thread |
 | `store` | one JSON document + keychain secrets | real (M2): atomic JSON write, `SecretStore` seam, worker thread |
-| `updater` | cookieless GitHub Releases checker, SHA-256 + optional Ed25519 verifier, atomic bundle/binary swap + `meshly-manifest` CLI | real: non-blocking worker thread, silent launch check + Preferences UI |
+| `updater` | cookieless GitHub Releases checker, SHA-256 + Ed25519 verifier selecting a trust key by manifest `key_id` (multi-key `MESHLY_UPDATE_PUBKEY` set with legacy `v1` compatibility), atomic bundle/binary swap + `meshly-manifest` CLI | real: non-blocking worker thread, silent launch check + Preferences UI |
 
 Rules:
 
@@ -40,6 +40,13 @@ Rules:
   `Store::load_from` / `save_to` pair plus the `StoreIo` handle (jobs out, events back through the
   Rune waker) that the app actually uses, so no file write and no keychain call ever happens on the
   frame thread.
+- **Update manifests bind `key_id` into the Ed25519 signature.** `meshly-manifest` reads the active
+  id from `MESHLY_UPDATE_KEY_ID` (default `v1`) and writes it top-level before signing;
+  `MESHLY_UPDATE_PUBKEY` is either one legacy 64-hex key (mapped to `v1`) or a comma-separated
+  `kid:64hex` trust set. Verification picks exactly the key named by the manifest's `key_id`
+  (unknown/malformed `key_id` fails closed), while a manifest without `key_id` is accepted only
+  when the trust set carries the legacy `v1` mapping. Rotation ships a client trusting old + new
+  kids before switching the signing key id, then removes the old kid.
 - **`net` and `telemetry` are the only crates that open a socket to meshly-web**, and both are
   gated on the connection mode (see [Connection model](#connection-model)). `net` owns the cookie
   jar (so the session has one home), the browser handoff and the four API calls; `app` maps its rows

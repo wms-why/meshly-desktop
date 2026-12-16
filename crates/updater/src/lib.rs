@@ -22,9 +22,11 @@ pub use install::{
     install_archive, spawn_relaunch,
 };
 pub use manifest::{
-    AssetFormat, DEFAULT_FEED_URL, DEFAULT_RELEASES_URL, EMBEDDED_PUBLIC_KEY_HEX, FeedConfig,
-    PlatformAsset, ReleaseManifest, check_redirect, current_platform, is_newer_version,
-    normalize_sha256, parse_public_key, parse_version, signing_payload, verify_asset_signature,
+    AssetFormat, DEFAULT_FEED_URL, DEFAULT_KEY_ID, DEFAULT_RELEASES_URL, EMBEDDED_PUBLIC_KEY_HEX,
+    FeedConfig, PlatformAsset, ReleaseManifest, TrustedKeys, check_redirect, current_platform,
+    is_newer_version, legacy_signing_payload, normalize_sha256, parse_public_key,
+    parse_trusted_keys, parse_version, signing_payload, validate_key_id, validate_manifest_key_id,
+    verify_asset_signature,
 };
 
 /// Why an update check, download, or installation failed.
@@ -59,6 +61,7 @@ pub struct UpdateInfo {
     pub notes: String,
     pub release_url: String,
     pub platform: Option<String>,
+    pub key_id: Option<String>,
     pub asset: Option<PlatformAsset>,
     pub target: InstallTarget,
 }
@@ -606,6 +609,7 @@ mod tests {
                         notes: String::new(),
                         release_url: String::new(),
                         platform: None,
+                        key_id: None,
                         asset: None,
                         target: InstallTarget::Blocked(InstallBlockReason::Unbundled),
                     },

@@ -4617,6 +4617,7 @@ fn preferences_update(s: &mut State) {
             notes: "Faster peer discovery and automatic desktop updates.".to_owned(),
             release_url: "https://github.com/wms-why/meshly-desktop/releases/tag/v0.2.0".to_owned(),
             platform: Some("macos-aarch64".to_owned()),
+            key_id: Some("v1".to_owned()),
             asset: Some(meshly_updater::PlatformAsset {
                 url: "https://github.com/wms-why/meshly-desktop/releases/download/v0.2.0/meshly-macos-aarch64.app.tar.gz"
                     .to_owned(),

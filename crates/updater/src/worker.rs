@@ -15,8 +15,8 @@ use crate::install::{
 };
 use crate::manifest::{
     DEFAULT_RELEASES_URL, FeedConfig, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, ReleaseManifest,
-    check_redirect, current_platform, is_newer_version, normalize_sha256, parse_public_key,
-    validate_url, verify_asset_signature,
+    check_redirect, current_platform, is_newer_version, normalize_sha256, parse_trusted_keys,
+    validate_manifest_key_id, validate_url, verify_asset_signature,
 };
 use crate::{Command, Event, UpdateError, UpdateInfo, UpdatePhase, deliver};
 
@@ -132,10 +132,13 @@ impl Worker {
                 return false;
             }
         };
-        if let Err(error) = parse_public_key(self.feed.public_key_hex.as_deref()) {
-            self.emit(Event::CheckFailed { error, silent });
-            return false;
-        }
+        let trusted_keys = match parse_trusted_keys(self.feed.public_key_hex.as_deref()) {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.emit(Event::CheckFailed { error, silent });
+                return false;
+            }
+        };
 
         if !self.enabled.load(Ordering::Relaxed) {
             return false;
@@ -159,6 +162,11 @@ impl Worker {
                 return false;
             }
         };
+
+        if let Err(error) = validate_manifest_key_id(&trusted_keys, manifest.key_id.as_deref()) {
+            self.emit(Event::CheckFailed { error, silent });
+            return false;
+        }
 
         let newer = match is_newer_version(&self.current_version, &manifest.version) {
             Ok(newer) => newer,
@@ -200,7 +208,8 @@ impl Worker {
                         return false;
                     }
                     if let Err(error) = verify_asset_signature(
-                        self.feed.public_key_hex.as_deref(),
+                        &trusted_keys,
+                        manifest.key_id.as_deref(),
                         &manifest.version,
                         plat,
                         &release_url,
@@ -236,6 +245,7 @@ impl Worker {
             notes: manifest.notes.unwrap_or_default().trim().to_owned(),
             release_url,
             platform,
+            key_id: manifest.key_id,
             asset,
             target,
         };
@@ -263,10 +273,13 @@ impl Worker {
             return false;
         }
 
-        if let Err(error) = parse_public_key(self.feed.public_key_hex.as_deref()) {
-            self.emit(Event::InstallFailed(error));
-            return false;
-        }
+        let trusted_keys = match parse_trusted_keys(self.feed.public_key_hex.as_deref()) {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.emit(Event::InstallFailed(error));
+                return false;
+            }
+        };
         if let Err(error) = validate_url(&asset.url, self.feed.allow_insecure_local) {
             self.emit(Event::InstallFailed(error));
             return false;
@@ -276,7 +289,8 @@ impl Worker {
             return false;
         }
         if let Err(error) = verify_asset_signature(
-            self.feed.public_key_hex.as_deref(),
+            &trusted_keys,
+            info.key_id.as_deref(),
             &info.version,
             &platform,
             &info.release_url,
