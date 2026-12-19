@@ -1,7 +1,7 @@
 //! The one place the meshly-web origin placeholder is spelled.
 //!
 //! `net` opens the only socket to meshly-web, so this is where the default lives — and nowhere
-//! else. It mirrors `meshly_core_common::defaults::DEFAULT_WEB_URL`, which the engine's own
+//! else. It mirrors `meshly_core_proto::defaults::DEFAULT_WEB_URL`, which the engine's own
 //! dependency spells for the control-plane side. The committed fallback is an inert `.invalid`
 //! placeholder; production origins are injected at build time via `MESHLY_DEFAULT_WEB_URL` and are
 //! never committed.

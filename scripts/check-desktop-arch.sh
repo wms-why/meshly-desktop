@@ -10,8 +10,9 @@
 #   D5  NodeID normaliser and reserved service names exist once; contract fixtures present
 #   D6  telemetry limits fixture present and telemetry caps come from it, not hard-coded
 #   D7  config-dir resolution and user-config writes live only in crates/store
+#   D8  engine deps are client/proto/config only; retired common/run_with names are absent
 #
-# All seven are hard gates: any hit exits non-zero.
+# All eight are hard gates: any hit exits non-zero.
 #
 # Works on macOS (BSD userland, Python 3.9+) and Ubuntu. Uses python3 only for
 # parsing (no `tomllib`, which needs Python 3.11+); no third-party packages.
@@ -52,6 +53,7 @@ if python3 - <<'PY'
 from pathlib import Path
 import json
 import re
+import subprocess
 import sys
 
 ROOT = Path.cwd()
@@ -832,6 +834,70 @@ def gate_d7():
         print("ok: D7 config-dir resolution and user-config writes live only in crates/store")
 
 
+# --- D8: meshly-core dependency surface and retired names ------------------
+
+def gate_d8():
+    problems = []
+    allowed = {"meshly-core-client", "meshly-core-proto", "meshly-core-config"}
+    engine_manifest = ROOT / "crates/engine/Cargo.toml"
+    if not engine_manifest.is_file():
+        problems.append("crates/engine/Cargo.toml is missing")
+    else:
+        text = strip_toml_comments(engine_manifest.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for match in re.finditer(r"\bmeshly-core-[A-Za-z0-9_-]+", line):
+                name = match.group(0)
+                if name not in allowed:
+                    problems.append(
+                        "crates/engine/Cargo.toml:%d: meshly-core dependency `%s` is not allowed "
+                        "(allowed: %s)" % (lineno, name, ", ".join(sorted(allowed)))
+                    )
+
+    banned = ("meshly_core_common", "meshly-core-common", "run_with_config_edit_commands")
+    try:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--", "crates"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        problems.append("could not list tracked crates files with git: %s" % error)
+        tracked = []
+    else:
+        tracked = [item for item in listed.stdout.decode("utf-8", "replace").split("\0") if item]
+
+    for rel in sorted(tracked):
+        if not (rel.endswith(".rs") or rel.endswith("/Cargo.toml")):
+            continue
+        path = ROOT / rel
+        if not path.is_file():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as error:
+            problems.append("%s cannot be read: %s" % (rel, error))
+            continue
+        for lineno, line in enumerate(content.splitlines(), 1):
+            for term in banned:
+                if term in line:
+                    problems.append("%s:%d: retired meshly-core name `%s`" % (rel, lineno, term))
+
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        fail(
+            "FAIL: D8 engine meshly-core deps must be client/proto/config only and tracked "
+            "crates sources must not contain meshly_core_common, meshly-core-common, or "
+            "run_with_config_edit_commands"
+        )
+    else:
+        print(
+            "ok: D8 engine meshly-core deps are client/proto/config only and retired "
+            "common/run_with names are absent"
+        )
+
+
 gate_d1()
 gate_d2()
 gate_d3()
@@ -839,6 +905,7 @@ gate_d4()
 gate_d5()
 gate_d6()
 gate_d7()
+gate_d8()
 
 sys.exit(1 if failures else 0)
 PY

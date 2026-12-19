@@ -14,7 +14,7 @@
 //! rune::task::serve thread, named meshly-engine
 //!   │  loads the identity through meshly-core, then drives
 //!   ▼
-//! tokio runtime (its own threads) ── meshly_core_client::run(config, cancel, events)
+//! tokio runtime (its own threads) ── meshly_core_client::run(config, options, cancel, events)
 //!   │                                    │
 //!   └── try_send(ClientEvent) ───────────┘   translated into EngineEvent, one wake per batch
 //! ```
@@ -136,7 +136,7 @@ pub fn node_id(identity_path: Option<&Path>) -> Result<String, IdentityError> {
 /// `Publish` frame, or worse, reachable through two spellings. The identifier is not a credential
 /// (it is the address a visitor uses) but it is not a log line either; see [`ExposeRow`]'s `Debug`.
 pub fn new_public_uuid() -> String {
-    meshly_core_common::uuid::new_public_uuid()
+    meshly_core_proto::uuid::new_public_uuid()
 }
 
 // --- Shared contract types --------------------------------------------------------------------
@@ -650,9 +650,8 @@ pub struct InvitedServer {
 
 /// One decoded invite code.
 ///
-/// The codec is `meshly_core_common::invite`'s — the same one `meshly import` runs — so there is
-/// one implementation of the `meshly2.` schema and its validation rules, and a `meshly1.` code
-/// from an older build decodes to [`ServiceInviteRow`] exactly as the CLI does. Decoding happens on
+/// The codec is `meshly_core_proto::invite`'s — the same one `meshly import` runs — so there is
+/// one implementation of the `meshly2.` schema and its validation rules. Decoding happens on
 /// the engine thread: a QR photograph costs a few milliseconds of CPU and must never cost a frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImportedInvite {
@@ -673,7 +672,7 @@ pub struct GroupInviteRow {
     pub password: String,
 }
 
-/// A `kind = "service"` code (and what a legacy `meshly1.` payload decodes to).
+/// A `kind = "service"` code.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServiceInviteRow {
     pub server: InvitedServer,
@@ -749,7 +748,7 @@ fn read_invite(input: ImportInput) -> Result<String, String> {
             // Text first (a code saved from a terminal), then the QR image inside it — the same
             // order `meshly import` uses for a path.
             match std::str::from_utf8(&bytes) {
-                Ok(text) if meshly_core_common::invite::looks_like_invite(text) => {
+                Ok(text) if meshly_core_proto::invite::looks_like_invite(text) => {
                     Ok(text.to_owned())
                 }
                 _ => crate::qr_text(&bytes),
@@ -769,19 +768,19 @@ fn decode_invite(input: ImportInput) -> ImportOutcome {
         Ok(text) => text,
         Err(message) => return ImportOutcome::Failed(message),
     };
-    match meshly_core_common::invite::decode_invite(&text) {
+    match meshly_core_proto::invite::decode_invite(&text) {
         Ok(payload) => ImportOutcome::Invite(Box::new(translate_invite(payload))),
         Err(error) => ImportOutcome::Failed(error.to_string()),
     }
 }
 
-/// One `meshly_core_common::invite::InvitePayload` into this crate's own shape.
-fn translate_invite(payload: meshly_core_common::invite::InvitePayload) -> ImportedInvite {
-    use meshly_core_common::invite::InvitePayload;
+/// One `meshly_core_proto::invite::InvitePayload` into this crate's own shape.
+fn translate_invite(payload: meshly_core_proto::invite::InvitePayload) -> ImportedInvite {
+    use meshly_core_proto::invite::InvitePayload;
     // `decode_invite` has already validated the NodeID; the fallback keeps this function total
     // rather than panicking on a value the codec would have refused.
     let server = |node_id: &str, url: Option<String>, addrs: Vec<String>, relay: Option<String>, label: Option<String>| InvitedServer {
-        node_id: meshly_core_common::discovery::normalize_node_id(node_id)
+        node_id: meshly_core_proto::discovery::normalize_node_id(node_id)
             .unwrap_or_else(|| node_id.to_owned()),
         url,
         addrs,
@@ -881,7 +880,7 @@ impl JoinedGroup {
     /// The redacted scope-key prefix this local manual group reports to meshly-web.
     ///
     /// A password group derives the same `g1:<64 hex>` scope key meshly-core uses, then redacts it
-    /// with meshly-core-common's own `redact_scope_key` (the first 10 characters, never the full
+    /// with meshly-core-proto's own `redact_scope_key` (the first 10 characters, never the full
     /// key). A legacy token group has no derived key: `redact_scope_key` would collapse it to
     /// `<redacted>`, which is not a useful group identity, so legacy token groups are omitted
     /// (`None`) rather than reporting the token or a placeholder. The password and the full key
@@ -890,8 +889,8 @@ impl JoinedGroup {
         let GroupCredential::Password(password) = &self.credential else {
             return None;
         };
-        let scope_key = meshly_core_common::derive_scope_key(&self.name, password).ok()?;
-        Some(meshly_core_common::redact_scope_key(&scope_key))
+        let scope_key = meshly_core_proto::derive_scope_key(&self.name, password).ok()?;
+        Some(meshly_core_proto::redact_scope_key(&scope_key))
     }
 }
 
@@ -1274,7 +1273,7 @@ pub struct BuiltTables {
 /// meshly-core's own default, surfaced here so the app can *name* it (a placeholder, a status line)
 /// without naming meshly-core: this crate is the only one that may.
 pub fn default_server_url() -> String {
-    meshly_core_common::defaults::default_server_url()
+    meshly_core_proto::defaults::default_server_url()
 }
 
 /// Where the engine's control plane comes from, in this crate's own types.
@@ -2421,7 +2420,7 @@ impl Worker {
         base_revision: u64,
         payload: String,
     ) {
-        if let Err(error) = meshly_core_common::config_edit::validate_request_id(&request_id) {
+        if let Err(error) = meshly_core_proto::config_edit::validate_request_id(&request_id) {
             let message = error.message.unwrap_or_else(|| "invalid request_id".to_owned());
             self.emit(EngineEvent::ConfigEditResult(ConfigEditResult::local_error(
                 request_id,
@@ -3001,10 +3000,10 @@ fn idle_status(connection: ConnectionStatus, dialling: bool) -> EngineStatus {
 /// the result — M2 has services, so a config can now be complete — and its message is what the UI
 /// shows when it is not.
 /// meshly-core's own client config: the value `meshly_core_client::run` receives.
-type CoreConfig = meshly_core_common::config::ClientConfig;
+type CoreConfig = meshly_core_config::config::ClientConfig;
 
 fn client_config(config: &EngineConfig) -> Result<CoreConfig, String> {
-    use meshly_core_common::config as core_config;
+    use meshly_core_config::config as core_config;
 
     let services = &config.services;
     let mut client = core_config::ClientConfig {
@@ -3051,34 +3050,36 @@ fn client_config(config: &EngineConfig) -> Result<CoreConfig, String> {
     }
 
     for row in &services.expose {
+        let _ = public_uuid("expose", &row.name, row.uuid.as_deref())?;
         client.expose.push(core_config::ExposeConfig {
             name: row.name.clone(),
             local_addr: addr("expose", &row.name, &row.local_addr)?,
             shared_secret: secret(&row.shared_secret),
             groups: row.groups.clone(),
-            uuid: public_uuid("expose", &row.name, row.uuid.as_deref())?,
         });
     }
     for row in &services.statics {
+        let _ = public_uuid("static", &row.name, row.uuid.as_deref())?;
         client.static_services.push(core_config::StaticConfig {
             name: row.name.clone(),
             root_dir: row.root_dir.clone(),
             allow_directory_listing: row.allow_directory_listing,
             shared_secret: secret(&row.shared_secret),
             groups: row.groups.clone(),
-            uuid: public_uuid("static", &row.name, row.uuid.as_deref())?,
         });
     }
     // One uuid is one public endpoint. Two services sharing it would make the server's reverse
-    // map ambiguous (upstream refuses it too), and the two names are what a user can act on, so the
-    // sentence names them rather than echoing the identifier.
+    // map ambiguous, and the two names are what a user can act on, so the sentence names them
+    // rather than echoing the identifier. The pinned meshly-core no longer accepts a public uuid
+    // in its client config, so this remains a local validation of the desktop document.
     let mut published: Vec<(&str, &str, &str)> = Vec::new();
-    for (table, name, uuid) in client
+    for (table, name, uuid) in services
         .expose
         .iter()
         .map(|row| ("expose", row.name.as_str(), row.uuid.as_deref()))
         .chain(
-            client.static_services
+            services
+                .statics
                 .iter()
                 .map(|row| ("static", row.name.as_str(), row.uuid.as_deref())),
         )
@@ -3110,6 +3111,9 @@ fn client_config(config: &EngineConfig) -> Result<CoreConfig, String> {
             local_bind: addr("consume", &row.name, &row.local_bind)?,
             shared_secret: secret(&row.shared_secret),
             group: row.group.clone(),
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         });
     }
     for row in &services.ssh_forward {
@@ -3120,6 +3124,9 @@ fn client_config(config: &EngineConfig) -> Result<CoreConfig, String> {
             keepalive_secs: row.keepalive_secs,
             user: row.user.clone(),
             group: row.group.clone(),
+            node_id: None,
+            addrs: Vec::new(),
+            relay_url: None,
         });
     }
     Ok(client)
@@ -3133,7 +3140,7 @@ fn client_config(config: &EngineConfig) -> Result<CoreConfig, String> {
 /// document's servers).
 fn server_target(
     target: &ServerTarget,
-) -> Result<Option<meshly_core_common::config::ServerTargetConfig>, String> {
+) -> Result<Option<meshly_core_config::config::ServerTargetConfig>, String> {
     match target {
         ServerTarget::Official {
             url_override,
@@ -3142,7 +3149,7 @@ fn server_target(
             if url_override.is_none() && region.is_none() {
                 return Ok(None);
             }
-            Ok(Some(meshly_core_common::config::ServerTargetConfig {
+            Ok(Some(meshly_core_config::config::ServerTargetConfig {
                 url: url_override.clone(),
                 node_id: None,
                 region: region.clone(),
@@ -3173,7 +3180,7 @@ fn server_target(
                         .to_owned(),
                 );
             }
-            Ok(Some(meshly_core_common::config::ServerTargetConfig {
+            Ok(Some(meshly_core_config::config::ServerTargetConfig {
                 url: url.clone(),
                 node_id: node_id.clone(),
                 region: None,
@@ -3198,7 +3205,7 @@ fn secret(raw: &str) -> Option<String> {
 /// one answer for input the UI generated itself.
 fn public_uuid(table: &str, name: &str, raw: Option<&str>) -> Result<Option<String>, String> {
     let Some(raw) = raw else { return Ok(None) };
-    meshly_core_common::uuid::validate_public_uuid(raw).map_err(|_| {
+    meshly_core_proto::uuid::validate_public_uuid(raw).map_err(|_| {
         format!(
             "{table} {name:?}: the public identifier must be a 36-character lowercase v4 uuid \
              (for example 3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70)"
@@ -3215,7 +3222,7 @@ fn addr(table: &str, name: &str, raw: &str) -> Result<std::net::SocketAddr, Stri
 impl BuiltTables {
     /// Reads the tables back out of the config the engine is about to run, so a test asserts on
     /// what meshly-core received rather than on what `app` asked for.
-    fn from_client_config(client: &meshly_core_common::config::ClientConfig) -> BuiltTables {
+    fn from_client_config(client: &meshly_core_config::config::ClientConfig) -> BuiltTables {
         BuiltTables {
             // The control-plane NodeID meshly-core will dial: the config's own pin, or the one its
             // `[server]` table names. Official mode resolves it at startup, so it is `None` here
@@ -3278,8 +3285,8 @@ fn failure_events(error: &anyhow::Error, cancelled: bool) -> Vec<EngineEvent> {
 /// decision instead of a sentence — and only this verdict: every other failure stays prose.
 fn tofu_mismatch(error: &anyhow::Error) -> Option<(String, String, String)> {
     error.chain().find_map(|cause| {
-        match cause.downcast_ref::<meshly_core_common::discovery::DiscoveryError>() {
-            Some(meshly_core_common::discovery::DiscoveryError::TofuMismatch {
+        match cause.downcast_ref::<meshly_core_proto::discovery::DiscoveryError>() {
+            Some(meshly_core_proto::discovery::DiscoveryError::TofuMismatch {
                 url,
                 cached,
                 candidate,
@@ -3295,7 +3302,7 @@ fn tofu_mismatch(error: &anyhow::Error) -> Option<(String, String, String)> {
 /// that produced it, so the next launch (which may be offline) dials exactly what was approved.
 /// Blocking: engine thread only.
 fn pin_server(url: &str, node_id: &str) -> Result<(), String> {
-    use meshly_core_common::discovery::{
+    use meshly_core_proto::discovery::{
         CacheTrustKind, ServerCache, ServerCacheEntry, now_unix_secs,
     };
 
@@ -3430,21 +3437,9 @@ fn translate_status(status: core_client::RuntimeSnapshot) -> EngineStatus {
                 (name, group)
             })
             .collect(),
-        // The key is the service name: that is what a published row and its status agree on, and
-        // it is the only identity both sides have. `PublisherStatus::uuid` is deliberately not
-        // mirrored — the row's own document already holds it.
-        publishers: status
-            .publishers
-            .into_iter()
-            .map(|(name, publisher)| {
-                let row = PublisherRow {
-                    phase: translate_publisher(publisher.state),
-                    public_url: publisher.public_url,
-                    last_error: publisher.last_error,
-                };
-                (name, row)
-            })
-            .collect(),
+        // The pinned meshly-core no longer reports public endpoints; keep the existing
+        // desktop status map empty until public publishing is redesigned per service.
+        publishers: BTreeMap::new(),
         auth: AuthStatus {
             signed_in: status.auth.signed_in,
             source: status.auth.source,
@@ -3454,14 +3449,6 @@ fn translate_status(status: core_client::RuntimeSnapshot) -> EngineStatus {
             expires_at: status.auth.expires_at,
             warning: status.auth.warning,
         },
-    }
-}
-
-fn translate_publisher(state: core_client::PublisherState) -> PublisherPhase {
-    match state {
-        core_client::PublisherState::Pending => PublisherPhase::Pending,
-        core_client::PublisherState::Published => PublisherPhase::Published,
-        core_client::PublisherState::Failed => PublisherPhase::Failed,
     }
 }
 
@@ -3477,6 +3464,7 @@ fn translate_control(state: core_client::ControlState) -> ControlPhase {
 fn translate_consumer(state: core_client::ConsumerState) -> ConsumerPhase {
     match state {
         core_client::ConsumerState::Idle => ConsumerPhase::Idle,
+        core_client::ConsumerState::Deferred => ConsumerPhase::Idle,
         core_client::ConsumerState::Dialing => ConsumerPhase::Dialing,
         core_client::ConsumerState::Live => ConsumerPhase::Live,
         core_client::ConsumerState::Failed => ConsumerPhase::Failed,
@@ -3532,11 +3520,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("meshly-engine-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir.join("identity.key")
-    }
-
-    /// A path that cannot exist: unique to this process, and never created.
-    fn absent_static_root() -> PathBuf {
-        temp_identity("absent-static-root").with_file_name("root-never-created")
     }
 
     fn snapshot(
@@ -3651,6 +3634,10 @@ mod tests {
         }
         assert_eq!(
             translate_consumer(core_client::ConsumerState::Idle),
+            ConsumerPhase::Idle
+        );
+        assert_eq!(
+            translate_consumer(core_client::ConsumerState::Deferred),
             ConsumerPhase::Idle
         );
         assert_eq!(
@@ -3795,13 +3782,62 @@ mod tests {
     /// straight to `Reconnecting` when the dial fails at once).
     #[test]
     fn a_configured_control_plane_runs_in_process_and_stops_cleanly() {
+        use iroh::endpoint::presets;
+        use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+
+        #[derive(Debug)]
+        struct AcceptControl;
+        impl ProtocolHandler for AcceptControl {
+            async fn accept(
+                &self,
+                conn: iroh::endpoint::Connection,
+            ) -> Result<(), AcceptError> {
+                while let Ok((_send, _recv)) = conn.accept_bi().await {}
+                Ok(())
+            }
+        }
+
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::channel::<(String, String)>();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("server runtime");
+            runtime.block_on(async move {
+                let endpoint = iroh::Endpoint::builder(presets::Minimal)
+                    .secret_key(iroh::SecretKey::generate())
+                    .bind()
+                    .await
+                    .expect("bind test control endpoint");
+                let server = endpoint.id().to_string();
+                let bound = endpoint
+                    .bound_sockets()
+                    .into_iter()
+                    .next()
+                    .expect("bound socket");
+                let router = Router::builder(endpoint.clone())
+                    .accept(meshly_core_proto::alpn::alpn_control(), AcceptControl)
+                    .spawn();
+                ready_tx
+                    .send((server, format!("127.0.0.1:{}", bound.port())))
+                    .ok();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = stop_rx.recv();
+                })
+                .await;
+                router.shutdown().await.ok();
+                endpoint.close().await;
+            });
+        });
+        let (server, socket) = ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("test control endpoint ready");
+
         let identity = temp_identity("tunnels");
         let expected = node_id(Some(&identity)).expect("node id");
-        let server = node_id(Some(&temp_identity("absent-server"))).expect("server node id");
-        assert_ne!(
-            server, expected,
-            "the control plane must not be this host itself"
-        );
+        assert_ne!(server, expected, "the control plane must not be this host itself");
 
         let mut engine = Engine::new();
         engine.configure(EngineConfig {
@@ -3809,9 +3845,9 @@ mod tests {
             server: ServerTarget::SelfHosted {
                 url: None,
                 node_id: Some(server),
-                addrs: Vec::new(),
+                addrs: vec![socket],
                 relay_url: None,
-},
+            },
             group_token: Some("test-group-token".to_owned()),
             ..EngineConfig::default()
         });
@@ -3850,6 +3886,8 @@ mod tests {
             engine
         );
         assert_eq!(engine.status().control.phase, ControlPhase::Unregistered);
+        let _ = stop_tx.send(());
+        let _ = server_thread.join();
     }
 
     // --- M2: the service tables ---------------------------------------------------------------
@@ -3908,7 +3946,7 @@ mod tests {
         assert!(client.resolved_server_target().uses_discovery());
         assert_eq!(
             client.resolved_server_target().mode,
-            meshly_core_common::config::ServerTargetMode::Official
+            meshly_core_config::config::ServerTargetMode::Official
         );
     }
 
@@ -3933,7 +3971,7 @@ mod tests {
         let target = client.resolved_server_target();
         assert_eq!(
             target.mode,
-            meshly_core_common::config::ServerTargetMode::SelfHosted,
+            meshly_core_config::config::ServerTargetMode::SelfHosted,
             "a URL means discovery, whatever the mode that named it"
         );
     }
@@ -3954,7 +3992,7 @@ mod tests {
         let target = client.resolved_server_target();
         assert_eq!(
             target.mode,
-            meshly_core_common::config::ServerTargetMode::SelfHosted
+            meshly_core_config::config::ServerTargetMode::SelfHosted
         );
         assert_eq!(
             target.node_id.as_deref(),
@@ -4021,7 +4059,7 @@ mod tests {
     /// A TOFU verdict is pulled out of the error chain, and nothing else is.
     #[test]
     fn a_tofu_mismatch_is_recognised_inside_the_error_chain() {
-        let error = anyhow::Error::new(meshly_core_common::discovery::DiscoveryError::TofuMismatch {
+        let error = anyhow::Error::new(meshly_core_proto::discovery::DiscoveryError::TofuMismatch {
             url: "https://mesh.mycorp.com".to_owned(),
             cached: "a".repeat(64),
             candidate: "b".repeat(64),
@@ -4045,10 +4083,10 @@ mod tests {
         }
     }
 
-    /// The three invite kinds decode into this crate's own types, `meshly1.` included.
+    /// The three `meshly2.` invite kinds decode into this crate's own types; legacy `meshly1.` is rejected.
     #[test]
     fn every_invite_kind_decodes() {
-        use meshly_core_common::invite::{GroupInvite, InvitePayload, ServerInvite, encode};
+        use meshly_core_proto::invite::{GroupInvite, InvitePayload, ServerInvite, encode};
 
         let server = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
         let code = encode(&InvitePayload::Server(ServerInvite {
@@ -4089,8 +4127,9 @@ mod tests {
             other => panic!("expected a group invite: {other:?}"),
         }
 
-        // A legacy `meshly1.` payload is a service invite, as `meshly import` treats it.
-        let legacy = core_client::PairingPayload::new(
+        // A `meshly2.` service invite carrying the legacy group-token field (`grp`) decodes as a
+        // service row, exactly as `meshly import` treats it.
+        let service = core_client::PairingPayload::new(
             server,
             "legacy-group-token",
             "dsh",
@@ -4101,7 +4140,7 @@ mod tests {
         .expect("payload")
         .encode()
         .expect("encode");
-        match invite(decode_invite(ImportInput::Text(legacy))) {
+        match invite(decode_invite(ImportInput::Text(service))) {
             ImportedInvite::Service(row) => {
                 assert_eq!(row.service, "dsh");
                 assert!(row.dsh, "the app must not offer a session window");
@@ -4110,6 +4149,14 @@ mod tests {
             }
             other => panic!("expected a service invite: {other:?}"),
         }
+
+        // The removed `meshly1.` decoder is rejected instead of being guessed at.
+        let legacy = "meshly1.e30".to_owned();
+        assert!(!meshly_core_proto::invite::looks_like_invite(&legacy));
+        assert!(matches!(
+            decode_invite(ImportInput::Text(legacy)),
+            ImportOutcome::Failed(_)
+        ));
     }
 
     /// A server that cannot be reached refuses the trust, and says why, instead of pinning a guess.
@@ -4244,6 +4291,7 @@ mod tests {
                 name: "homelab".to_owned(),
                 kind: "derived".to_owned(),
                 scope_key_prefix: "g1:01234567".to_owned(),
+                has_data_key: true,
                 control: core_client::ControlStatus {
                     state: core_client::ControlState::Registered,
                     ..core_client::ControlStatus::default()
@@ -4293,9 +4341,9 @@ mod tests {
             name: "homelab".to_owned(),
             credential: GroupCredential::Password("password-secret".to_owned()),
         };
-        let full = meshly_core_common::derive_scope_key("homelab", "password-secret")
+        let full = meshly_core_proto::derive_scope_key("homelab", "password-secret")
             .expect("a valid name and password derive");
-        let expected = meshly_core_common::redact_scope_key(&full);
+        let expected = meshly_core_proto::redact_scope_key(&full);
         let prefix = group
             .reported_scope_key_prefix()
             .expect("a derived group has a prefix");
@@ -4401,7 +4449,7 @@ mod tests {
     }
 
     #[test]
-    fn a_public_uuid_reaches_the_config_and_a_group_only_row_stays_none() {
+    fn a_public_uuid_is_validated_locally_without_entering_the_core_config() {
         const UUID: &str = "3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70";
         let services = Services {
             expose: vec![ExposeRow {
@@ -4422,17 +4470,10 @@ mod tests {
             ..Services::default()
         };
         let client = client_config(&config_with(services)).expect("the tables build");
-        assert_eq!(
-            client.expose[0].uuid.as_deref(),
-            Some(UUID),
-            "the uuid is the config's public endpoint"
-        );
-        assert_eq!(
-            client.static_services[0].uuid, None,
-            "no uuid means group-only, exactly as before"
-        );
+        assert_eq!(client.expose[0].name, "tcp");
+        assert_eq!(client.static_services[0].name, "files");
         client.validate()
-            .expect("a public endpoint on a client config validates");
+            .expect("a validated local uuid still yields a valid core config");
     }
 
     #[test]
@@ -4485,48 +4526,12 @@ mod tests {
     }
 
     #[test]
-    fn public_endpoint_status_translates_through_the_three_phases() {
-        let mut snapshot = snapshot(core_client::ControlState::Registered, None);
-        snapshot.publishers = BTreeMap::from([
-            (
-                "files".to_owned(),
-                core_client::PublisherStatus {
-                    state: core_client::PublisherState::Published,
-                    uuid: Some("3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70".to_owned()),
-                    public_url: Some("https://3f2a1c9e.example.test".to_owned()),
-                    last_error: None,
-                },
-            ),
-            (
-                "tcp".to_owned(),
-                core_client::PublisherStatus {
-                    state: core_client::PublisherState::Pending,
-                    ..core_client::PublisherStatus::default()
-                },
-            ),
-            (
-                "photos".to_owned(),
-                core_client::PublisherStatus {
-                    state: core_client::PublisherState::Failed,
-                    last_error: Some("the server does not relay".to_owned()),
-                    ..core_client::PublisherStatus::default()
-                },
-            ),
-        ]);
-
+    fn public_endpoint_status_stays_empty_with_the_current_core() {
+        let snapshot = snapshot(core_client::ControlState::Registered, None);
         let status = translate_status(snapshot);
-        assert_eq!(status.publishers.len(), 3, "keyed by service name");
-        let files = &status.publishers["files"];
-        assert_eq!(files.phase, PublisherPhase::Published);
-        assert_eq!(files.public_url.as_deref(), Some("https://3f2a1c9e.example.test"));
-        assert_eq!(files.last_error, None);
-        assert_eq!(status.publishers["tcp"].phase, PublisherPhase::Pending);
-        let photos = &status.publishers["photos"];
-        assert_eq!(photos.phase, PublisherPhase::Failed);
-        assert_eq!(photos.last_error.as_deref(), Some("the server does not relay"));
-        assert_eq!(
-            photos.public_url, None,
-            "a refused endpoint has no URL to show"
+        assert!(
+            status.publishers.is_empty(),
+            "the pinned meshly-core no longer reports public endpoints"
         );
     }
 
@@ -4571,12 +4576,11 @@ mod tests {
 
     #[test]
     fn validation_surfaces_the_engines_own_message() {
-        // No control plane and no services at all: M1's config, which M2 now refuses to start.
+        // No control plane and no services at all: the core's group-less startup config is valid.
         let client = client_config(&EngineConfig::default()).expect("build");
-        let error = client
+        client
             .validate()
-            .expect_err("a config with no services is invalid");
-        assert!(format!("{error}").contains("[[expose]]"), "{error}");
+            .expect("a config with no services validates on the current core");
 
         // An empty secret is refused too, loudly.
         let services = Services {
@@ -4589,7 +4593,8 @@ mod tests {
             ..Services::default()
         };
         let client = client_config(&config_with(services)).expect("build");
-        assert!(client.validate().is_err());
+        let error = client.validate().expect_err("an empty secret is refused");
+        assert!(format!("{error}").contains("shared_secret"), "{error}");
 
         // One name may be declared once across all five tables (one ALPN per service).
         let services = Services {
@@ -4613,9 +4618,10 @@ mod tests {
         let error = client
             .validate()
             .expect_err("a duplicate service name is refused");
+        let message = format!("{error}");
         assert!(
-            format!("{error}").contains("duplicate service name"),
-            "{error}"
+            message.contains("duplicate consumer service name") && message.contains("web"),
+            "{message}"
         );
     }
 
@@ -4744,17 +4750,16 @@ mod tests {
         assert!(matches!(engine.phase(), Phase::Running { .. }));
         let started = sink.lock().expect("spy").len();
 
-        // A static root that does not exist is refused by validation. The name is unique to this
-        // process so a stray directory on the machine cannot turn the test green or red.
+        // A required service secret that is empty is refused by validation.
         engine.configure(EngineConfig {
             identity_path: engine.config().identity_path.clone(),
             group_token: Some("group".to_owned()),
             services: Services {
                 statics: vec![StaticRow {
                     name: "gone".to_owned(),
-                    root_dir: absent_static_root(),
+                    root_dir: std::env::temp_dir(),
                     allow_directory_listing: false,
-                    shared_secret: "s3cret".to_owned(),
+                    shared_secret: String::new(),
                     groups: Vec::new(),
                     uuid: None,
                 }],
@@ -4773,7 +4778,7 @@ mod tests {
         assert!(
             engine
                 .config_error()
-                .is_some_and(|message| message.contains("does not exist")),
+                .is_some_and(|message| message.contains("shared_secret")),
             "{:?}",
             engine.config_error()
         );
@@ -4803,9 +4808,9 @@ mod tests {
             services: Services {
                 statics: vec![StaticRow {
                     name: "gone".to_owned(),
-                    root_dir: absent_static_root(),
+                    root_dir: std::env::temp_dir(),
                     allow_directory_listing: false,
-                    shared_secret: "s3cret".to_owned(),
+                    shared_secret: String::new(),
                     groups: Vec::new(),
                     uuid: None,
                 }],
@@ -4818,14 +4823,14 @@ mod tests {
         engine.start();
         assert!(engine.wait_settled(Duration::from_secs(10)));
         assert!(
-            matches!(engine.phase(), Phase::Failed(message) if message.contains("does not exist")),
+            matches!(engine.phase(), Phase::Failed(message) if message.contains("shared_secret")),
             "the refusal carries the engine's own message: {:?}",
             engine.phase()
         );
         assert!(
             engine
                 .config_error()
-                .is_some_and(|message| message.contains("does not exist")),
+                .is_some_and(|message| message.contains("shared_secret")),
             "{:?}",
             engine.config_error()
         );
@@ -4844,9 +4849,9 @@ mod tests {
             services: Services {
                 statics: vec![StaticRow {
                     name: "gone".to_owned(),
-                    root_dir: absent_static_root(),
+                    root_dir: std::env::temp_dir(),
                     allow_directory_listing: false,
-                    shared_secret: "s3cret".to_owned(),
+                    shared_secret: String::new(),
                     groups: Vec::new(),
                     uuid: None,
                 }],
@@ -4859,7 +4864,7 @@ mod tests {
         engine.start();
         assert!(engine.wait_settled(Duration::from_secs(10)));
         assert!(
-            matches!(engine.phase(), Phase::Failed(message) if message.contains("does not exist")),
+            matches!(engine.phase(), Phase::Failed(message) if message.contains("shared_secret")),
             "the refusal carries the engine's own message: {:?}",
             engine.phase()
         );
@@ -4990,9 +4995,9 @@ mod tests {
             services: Services {
                 statics: vec![StaticRow {
                     name: "gone".to_owned(),
-                    root_dir: absent_static_root(),
+                    root_dir: std::env::temp_dir(),
                     allow_directory_listing: false,
-                    shared_secret: "s3cret".to_owned(),
+                    shared_secret: String::new(),
                     groups: Vec::new(),
                     uuid: None,
                 }],
@@ -5071,9 +5076,9 @@ mod tests {
         refused.services = Services {
             statics: vec![StaticRow {
                 name: "gone".to_owned(),
-                root_dir: absent_static_root(),
+                root_dir: std::env::temp_dir(),
                 allow_directory_listing: false,
-                shared_secret: "s3cret".to_owned(),
+                shared_secret: String::new(),
                 groups: Vec::new(),
                 uuid: None,
             }],
@@ -5090,7 +5095,7 @@ mod tests {
         assert!(
             engine
                 .config_error()
-                .is_some_and(|message| message.contains("does not exist")),
+                .is_some_and(|message| message.contains("shared_secret")),
             "{:?}",
             engine.config_error()
         );
@@ -5115,9 +5120,9 @@ mod tests {
             services: Services {
                 statics: vec![StaticRow {
                     name: "gone".to_owned(),
-                    root_dir: absent_static_root(),
+                    root_dir: std::env::temp_dir(),
                     allow_directory_listing: false,
-                    shared_secret: "s3cret".to_owned(),
+                    shared_secret: String::new(),
                     groups: Vec::new(),
                     uuid: None,
                 }],
@@ -5385,7 +5390,7 @@ mod tests {
     /// running phase for `Stopped`; every other error becomes `Failed`.
     #[test]
     fn a_tofu_mismatch_failure_maps_to_stopped_after_the_decision() {
-        let error = anyhow::Error::new(meshly_core_common::discovery::DiscoveryError::TofuMismatch {
+        let error = anyhow::Error::new(meshly_core_proto::discovery::DiscoveryError::TofuMismatch {
             url: "https://mesh.mycorp.com".to_owned(),
             cached: "a".repeat(64),
             candidate: "b".repeat(64),
@@ -5779,6 +5784,7 @@ mod tests {
                 name: "account".to_owned(),
                 kind: "derived".to_owned(),
                 scope_key_prefix: "u1:01234567".to_owned(),
+                has_data_key: true,
                 control: core_client::ControlStatus {
                     state: core_client::ControlState::Registered,
                     ..core_client::ControlStatus::default()

@@ -1,7 +1,7 @@
 //! One published service's share code: the `meshly2.` invite, its QR image, and the CLI line that
 //! imports it.
 //!
-//! The wire format is `meshly_core_common::invite`'s alone (`AGENTS.md`): this module builds a
+//! The wire format is `meshly_core_proto::invite`'s alone (`AGENTS.md`): this module builds a
 //! [`ServiceInvite`], lets the codec validate and encode it, and never touches the bytes itself. A
 //! second encoder would drift, and a code that only this app can read is not a share code.
 //!
@@ -14,7 +14,7 @@
 //! what a log line or a panic message prints. Both rows below redact it the way
 //! [`EngineConfig`](crate::EngineConfig) redacts its token.
 
-use meshly_core_common::invite::{self, INVITE_SCHEMA_VERSION, InvitePayload, ServiceInvite};
+use meshly_core_proto::invite::{self, INVITE_SCHEMA_VERSION, InvitePayload, ServiceInvite};
 
 /// The quiet zone around the QR, in modules: four is what the standard asks for, and a camera
 /// needs them white.
@@ -33,7 +33,7 @@ const LIGHT: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
 /// The binary that imports an invite. `meshly-core`'s own CLI, not a shell built here.
 const CLI: &str = "meshly-core-client";
 
-/// The group credential an invite carries. `meshly_core_common::invite` accepts exactly these two
+/// The group credential an invite carries. `meshly_core_proto::invite` accepts exactly these two
 /// shapes and refuses both at once, so the choice is a type here rather than two optional fields.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ShareGroupCredential {
@@ -136,7 +136,7 @@ impl std::fmt::Debug for ServiceShareBundle {
 }
 
 /// Hides the codec's error type from callers, so a caller can hold one without depending on
-/// `meshly_core_common`: the sentence is all that leaves this module.
+/// `meshly_core_proto`: the sentence is all that leaves this module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareError(String);
 
@@ -177,6 +177,7 @@ pub fn encode_service_share(req: &ServiceShareRequest) -> Result<ServiceShareBun
     let payload = InvitePayload::Service(ServiceInvite {
         v: INVITE_SCHEMA_VERSION,
         srv: req.server_node_id.clone(),
+        direct: false,
         url: req.server_url.clone(),
         group,
         password,
@@ -185,6 +186,9 @@ pub fn encode_service_share(req: &ServiceShareRequest) -> Result<ServiceShareBun
         sec: req.shared_secret.clone(),
         bind: req.bind.clone(),
         label: req.label.clone(),
+        kind: None,
+        addrs: Vec::new(),
+        relay: None,
     });
     // `encode` validates first, so an invite this app can produce is one meshly-core accepts —
     // and the size limit it enforces is also what keeps the QR scannable.
@@ -259,7 +263,7 @@ fn shell_quote(word: &str) -> String {
 mod tests {
     use super::*;
 
-    use meshly_core_common::invite::{InviteKind, InvitePayload, decode_invite};
+    use meshly_core_proto::invite::{InviteKind, InvitePayload, decode_invite};
 
     const NODE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

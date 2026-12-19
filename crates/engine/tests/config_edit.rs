@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, SecretKey};
-use meshly_core_common::alpn::alpn_control;
-use meshly_core_common::protocol::{
+use meshly_core_proto::alpn::alpn_control;
+use meshly_core_proto::protocol::{
     ConfigEditRequest, ConfigEditResult, DiscoverOk, Frame, HelloOk, PeerInfo,
 };
 use tokio::io::AsyncWriteExt;

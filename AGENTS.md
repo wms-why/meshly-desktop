@@ -98,10 +98,10 @@ Bumping:
   the engine and surfaces as `EngineEvent::TofuMismatch`; only `Command::TrustServer` re-fetches,
   verifies, pins as TOFU and reconnects. Nothing in the app moves a pin silently, and
   `EngineStatus::connection` reports meshly-core's own `mode` / `source` / `trust` words unchanged.
-- **Invites go through meshly-core's codec.** `meshly_core_common::invite` decodes `meshly2.` and
-  legacy `meshly1.` server / group / service codes; the engine translates them into its own types
-  and `State::import_invite` applies them, refusing a code that names a *different* self-hosted
-  server unless the user switches explicitly.
+- **Invites go through meshly-core's codec.** `meshly_core_proto::invite` decodes `meshly2.`
+  server / group / service codes and rejects the removed `meshly1.` prefix; the engine translates
+  them into its own types and `State::import_invite` applies them, refusing a code that names a
+  *different* self-hosted server unless the user switches explicitly.
 - **`net` and `telemetry` are the only crates that open a socket to meshly-web**, and `store` owns
   every keychain and file call. A view or a handler that wants either queues a command; it never
   does the I/O.

@@ -410,14 +410,15 @@ cannot drift with the engine's history:
 | | |
 |---|---|
 | Repository | `https://github.com/wms-why/meshly-core` |
-| **Pinned rev** | **`61c873afdc4005f0dc56958042e643f96bf1540c`** (meshly-core `main`) |
-| Features | `meshly-core-client` with `default-features = false, features = ["pair-image", "discovery"]` |
+| **Pinned rev** | **`e45e16e034f0cb16e102a0f09425199ac32ca370`** (meshly-core `main`) |
+| Features | `meshly-core-client` with `default-features = false, features = ["pair-image", "discovery"]`, plus `meshly-core-proto` and `meshly-core-config` with `default-features = false` |
 
-The rev is the commit that carries the connection model (`common::defaults`, `common::discovery`,
-`common::invite`, `[server]`, `meshly import` / `meshly server …`, the server's discovery
-endpoint). It is a **rev**, not a branch: a client build must not drift with the engine's history.
-Bumping it is its own change — remove the old rev from both lines of `crates/engine/Cargo.toml`,
-run `cargo build && cargo test`, and update the row above in the same commit.
+The rev is the commit that carries the connection model (`meshly_core_proto::{defaults, discovery,
+invite}`, `meshly_core_config`, `[server]`, `meshly import` / `meshly server …`, the server's
+discovery endpoint). It is a **rev**, not a branch: a client build must not drift with the engine's
+history. Bumping it is its own change — remove the old rev from all three meshly-core dependency
+lines of `crates/engine/Cargo.toml`, run `cargo build && cargo test`, and update the row above in
+the same commit.
 
 `Cargo.lock` also pins the **iroh family to `1.0.3`** (`iroh`, `iroh-relay`, `iroh-dns`,
 `iroh-base`), the versions meshly-core's own lock uses. Cargo would otherwise resolve `iroh 1.6`,
@@ -425,10 +426,10 @@ and a client on 1.6 cannot reach a `meshly-core-server` built on 1.0: every cont
 times out. If you `cargo update`, keep that family where it is — `crates/engine/tests/live_server.rs`
 is what notices when it drifts.
 
-That rev carries the `[lib]` target this repo needs (`meshly_core_client::run`, `node_id`,
-`load_identity`, `pair`, plus `discovery` and `invite` for the connection model) and installs no
-global tracing subscriber, so the app keeps its own
-logging. `node_id` returns iroh's canonical form, 64-char lowercase hex — the same string
+That rev carries the library targets this repo needs (`meshly_core_client::run` with
+`EngineOptions`, `node_id`, `load_identity`, `pair`, plus `meshly_core_proto::{discovery, invite}`
+and `meshly_core_config` for the connection model) and installs no global tracing subscriber, so
+the app keeps its own logging. `node_id` returns iroh's canonical form, 64-char lowercase hex — the same string
 `meshly-core-client id` prints; `meshly-core-client id --base32` prints the unpadded base32 form of
 the same key. Bumping it is its own change with `cargo build && cargo test`; the Rune pin is
 unrelated (`scripts/check_rune_pins.py` only checks Rune).

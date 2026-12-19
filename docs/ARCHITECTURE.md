@@ -106,7 +106,7 @@ the frame after the browser callback shows the account.
 ```text
 UI thread ── Job::Start(config) ──▶ rune::task::serve thread `meshly-engine`
                                        │  meshly_core_client::node_id(identity_path)   (blocking file read)
-                                       │  meshly_core_client::run(config, cancel, events)  (own tokio)
+                                       │  meshly_core_client::run(config, options, cancel, events)  (own tokio)
                                        ▼
                               tokio runtime threads `meshly-engine-io`
                                        │  try_send(ClientEvent)
@@ -418,9 +418,9 @@ Preferences card, and is the only thing the app needs to know about servers.
   `DiscoveryError::TofuMismatch` stops the engine and becomes `EngineEvent::TofuMismatch`, which
   Overview and Preferences render with both fingerprints; only `Command::TrustServer` re-fetches,
   verifies, pins as TOFU and reconnects.
-- **Invites come from meshly-core's codec.** `meshly_core_common::invite` decodes `meshly2.` (and
-  legacy `meshly1.`) `server` / `group` / `service` codes — text, file, clipboard image or dropped
-  image — on the engine thread. `State::import_invite` applies the result, keeps a group password in
+- **Invites come from meshly-core's codec.** `meshly_core_proto::invite` decodes `meshly2.`
+  `server` / `group` / `service` codes — text, file, clipboard image or dropped image — on the
+  engine thread. `State::import_invite` applies the result, keeps a group password in
   the keychain, and refuses a code naming a *different* self-hosted server unless the user switches
   explicitly (the card says which).
 

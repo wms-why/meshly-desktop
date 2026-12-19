@@ -192,7 +192,7 @@ static CONSOLE_MAX: AtomicU8 = AtomicU8::new(3);
 
 /// The default filter for a normal app run: the core's own targets and the desktop's at `INFO+`,
 /// third-party crates only when they complain. `RUST_LOG` overrides it.
-const DEFAULT_FILTER: &str = "meshly_app=info,meshly_net=info,meshly_store=info,meshly_telemetry=info,meshly_updater=info,meshly_engine=info,meshly_core_client=info,meshly_core_common=info,meshly_core_server=info,iroh=warn";
+const DEFAULT_FILTER: &str = "meshly_app=info,meshly_net=info,meshly_store=info,meshly_telemetry=info,meshly_updater=info,meshly_engine=info,meshly_core_client=info,meshly_core_proto=info,meshly_core_config=info,meshly_core_server=info,iroh=warn";
 
 /// Headless/tooling default: only warnings and errors reach stderr unless `RUST_LOG` is set.
 const HEADLESS_FILTER: &str = "warn";
@@ -1621,7 +1621,7 @@ mod tests {
     #[test]
     fn a_target_names_its_source() {
         assert_eq!(source_of("meshly_core_client::run"), LogSource::Core);
-        assert_eq!(source_of("meshly_core_common::invite"), LogSource::Core);
+        assert_eq!(source_of("meshly_core_proto::invite"), LogSource::Core);
         assert_eq!(source_of("iroh::endpoint"), LogSource::Core);
         assert_eq!(source_of("quinn_proto"), LogSource::Core);
         assert_eq!(source_of("rustls::client"), LogSource::Core);

@@ -6,8 +6,8 @@
 //! * builds the target `ConfigEditEndpoint`/`ConfigEditHandler` around the engine's shared
 //!   [`ConfigEditBridge`] (forwarding requests to the UI and returning its answer),
 //! * keeps the core `ConfigEditStateHandle` in sync when the target switch or revision changes,
-//! * launches `meshly_core_client::run_with_config_edit_commands` with the engine's cancellation
-//!   token and unbounded command channel.
+//! * launches `meshly_core_client::run` with `EngineOptions`, the engine's cancellation token and
+//!   unbounded command channel.
 //!
 //! No endpoint, router, provider registration or control loop lives here.
 
@@ -21,8 +21,9 @@ use meshly_core_client::{
     ConfigEditError as CoreConfigEditError, ConfigEditErrorKind as CoreConfigEditErrorKind,
     ConfigEditHandler, ConfigEditRequest as CoreConfigEditRequest,
     ConfigEditResponse as CoreConfigEditResponse, ConfigEditState, ConfigEditStateHandle,
+    EngineOptions,
 };
-use meshly_core_common::config::ClientConfig;
+use meshly_core_config::config::ClientConfig;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{ConfigEditRequest, ConfigEditResponse, EngineEvent};
@@ -89,15 +90,11 @@ pub(crate) async fn run(
     cancel: CancellationToken,
     events: tokio::sync::mpsc::Sender<ClientEvent>,
 ) -> anyhow::Result<()> {
-    meshly_core_client::run_with_config_edit_commands(
-        config,
-        auth,
-        config_edit,
-        commands,
-        cancel,
-        events,
-    )
-    .await
+    let options = EngineOptions::default()
+        .with_auth(auth)
+        .with_config_edit(config_edit)
+        .with_commands(commands);
+    meshly_core_client::run(config, options, cancel, events).await
 }
 
 /// One forwarded target request: emit the owned UI event and block this core handler thread
