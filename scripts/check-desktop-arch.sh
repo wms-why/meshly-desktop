@@ -10,7 +10,7 @@
 #   D5  NodeID normaliser and reserved service names exist once; contract fixtures present
 #   D6  telemetry limits fixture present and telemetry caps come from it, not hard-coded
 #   D7  config-dir resolution and user-config writes live only in crates/store
-#   D8  engine deps are client/proto/config only; retired common/run_with names are absent
+#   D8  meshly-core deps live only in engine (client/proto/config); retired common/run_with_ names are absent
 #
 # All eight are hard gates: any hit exits non-zero.
 #
@@ -853,7 +853,24 @@ def gate_d8():
                         "(allowed: %s)" % (lineno, name, ", ".join(sorted(allowed)))
                     )
 
-    banned = ("meshly_core_common", "meshly-core-common", "run_with_config_edit_commands")
+    for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        if manifest == engine_manifest:
+            continue
+        rel = manifest.relative_to(ROOT).as_posix()
+        try:
+            raw = manifest.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as error:
+            problems.append("%s cannot be read: %s" % (rel, error))
+            continue
+        text = strip_toml_comments(raw)
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for match in re.finditer(r"\bmeshly-core-[A-Za-z0-9_-]+", line):
+                problems.append(
+                    "%s:%d: only crates/engine/Cargo.toml may name a meshly-core dependency "
+                    "(`%s`)" % (rel, lineno, match.group(0))
+                )
+
+    banned = ("meshly_core_common", "meshly-core-common", "run_with_")
     try:
         listed = subprocess.run(
             ["git", "ls-files", "-z", "--", "crates"],
@@ -887,14 +904,14 @@ def gate_d8():
         for problem in problems:
             print(problem, file=sys.stderr)
         fail(
-            "FAIL: D8 engine meshly-core deps must be client/proto/config only and tracked "
-            "crates sources must not contain meshly_core_common, meshly-core-common, or "
-            "run_with_config_edit_commands"
+            "FAIL: D8 meshly-core deps live only in crates/engine/Cargo.toml as "
+            "client/proto/config and tracked crates sources must not contain "
+            "meshly_core_common, meshly-core-common, or run_with_"
         )
     else:
         print(
-            "ok: D8 engine meshly-core deps are client/proto/config only and retired "
-            "common/run_with names are absent"
+            "ok: D8 meshly-core deps live only in engine (client/proto/config) and retired "
+            "common/run_with_ names are absent"
         )
 
 

@@ -19,8 +19,8 @@ needs a number the engine does not publish cannot be finished in the app.
 The usability batch that closed this file's first draft shipped:
 
 - **`[[expose]]` as a real form** — name, local address and an `enabled` switch on the Services tab;
-  the secret in the keychain, the public `uuid` in the document, and the same public block a static
-  folder draws (mask, reveal, copy, publish, unpublish).
+  the secret in the keychain, and a `uuid` kept in the document for a future core that can publish
+  it publicly (public publishing is unavailable with the pinned meshly-core).
 - **Service share codes** — `meshly2.` invites through `meshly-engine::share`, with a QR rendered on
   a white plate, copy-code / copy-CLI / copy-image, and an off-frame-thread PNG save.
 - **Launch auto-start** — `connection.autoStart`, decided once on `StoreEvent::SecretsReady`, never
@@ -28,8 +28,8 @@ The usability batch that closed this file's first draft shipped:
 - **Silent entitlement renewal** — a 24-hour window, one attempt at a time, a 60-second cooldown, a
   transient failure that keeps the token the engine is running with, and a 401 that ends the session
   with an inline card instead of a banner.
-- **Direct link opening** — Open on published URLs and live HTTP/TCP rows, Copy `ssh` on live SSH
-  rows, wildcard binds resolved to loopback, `http`/`https` only.
+- **Direct link opening** — Open on live HTTP/TCP rows, Copy `ssh` on live SSH rows, wildcard binds
+  resolved to loopback, `http`/`https` only.
 - **First-run checklist** — three derived steps on Overview, an action per open step, mode-aware
   "connected", and a dismissal the document remembers.
 - **Device management** — inline rename and a two-press delete (with the this-host warning) on the

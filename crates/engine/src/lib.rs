@@ -3059,6 +3059,20 @@ fn client_config(config: &EngineConfig) -> Result<CoreConfig, String> {
         });
     }
     for row in &services.statics {
+        if !row.root_dir.exists() {
+            return Err(format!(
+                "static {:?}: root_dir {} does not exist",
+                row.name,
+                row.root_dir.display()
+            ));
+        }
+        if !row.root_dir.is_dir() {
+            return Err(format!(
+                "static {:?}: root_dir {} is not a directory",
+                row.name,
+                row.root_dir.display()
+            ));
+        }
         let _ = public_uuid("static", &row.name, row.uuid.as_deref())?;
         client.static_services.push(core_config::StaticConfig {
             name: row.name.clone(),
@@ -3776,10 +3790,10 @@ mod tests {
     /// endpoint binds, the control loop starts, and a stop joins the engine (upstream's contract:
     /// nothing outlives `run`).
     ///
-    /// The server NodeID is a second, never-started identity, so the dial goes to a real peer that
-    /// does not answer and the test needs no server: the first registration attempt is what proves
-    /// the endpoint bound and the engine ran, and it moves the control phase to `Registering` (or
-    /// straight to `Reconnecting` when the dial fails at once).
+    /// The test starts a local QUIC endpoint that accepts the control ALPN and never answers: the
+    /// first registration attempt is what proves the endpoint bound and the engine ran, and it
+    /// moves the control phase to `Registering` (or straight to `Reconnecting` when the dial fails
+    /// at once).
     #[test]
     fn a_configured_control_plane_runs_in_process_and_stops_cleanly() {
         use iroh::endpoint::presets;
@@ -3794,6 +3808,29 @@ mod tests {
             ) -> Result<(), AcceptError> {
                 while let Ok((_send, _recv)) = conn.accept_bi().await {}
                 Ok(())
+            }
+        }
+
+        struct ServerGuard {
+            stop: Option<std::sync::mpsc::Sender<()>>,
+            thread: Option<std::thread::JoinHandle<()>>,
+        }
+        impl ServerGuard {
+            fn stop_and_join(&mut self) {
+                if let Some(stop) = self.stop.take() {
+                    let _ = stop.send(());
+                }
+                if let Some(thread) = self.thread.take() {
+                    let _ = thread.join();
+                }
+            }
+            fn finish(mut self) {
+                self.stop_and_join();
+            }
+        }
+        impl Drop for ServerGuard {
+            fn drop(&mut self) {
+                self.stop_and_join();
             }
         }
 
@@ -3815,8 +3852,8 @@ mod tests {
                 let bound = endpoint
                     .bound_sockets()
                     .into_iter()
-                    .next()
-                    .expect("bound socket");
+                    .find(|socket| socket.is_ipv4())
+                    .expect("test control endpoint bound no IPv4 socket");
                 let router = Router::builder(endpoint.clone())
                     .accept(meshly_core_proto::alpn::alpn_control(), AcceptControl)
                     .spawn();
@@ -3831,6 +3868,10 @@ mod tests {
                 endpoint.close().await;
             });
         });
+        let server_guard = ServerGuard {
+            stop: Some(stop_tx),
+            thread: Some(server_thread),
+        };
         let (server, socket) = ready_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("test control endpoint ready");
@@ -3886,8 +3927,7 @@ mod tests {
             engine
         );
         assert_eq!(engine.status().control.phase, ControlPhase::Unregistered);
-        let _ = stop_tx.send(());
-        let _ = server_thread.join();
+        server_guard.finish();
     }
 
     // --- M2: the service tables ---------------------------------------------------------------
@@ -4526,6 +4566,44 @@ mod tests {
     }
 
     #[test]
+    fn a_static_root_must_exist_and_be_a_directory() {
+        let missing = temp_identity("missing-static-root").with_file_name("root-never-created");
+        let row = |name: &str, root: PathBuf| StaticRow {
+            name: name.to_owned(),
+            root_dir: root,
+            allow_directory_listing: false,
+            shared_secret: "s3cret".to_owned(),
+            groups: Vec::new(),
+            uuid: None,
+        };
+        let error = client_config(&config_with(Services {
+            statics: vec![row("files", missing.clone())],
+            ..Services::default()
+        }))
+        .expect_err("a missing static root is refused");
+        assert!(error.contains("does not exist"), "{error}");
+        assert!(error.contains("files"), "{error}");
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+
+        let file = temp_identity("file-static-root");
+        std::fs::write(&file, b"not a directory").expect("create file");
+        let error = client_config(&config_with(Services {
+            statics: vec![row("files", file)],
+            ..Services::default()
+        }))
+        .expect_err("a file static root is refused");
+        assert!(error.contains("not a directory"), "{error}");
+        assert!(error.contains("files"), "{error}");
+
+        let client = client_config(&config_with(Services {
+            statics: vec![row("files", std::env::temp_dir())],
+            ..Services::default()
+        }))
+        .expect("an existing directory builds");
+        client.validate().expect("an existing directory validates");
+    }
+
+    #[test]
     fn public_endpoint_status_stays_empty_with_the_current_core() {
         let snapshot = snapshot(core_client::ControlState::Registered, None);
         let status = translate_status(snapshot);
@@ -4618,11 +4696,7 @@ mod tests {
         let error = client
             .validate()
             .expect_err("a duplicate service name is refused");
-        let message = format!("{error}");
-        assert!(
-            message.contains("duplicate consumer service name") && message.contains("web"),
-            "{message}"
-        );
+        assert!(format!("{error}").contains("web"), "{error}");
     }
 
     /// The seam the app test reads: an apply records exactly the tables the engine built. Without

@@ -63,20 +63,21 @@ Bumping:
   `{ name, kind }` for a group — never a credential.
 - **`{id}/{service}` is the service key.** Cloud rows and direct rows merge by it; do not invent a
   second identity.
-- **A public `uuid` lives in the document, never in the keychain — and never in a log.** It has to
-  reach `ClientConfig`, so it is a field of the row (`static-folders`) and the UI masks it until the
-  user asks for it; but it is also the address a stranger can reach, so it is the one non-credential
-  that `Debug` redacts (`ExposeRow`, `StaticRow`, `StaticFolder` have manual impls) and no
-  `tracing` line may format. Mint it only with `meshly_engine::new_public_uuid` (meshly-core's own
-  canonical-v4 generator) and check it only in `client_config`, which is also what refuses a duplicate
-  across `[[expose]]` + `[[static]]`.
+- **A public `uuid` lives in the document, never in the keychain — and never in a log.** It is the
+  address a stranger can reach, so it is the one non-credential that `Debug` redacts (`ExposeRow`,
+  `StaticRow`, `StaticFolder` have manual impls) and no `tracing` line may format. The pinned
+  meshly-core takes no public `uuid` and reports no publishers, so **public publishing is not
+  available**: the field stays in the document (existing documents keep loading, a future core may
+  publish again), `client_config` still validates it and refuses a duplicate across `[[expose]]` +
+  `[[static]]`, and no UI offers publishing until core reports publishers again.
 - **The three published service kinds share one capability matrix.** A field on one kind is a
   deliberate answer for the other two, never a per-kind invention. `[[expose]]` (a local TCP/HTTP
-  port): `enabled`, an HMAC `shared_secret` (keychain, generate + copy), a public `uuid` (document
-  field, `Debug`-redacted, open + copy the URL) and a service share (`meshly2.` invite + QR).
-  `[[static]]` (a folder): `allow_directory_listing` where `expose` has `enabled`, then the same
-  secret, `uuid` and share. `[[ssh]]` (an SSH server): `enabled`, `user`, `keepalive_secs`, the
-  same secret and share, and **never** a public `uuid` — v1 public ingress serves HTTP only.
+  port): `enabled`, an HMAC `shared_secret` (keychain, generate + copy) and a service share
+  (`meshly2.` invite + QR). `[[static]]` (a folder): `allow_directory_listing` where `expose` has
+  `enabled`, then the same secret and share. `[[ssh]]` (an SSH server): `enabled`, `user`,
+  `keepalive_secs`, the same secret and share, and **never** a public `uuid` — v1 public ingress
+  serves HTTP only. A `uuid` on an `[[expose]]`/`[[static]]` row is retained and validated but
+  publishes nothing while the pinned core reports no publishers.
 - **The web session is the cookie jar**, and the jar's cookie is a keychain secret
   (`session/meshly-link` — the key keeps its old name), not a document field. No token file, no
   refresh-token logic, no password field: sign-in happens in the system browser, through the

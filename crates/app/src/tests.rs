@@ -508,19 +508,8 @@ fn every_named_scene_builds_its_page() {
                     .is_some_and(|key| key.starts_with(prefix))
             })
         };
-        // The one key a row prefixes with its own identity: `static-0-public-url-open` and
-        // `expose-0-public-url-open` are the same control on two kinds of row.
-        let suffixed = |suffix: &str| {
-            tree.iter()
-                .any(|node| node.key.as_deref().is_some_and(|key| key.ends_with(suffix)))
-        };
         match *name {
             "services-preview" => {
-                assert!(
-                    suffixed("public-url-open"),
-                    "the published URL offers Open: {:?}",
-                    labels(&tree)
-                );
                 assert!(
                     prefixed("consume-open-"),
                     "a live tcp row offers Open: {:?}",
@@ -1030,203 +1019,6 @@ fn editing_a_row_clears_a_stale_refusal() {
     );
 }
 
-/// The public-publishing block on a static row: group-only by default, one press mints meshly-core's
-/// own uuid, the identifier is masked until asked for, and the engine's three phases each draw
-/// their own line.
-#[test]
-fn a_static_rows_public_uuid_is_minted_masked_and_status_drawn() {
-    let _guard = lock_locale();
-    let board = rune::clipboard::memory();
-    let mut rt = app_runtime_sized(TALL);
-    rt.use_clipboard(&board);
-
-    rt.update(|s, _| s.tab = Tab::Services);
-    rt.frame(1.0 / 60.0);
-    fill(&mut rt, "static-name", "files");
-    fill(
-        &mut rt,
-        "static-dir",
-        static_root().to_str().expect("utf-8 path"),
-    );
-    click(&mut rt, "static-add");
-    assert_eq!(rt.state.store.statics.len(), 1, "{:?}", rt.state.notice);
-    assert_eq!(rt.state.store.statics[0].uuid, None, "a new row is group-only");
-
-    let tree = nodes(&mut rt);
-    assert_eq!(
-        node(&tree, "static-0-public-group-only").and_then(|n| n.label.as_deref()),
-        Some("Group-only: reachable inside the group, not on the public internet.")
-    );
-    assert!(
-        node(&tree, "static-0-publish").is_some(),
-        "a group-only row offers the publish button"
-    );
-    // The change is not live until Apply & Start: the block says so itself, in the apply bar's own
-    // words, right under the button that was just pressed.
-    assert_eq!(
-        node(&tree, "static-0-public-dirty").and_then(|n| n.label.as_deref()),
-        Some("Configuration changed — apply it to update the engine.")
-    );
-    assert!(
-        node(&tree, "static-0-uuid").is_none(),
-        "there is nothing to mask until the row has a uuid"
-    );
-
-    // Publish: the uuid is meshly-core's own (canonical lowercase v4, hyphenated), it is in the
-    // document rather than the keychain, and the endpoint waits for the next Apply & Start.
-    click(&mut rt, "static-0-publish");
-    let uuid = rt.state.store.statics[0]
-        .uuid
-        .clone()
-        .expect("publishing mints a uuid");
-    assert_eq!(uuid.len(), 36, "canonical hyphenated form: {uuid}");
-    assert_eq!(uuid, uuid.to_lowercase(), "lowercase only: {uuid}");
-    assert!(rt.state.dirty, "the endpoint appears on the next apply");
-    let tree = nodes(&mut rt);
-    assert_eq!(
-        node(&tree, "static-0-uuid").and_then(|n| n.label.as_deref()),
-        Some(uuid.as_str()),
-        "the identifier a user just generated is shown at once, not hidden"
-    );
-
-    // The eye hides it again: same length and hyphens, no characters.
-    click(&mut rt, "static-0-reveal");
-    let tree = nodes(&mut rt);
-    let masked = node(&tree, "static-0-uuid")
-        .and_then(|n| n.label.clone())
-        .expect("the masked identifier");
-    assert_ne!(masked, uuid);
-    assert_eq!(masked.chars().count(), uuid.chars().count());
-    assert_eq!(
-        masked.chars().filter(|c| *c == '-').count(),
-        4,
-        "the shape of a uuid, with none of it: {masked}"
-    );
-    assert!(
-        !masked.chars().any(|c| c.is_ascii_hexdigit()),
-        "nothing readable: {masked}"
-    );
-
-    // Copy hands the real identifier to the clipboard, whatever the mask shows.
-    click(&mut rt, "static-0-uuid-copy");
-    rt.frame(1.0 / 60.0);
-    assert_eq!(
-        board.text().map(|text| text.to_string()),
-        Some(uuid.clone())
-    );
-
-    // The engine's three phases, each in its own line.
-    const URL: &str = "https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example";
-    let publish = |rt: &mut Runtime<State>, row: meshly_engine::PublisherRow| {
-        let name = rt.state.store.statics[0].name.clone();
-        rt.update(|s, _| {
-            s.engine
-                .apply(EngineEvent::status(EngineStatus {
-                    publishers: std::collections::BTreeMap::from([(name.clone(), row)]),
-                    ..EngineStatus::default()
-                }))
-        });
-        rt.frame(1.0 / 60.0);
-    };
-    let state_line = |rt: &mut Runtime<State>| {
-        node(&nodes(rt), "static-0-public-state")
-            .and_then(|n| n.label.clone())
-            .unwrap_or_default()
-    };
-
-    publish(
-        &mut rt,
-        meshly_engine::PublisherRow {
-            phase: meshly_engine::PublisherPhase::Pending,
-            public_url: None,
-            last_error: None,
-        },
-    );
-    assert_eq!(state_line(&mut rt), "Publishing…");
-
-    publish(
-        &mut rt,
-        meshly_engine::PublisherRow {
-            phase: meshly_engine::PublisherPhase::Published,
-            public_url: Some(URL.to_owned()),
-            last_error: None,
-        },
-    );
-    let tree = nodes(&mut rt);
-    assert_eq!(
-        node(&tree, "static-0-public-state").and_then(|n| n.label.as_deref()),
-        Some("Live")
-    );
-    assert_eq!(
-        node(&tree, "static-0-public-url").and_then(|n| n.label.as_deref()),
-        Some(URL),
-        "the URL is the server's own, never assembled here"
-    );
-    assert!(
-        node(&tree, "static-0-public-url-copy").is_some(),
-        "the address can be copied"
-    );
-    assert!(
-        node(&tree, "static-0-public-url-open").is_some(),
-        "and a web address can be opened, so the button is offered beside the copy"
-    );
-    // A published endpoint whose address is not a web address gets the copy and nothing else: the
-    // app does not hand an arbitrary scheme to the desktop shell.
-    publish(
-        &mut rt,
-        meshly_engine::PublisherRow {
-            phase: meshly_engine::PublisherPhase::Published,
-            public_url: Some("ftp://3f2a1c9e.meshly.example/pub".to_owned()),
-            last_error: None,
-        },
-    );
-    let tree = nodes(&mut rt);
-    assert!(node(&tree, "static-0-public-url-copy").is_some());
-    assert!(
-        node(&tree, "static-0-public-url-open").is_none(),
-        "only http(s) is a link this app opens"
-    );
-    publish(
-        &mut rt,
-        meshly_engine::PublisherRow {
-            phase: meshly_engine::PublisherPhase::Published,
-            public_url: Some(URL.to_owned()),
-            last_error: None,
-        },
-    );
-
-    publish(
-        &mut rt,
-        meshly_engine::PublisherRow {
-            phase: meshly_engine::PublisherPhase::Failed,
-            public_url: None,
-            last_error: Some("the server does not relay".to_owned()),
-        },
-    );
-    assert_eq!(
-        state_line(&mut rt),
-        "The server refused this endpoint: the server does not relay"
-    );
-
-    // Stop publishing: the uuid goes, and the row is group-only again.
-    click(&mut rt, "static-0-unpublish");
-    assert_eq!(rt.state.store.statics[0].uuid, None);
-    let tree = nodes(&mut rt);
-    assert!(
-        node(&tree, "static-0-public-group-only").is_some(),
-        "the block is back to group-only"
-    );
-    assert!(node(&tree, "static-0-uuid").is_none());
-    assert!(
-        node(&tree, "static-0-public-dirty").is_some(),
-        "un-publishing waits for Apply & Start too, and the block says so"
-    );
-    assert!(
-        rt.state.dirty,
-        "stopping publishing is a table change, like every other: Apply & Start applies it"
-    );
-}
-
 /// The local TCP kind, end to end: the form refuses a bad name and a bad address, a published name
 /// is unique across all three kinds, the row gets its own keychain secret, and the tables the
 /// engine builds follow the row's switch.
@@ -1268,8 +1060,8 @@ fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
     assert!(rt.state.store.expose.is_empty());
     assert_eq!(rt.state.notice.as_deref(), Some(t!("services.error.addr")));
 
-    // A published name belongs to the engine, not to a table: `EngineStatus::publishers` is keyed
-    // by it, so a static folder called `console` blocks the same name here.
+    // A published name belongs to the engine, not to a table: services share one namespace, so a
+    // static folder called `console` blocks the same name here.
     fill(&mut rt, "static-name", "console");
     fill(
         &mut rt,
@@ -1310,7 +1102,7 @@ fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
     );
     assert_eq!(
         rt.state.store.expose[0].uuid, None,
-        "a new row is group-only"
+        "a new row starts without a uuid"
     );
     let reference = secret_reference(SecretScope::Expose, "", &rt.state.store.expose[0].name);
     let secret = rt
@@ -1445,7 +1237,7 @@ fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
 }
 
 /// The Services tab draws a local TCP row with the same controls the other published kinds have:
-/// the switch, the secret line with generate and copy, the public block, and Remove.
+/// the switch, the secret line with generate and copy, and Remove.
 #[test]
 fn the_services_tab_draws_a_local_tcp_row_with_its_controls() {
     let _guard = lock_locale();
@@ -1467,10 +1259,6 @@ fn the_services_tab_draws_a_local_tcp_row_with_its_controls() {
         "expose-0-value",
         "expose-0-secret",
         "expose-0-copy",
-        "expose-0-public",
-        "expose-0-public-group-only",
-        "expose-0-publish",
-        "expose-0-public-dirty",
     ] {
         assert!(node(&tree, key).is_some(), "{key} is drawn");
     }
@@ -1491,8 +1279,7 @@ fn the_services_tab_draws_a_local_tcp_row_with_its_controls() {
         "the generated secret is on the row"
     );
 
-    // Switched off, the row stays — with its secret — and says why it is not publishing instead of
-    // offering a publish button that would go nowhere.
+    // Switched off, the row stays — with its secret — and says why it is not publishing.
     click(&mut rt, "expose-0-enabled");
     let tree = nodes(&mut rt);
     assert!(
@@ -1503,114 +1290,16 @@ fn the_services_tab_draws_a_local_tcp_row_with_its_controls() {
         node(&tree, "expose-0-off").and_then(|n| n.label.as_deref()),
         Some("Off: this service stays saved here, but it is not published until you switch it on.")
     );
-    assert!(node(&tree, "expose-0-publish").is_none());
-    assert!(node(&tree, "expose-0-public").is_none());
     assert!(
         node(&tree, "expose-0-value").is_some(),
         "its secret is kept, so switching back on needs no new one"
     );
 
-    // And back on: the public block returns.
+    // And back on: the switch clears the explanation.
     click(&mut rt, "expose-0-enabled");
     let tree = nodes(&mut rt);
     assert!(node(&tree, "expose-0-off").is_none());
-    assert!(node(&tree, "expose-0-public-group-only").is_some());
-}
-
-/// A local TCP row publishes publicly the way a static folder does: one press mints meshly-core's
-/// own uuid, the identifier is masked until asked for, the engine gets it, and `Debug` never does.
-#[test]
-fn an_expose_rows_public_uuid_is_minted_masked_and_reaches_the_engine() {
-    let _guard = lock_locale();
-    let board = rune::clipboard::memory();
-    let mut rt = app_runtime_sized(TALL);
-    rt.use_clipboard(&board);
-
-    rt.update(|s, _| s.tab = Tab::Services);
-    rt.frame(1.0 / 60.0);
-    fill(&mut rt, "expose-name", "console");
-    fill(&mut rt, "expose-addr", "127.0.0.1:8080");
-    click(&mut rt, "expose-add");
-    assert_eq!(rt.state.store.expose.len(), 1, "{:?}", rt.state.notice);
-
-    click(&mut rt, "expose-0-publish");
-    let uuid = rt.state.store.expose[0]
-        .uuid
-        .clone()
-        .expect("publishing mints a uuid");
-    assert_eq!(uuid.len(), 36, "canonical hyphenated form: {uuid}");
-    assert_eq!(uuid, uuid.to_lowercase(), "lowercase only: {uuid}");
-    assert!(
-        rt.state.dirty,
-        "the endpoint appears on the next Apply & Start"
-    );
-
-    // The document hands it to the engine, and the row's `Debug` still does not print it.
-    let services = rt.state.services();
-    assert_eq!(services.expose[0].uuid.as_deref(), Some(uuid.as_str()));
-    let printed = format!("{:?}", rt.state.store.expose[0]);
-    assert!(!printed.contains(&uuid), "never debug-printed: {printed}");
-    assert_eq!(
-        node(&nodes(&mut rt), "expose-0-uuid").and_then(|n| n.label.as_deref()),
-        Some(uuid.as_str()),
-        "a uuid the user just minted is shown at once"
-    );
-
-    // The eye masks it again; copy still hands over the real value.
-    click(&mut rt, "expose-0-reveal");
-    let tree = nodes(&mut rt);
-    let masked = node(&tree, "expose-0-uuid")
-        .and_then(|n| n.label.clone())
-        .expect("the masked identifier");
-    assert_ne!(masked, uuid);
-    assert_eq!(masked.chars().count(), uuid.chars().count());
-    assert!(!masked.chars().any(|c| c.is_ascii_hexdigit()), "{masked}");
-    click(&mut rt, "expose-0-uuid-copy");
-    rt.frame(1.0 / 60.0);
-    assert_eq!(
-        board.text().map(|text| text.to_string()),
-        Some(uuid.clone())
-    );
-
-    // The engine's phases are keyed by the published name, exactly as a static folder's are.
-    rt.update(|s, _| {
-        s.engine.apply(EngineEvent::status(EngineStatus {
-            publishers: std::collections::BTreeMap::from([(
-                "console".to_owned(),
-                meshly_engine::PublisherRow {
-                    phase: meshly_engine::PublisherPhase::Published,
-                    public_url: Some(
-                        "https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example".to_owned(),
-                    ),
-                    last_error: None,
-                },
-            )]),
-            ..EngineStatus::default()
-        }))
-    });
-    rt.frame(1.0 / 60.0);
-    let tree = nodes(&mut rt);
-    assert_eq!(
-        node(&tree, "expose-0-public-state").and_then(|n| n.label.as_deref()),
-        Some("Live")
-    );
-    assert_eq!(
-        node(&tree, "expose-0-public-url").and_then(|n| n.label.as_deref()),
-        Some("https://3f2a1c9e-7b4d-4a10-9c2e-6f8b1d3a5c70.meshly.example"),
-        "the URL is the server's own, never assembled here"
-    );
-    assert!(
-        node(&tree, "expose-0-public-url-open").is_some(),
-        "a published expose service opens in the browser as well as copying"
-    );
-
-    // Stop publishing: the uuid goes, and the row is group-only again.
-    click(&mut rt, "expose-0-unpublish");
-    assert_eq!(rt.state.store.expose[0].uuid, None);
-    assert!(rt.state.services().expose[0].uuid.is_none());
-    let tree = nodes(&mut rt);
-    assert!(node(&tree, "expose-0-public-group-only").is_some());
-    assert!(node(&tree, "expose-0-uuid").is_none());
+    assert!(node(&tree, "expose-row-0").is_some());
 }
 
 // --- Service share codes ----------------------------------------------------------------------
