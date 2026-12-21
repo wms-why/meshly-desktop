@@ -2298,10 +2298,10 @@ enum Running {
     /// `meshly_core_client::run` is driving on our runtime.
     Tunnels {
         cancel: core_client::CancellationToken,
-        /// Joins the `run` future; `Ok(())` after a clean teardown.
+        /// Joins the `run` future and the pump that drains its events; `Ok(())` after a clean
+        /// teardown. The pump is awaited inside this task, so the run's terminal events are
+        /// always delivered after every event core queued.
         driven: tokio::task::JoinHandle<Result<(), String>>,
-        /// Drains `ClientEvent`s into the inbox until the engine closes its channel.
-        pump: tokio::task::JoinHandle<()>,
         /// Set by the driven task when `run` has returned and its final events were delivered,
         /// so the next job reaps the finished handle instead of refusing to start.
         completed: Arc<AtomicBool>,
@@ -2591,13 +2591,6 @@ impl Worker {
         let (events, mut received) = tokio::sync::mpsc::channel(CLIENT_EVENT_BUFFER);
         let inbox = Arc::clone(&self.inbox);
         let waker = Arc::clone(&self.waker);
-        let pump = handle.spawn(async move {
-            while let Some(event) = received.recv().await {
-                if let Some(event) = translate(event) {
-                    deliver(&inbox, &waker, event);
-                }
-            }
-        });
 
         let cancel = core_client::CancellationToken::new();
         let token = cancel.clone();
@@ -2619,10 +2612,24 @@ impl Worker {
             .installed()
             .then(|| client::build_endpoint(Arc::clone(&self.config_edit)));
         let driven = handle.spawn(async move {
+            // The pump drains core's event channel into the inbox. It is awaited inside this
+            // task, after `run` has returned and dropped its sender, so every event core queued
+            // (`ClientPhase::Starting` included) reaches the inbox before this run's terminal
+            // events: a late `Starting` must never land after `Phase::Failed`.
+            let pump = tokio::spawn(async move {
+                while let Some(event) = received.recv().await {
+                    if let Some(event) = translate(event) {
+                        deliver(&inbox, &waker, event);
+                    }
+                }
+            });
             let outcome = client::run(
                 client, auth, config_edit, commands, token, events,
             )
             .await;
+            // `run` has returned and dropped its sender, so the pump has nothing left to wait
+            // for: join it before delivering the terminal events below.
+            let _ = pump.await;
             // `anyhow::Error` down to a `String` here: the UI shows the engine's message, and no
             // other part of this crate names an error type. The one exception is the TOFU verdict,
             // which is a *decision* the user has to make rather than a sentence to read: it is
@@ -2651,7 +2658,6 @@ impl Worker {
         self.running = Some(Running::Tunnels {
             cancel,
             driven,
-            pump,
             completed,
         });
     }
@@ -2665,15 +2671,11 @@ impl Worker {
         if !finished {
             return;
         }
-        let Some(Running::Tunnels {
-            driven, pump, ..
-        }) = self.running.take()
-        else {
+        let Some(Running::Tunnels { driven, .. }) = self.running.take() else {
             return;
         };
         if let Some(runtime) = self.runtime.as_ref() {
             let _ = runtime.block_on(driven);
-            let _ = runtime.block_on(pump);
         }
     }
 
@@ -2824,23 +2826,14 @@ impl Worker {
         let mut ending = EngineEvent::Phase(Phase::Stopped);
         match self.running.take() {
             None | Some(Running::IdentityOnly) => {}
-            Some(Running::Tunnels {
-                cancel,
-                driven,
-                pump,
-                ..
-            }) => {
+            Some(Running::Tunnels { cancel, driven, .. }) => {
                 cancel.cancel();
                 let outcome = match self.runtime.as_ref() {
                     // Waits for `run` to abort and join its tasks and close the endpoint: the
-                    // contract says nothing it started outlives that future.
-                    Some(runtime) => {
-                        let outcome = runtime.block_on(driven);
-                        // The channel closes with `run`; this delivers the last events (including
-                        // the engine's own Stopped) before the UI sees ours.
-                        let _ = runtime.block_on(pump);
-                        outcome
-                    }
+                    // contract says nothing it started outlives that future. The pump is awaited
+                    // inside this task, so core's last events (Stopping/Stopped included) are
+                    // already in the inbox when this returns.
+                    Some(runtime) => runtime.block_on(driven),
                     None => Ok(Ok(())),
                 };
                 ending = match outcome {
@@ -2897,19 +2890,12 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let Some(Running::Tunnels {
-            cancel,
-            driven,
-            pump,
-            ..
-        }) = self.running.take()
-        else {
+        let Some(Running::Tunnels { cancel, driven, .. }) = self.running.take() else {
             return;
         };
         cancel.cancel();
         if let Some(runtime) = self.runtime.as_ref() {
             let _ = runtime.block_on(driven);
-            let _ = runtime.block_on(pump);
         }
     }
 }
