@@ -2308,7 +2308,9 @@ impl SecretStore for MemorySecrets {
 /// What the UI asks the worker thread to do. `Send`, no references.
 enum Job {
     Save(Box<Store>),
-    ReadSecrets(Vec<String>),
+    /// Each reference travels with the generation it was read at; the answer carries it back so a
+    /// read that a later local write or delete overtook can be dropped as stale.
+    ReadSecrets(Vec<(String, u64)>),
     WriteSecret { reference: String, secret: String },
     DeleteSecret(String),
     PrepareConfigEdit {
@@ -2333,10 +2335,11 @@ enum Job {
 pub enum StoreEvent {
     /// The document reached the disk.
     Saved,
-    /// One secret's current value (`None` when the keychain has none).
+    /// One secret's current value (`None` when the keychain has none), read at `generation`.
     Secret {
         reference: String,
         secret: Option<String>,
+        generation: u64,
     },
     /// Every secret one [`StoreIo::read_secrets`] asked for has been answered.
     ///
@@ -2369,7 +2372,7 @@ impl fmt::Debug for StoreEvent {
         match self {
             StoreEvent::Saved => f.write_str("Saved"),
             // The reference is a key, not a credential; the value never prints.
-            StoreEvent::Secret { reference, secret } => f
+            StoreEvent::Secret { reference, secret, .. } => f
                 .debug_struct("Secret")
                 .field("reference", reference)
                 .field("secret", &secret.as_ref().map(|_| "\u{2026}"))
@@ -2406,6 +2409,10 @@ const STORE_EVENT_CAPACITY: usize = 512;
 pub struct StoreIo {
     path: PathBuf,
     secrets: Arc<dyn SecretStore>,
+    /// Monotonic per-reference generation, bumped whenever this handle queues a write or a delete.
+    /// `read_secrets` snapshots it and `poll` drops an answer whose snapshot is no longer current:
+    /// a read requested before a local change must not overwrite the newer value in the app.
+    secret_generations: BTreeMap<String, u64>,
     link: Option<Link>,
 }
 
@@ -2429,6 +2436,7 @@ impl StoreIo {
         StoreIo {
             path,
             secrets,
+            secret_generations: BTreeMap::new(),
             link: None,
         }
     }
@@ -2436,6 +2444,11 @@ impl StoreIo {
     /// The document's path, for a test's assertions.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The secret store this handle talks to, for a test's assertions on what the worker filed.
+    pub fn secrets(&self) -> &dyn SecretStore {
+        self.secrets.as_ref()
     }
 
     /// Attaches the waker `AppSpec::setup` hands the app. Idempotent.
@@ -2455,11 +2468,25 @@ impl StoreIo {
 
     /// Asks for the current value of each reference.
     pub fn read_secrets(&mut self, references: Vec<String>) {
-        self.send(Job::ReadSecrets(references));
+        // Snapshot each reference's generation now: a write or delete queued afterwards bumps it,
+        // and `poll` then drops this answer as stale.
+        let stamped = references
+            .into_iter()
+            .map(|reference| {
+                let generation = self
+                    .secret_generations
+                    .get(&reference)
+                    .copied()
+                    .unwrap_or(0);
+                (reference, generation)
+            })
+            .collect();
+        self.send(Job::ReadSecrets(stamped));
     }
 
     /// Files one secret in the keychain.
     pub fn write_secret(&mut self, reference: &str, secret: &str) {
+        self.bump_secret_generation(reference);
         self.send(Job::WriteSecret {
             reference: reference.to_owned(),
             secret: secret.to_owned(),
@@ -2468,7 +2495,16 @@ impl StoreIo {
 
     /// Removes one secret from the keychain.
     pub fn delete_secret(&mut self, reference: &str) {
+        self.bump_secret_generation(reference);
         self.send(Job::DeleteSecret(reference.to_owned()));
+    }
+
+    fn bump_secret_generation(&mut self, reference: &str) {
+        let generation = self
+            .secret_generations
+            .entry(reference.to_owned())
+            .or_insert(0);
+        *generation = generation.saturating_add(1);
     }
 
     /// Asks the store worker to validate a remote edit against `store` and build the candidate
@@ -2517,15 +2553,35 @@ impl StoreIo {
     }
 
     /// Takes every event the worker produced since the last call.
+    ///
+    /// A `Secret` answer whose generation a later local write or delete overtook is dropped here:
+    /// the app's in-memory value is newer, and the answer is a snapshot from before the change.
     pub fn poll(&mut self) -> Vec<StoreEvent> {
-        match self.link.as_ref() {
+        let events = match self.link.as_ref() {
             Some(link) => link
                 .inbox
                 .lock()
                 .map(|mut queued| std::mem::take(&mut *queued))
                 .unwrap_or_default(),
             None => Vec::new(),
-        }
+        };
+        events
+            .into_iter()
+            .filter(|event| match event {
+                StoreEvent::Secret {
+                    reference,
+                    generation,
+                    ..
+                } => {
+                    self.secret_generations
+                        .get(reference)
+                        .copied()
+                        .unwrap_or(0)
+                        == *generation
+                }
+                _ => true,
+            })
+            .collect()
     }
 
     fn send(&mut self, job: Job) {
@@ -2613,7 +2669,7 @@ impl Worker {
                 }
             }
             Job::ReadSecrets(references) => {
-                for reference in references {
+                for (reference, generation) in references {
                     let secret = match self.secrets.read(&reference) {
                         Ok(secret) => secret,
                         Err(error) => {
@@ -2625,7 +2681,11 @@ impl Worker {
                             None
                         }
                     };
-                    self.emit(StoreEvent::Secret { reference, secret });
+                    self.emit(StoreEvent::Secret {
+                        reference,
+                        secret,
+                        generation,
+                    });
                 }
                 // After every answer, even an empty batch: a caller that waits for the batch wants
                 // "the reads are done", not "the reads happened to be non-empty".
@@ -3000,6 +3060,7 @@ mod tests {
         let event = StoreEvent::Secret {
             reference: "expose/web".to_owned(),
             secret: Some("feedfacecafebeef-do-not-print".to_owned()),
+            generation: 0,
         };
         let printed = format!("{event:?}");
         assert!(!printed.contains("do-not-print"), "{printed}");
@@ -3015,6 +3076,7 @@ mod tests {
             StoreEvent::Secret {
                 reference: "expose/web".to_owned(),
                 secret: None,
+                generation: 0,
             }
         );
         assert!(empty.contains("None"), "{empty}");
@@ -3138,10 +3200,12 @@ mod tests {
                 StoreEvent::Secret {
                     reference: "expose/web".to_owned(),
                     secret: Some("abc".to_owned()),
+                    generation: 0,
                 },
                 StoreEvent::Secret {
                     reference: "session/meshly-link".to_owned(),
                     secret: None,
+                    generation: 0,
                 },
                 StoreEvent::SecretsReady,
             ],
@@ -3153,6 +3217,43 @@ mod tests {
         io.read_secrets(Vec::new());
         let events = drain_until(&mut io, |events| events.contains(&StoreEvent::SecretsReady));
         assert_eq!(events, vec![StoreEvent::SecretsReady]);
+    }
+
+    /// A read answered after a local write or delete must not resurrect the older value: the app's
+    /// in-memory secret is newer than the snapshot the worker read.
+    #[test]
+    fn a_read_overtaken_by_a_local_change_is_dropped() {
+        let path = temp_dir("secrets-stale").join("settings.json");
+        let secrets = Arc::new(MemorySecrets::new());
+        secrets.write("expose/web", "old").expect("write");
+        let mut io = StoreIo::new(path, Arc::clone(&secrets) as Arc<dyn SecretStore>);
+
+        // Queue the read first, then delete the secret before the answer is polled: the worker
+        // still reads "old", but the delete bumped the reference's generation.
+        io.read_secrets(vec!["expose/web".to_owned()]);
+        io.delete_secret("expose/web");
+        let events = drain_until(&mut io, |events| events.contains(&StoreEvent::SecretsReady));
+        assert_eq!(
+            events,
+            vec![StoreEvent::SecretsReady],
+            "the stale answer was dropped, the batch signal survived"
+        );
+        assert_eq!(secrets.read("expose/web").expect("seam"), None);
+
+        // A read requested after the change carries the current generation and is delivered.
+        io.read_secrets(vec!["expose/web".to_owned()]);
+        let events = drain_until(&mut io, |events| events.contains(&StoreEvent::SecretsReady));
+        assert_eq!(
+            events,
+            vec![
+                StoreEvent::Secret {
+                    reference: "expose/web".to_owned(),
+                    secret: None,
+                    generation: 1,
+                },
+                StoreEvent::SecretsReady,
+            ]
+        );
     }
 
     /// Polls `io` the way the app does until `ready` holds over everything drained so far.
@@ -4063,6 +4164,7 @@ mod tests {
                 StoreEvent::Secret {
                     reference: format!("ref-{index}"),
                     secret: Some(format!("value-{index}")),
+                    generation: 0,
                 },
             );
         }

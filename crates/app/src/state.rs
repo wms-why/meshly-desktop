@@ -4800,7 +4800,7 @@ pub fn poll(state: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     }
     for event in state.io.poll() {
         match event {
-            StoreEvent::Secret { reference, secret } => {
+            StoreEvent::Secret { reference, secret, .. } => {
                 if let Some(secret) = secret {
                     if !state.session_restored
                         && state.store.connection.uses_cloud()

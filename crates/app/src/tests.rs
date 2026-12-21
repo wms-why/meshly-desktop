@@ -42,7 +42,7 @@ use meshly_net::{
     Account, Device, Entitlement, Event, GroupRow, ReportedGroup, ServiceRow, Session, SignInPhase,
 };
 use meshly_store::{
-    GroupSecretKind, MemorySecrets, SecretScope, SecretStore, StaticFolder, Store, StoredGroup,
+    GroupSecretKind, MemorySecrets, SecretScope, StaticFolder, Store, StoredGroup,
     secret_reference,
 };
 
@@ -97,10 +97,11 @@ fn store_path() -> &'static Path {
     })
 }
 
-/// The in-memory keychain seam the tests' app writes its secrets to.
-fn secrets() -> &'static Arc<MemorySecrets> {
-    static SECRETS: OnceLock<Arc<MemorySecrets>> = OnceLock::new();
-    SECRETS.get_or_init(|| Arc::new(MemorySecrets::new()))
+/// A fresh in-memory keychain seam. Every test runtime owns one, so a secret another test wrote
+/// can never decide what this one reads: the seam is passed into `State::with_store`, not shared
+/// through a process-wide static.
+fn memory_secrets() -> Arc<MemorySecrets> {
+    Arc::new(MemorySecrets::new())
 }
 
 /// A directory that exists, for a published static folder (`ClientConfig::validate` checks it).
@@ -120,7 +121,7 @@ fn engine_state() -> State {
     let mut state = State::with_store(
         Store::default(),
         store_path().to_path_buf(),
-        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+        memory_secrets() as Arc<dyn meshly_store::SecretStore>,
     );
     state.engine.configure(EngineConfig {
         identity_path: Some(identity_path().to_path_buf()),
@@ -156,7 +157,7 @@ fn self_hosted_state() -> State {
             ..Store::default()
         },
         store_path().with_file_name("self-hosted-settings.json"),
-        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+        memory_secrets() as Arc<dyn meshly_store::SecretStore>,
     );
     state.engine.configure(EngineConfig {
         identity_path: Some(identity_path().to_path_buf()),
@@ -166,11 +167,6 @@ fn self_hosted_state() -> State {
 }
 
 fn app_runtime_sized(size: (f32, f32)) -> Runtime<State> {
-    // A secret written by an earlier test must not decide this one. The seam is process-wide, and
-    // `legacy_group_token` reads `secret_reference(SecretScope::ControlPlane, "", "")`: a leftover
-    // token would make every later test's engine dial a group it never joined. Only that one
-    // reference is wiped here; tests that need another secret gone remove it themselves.
-    let _ = secrets().delete(&secret_reference(SecretScope::ControlPlane, "", ""));
     let mut rt = crate::app_with(engine_state).headless_runtime(size, Env::new(true, 1.0));
     // `State::new` follows the OS language; these assertions read the English catalog.
     rt.update(|s, _| {
@@ -1134,7 +1130,7 @@ fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
 
     // File it in the keychain seam, then let the engine build the config from it.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while secrets().read(&reference).expect("keychain seam").is_none() {
+    while rt.state.io.secrets().read(&reference).expect("keychain seam").is_none() {
         rt.frame(1.0 / 60.0);
         assert!(
             Instant::now() < deadline,
@@ -1224,7 +1220,7 @@ fn an_expose_row_is_validated_and_reaches_the_engine_tables() {
     rt.update(|s, _| s.remove_expose(0));
     assert!(rt.state.store.expose.is_empty());
     let deadline = Instant::now() + Duration::from_secs(10);
-    while secrets().read(&reference).expect("keychain seam").is_some() {
+    while rt.state.io.secrets().read(&reference).expect("keychain seam").is_some() {
         rt.frame(1.0 / 60.0);
         assert!(
             Instant::now() < deadline,
@@ -1987,7 +1983,7 @@ fn a_generated_secret_reaches_the_keychain_and_the_clipboard_but_never_the_docum
 
     // The worker thread files it in the keychain seam …
     let deadline = Instant::now() + Duration::from_secs(10);
-    while secrets().read(&reference).expect("keychain seam").is_none() {
+    while rt.state.io.secrets().read(&reference).expect("keychain seam").is_none() {
         rt.frame(1.0 / 60.0);
         assert!(
             Instant::now() < deadline,
@@ -1996,7 +1992,9 @@ fn a_generated_secret_reaches_the_keychain_and_the_clipboard_but_never_the_docum
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(
-        secrets()
+        rt.state
+            .io
+            .secrets()
             .read(&reference)
             .expect("keychain seam")
             .as_deref(),
@@ -2400,7 +2398,7 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
 
     // The worker thread files the secret in the keychain seam; the document never holds it.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while secrets().read(&reference).expect("keychain seam").is_none() {
+    while rt.state.io.secrets().read(&reference).expect("keychain seam").is_none() {
         rt.frame(1.0 / 60.0);
         assert!(
             Instant::now() < deadline,
@@ -2409,7 +2407,9 @@ fn a_decoded_pairing_payload_becomes_a_direct_row() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(
-        secrets()
+        rt.state
+            .io
+            .secrets()
             .read(&reference)
             .expect("keychain seam")
             .as_deref(),
@@ -2681,7 +2681,15 @@ fn signed_in(rt: &mut Runtime<State>, devices: Vec<Device>, services: Vec<Servic
 /// Waits for the keychain seam to hold `expected` at `reference` (the store worker files writes).
 fn wait_secret(rt: &mut Runtime<State>, reference: &str, expected: Option<&str>) {
     let start = Instant::now();
-    while secrets().read(reference).expect("keychain seam").as_deref() != expected {
+    while rt
+        .state
+        .io
+        .secrets()
+        .read(reference)
+        .expect("keychain seam")
+        .as_deref()
+        != expected
+    {
         rt.frame(1.0 / 60.0);
         assert!(
             start.elapsed() < Duration::from_secs(10),
@@ -3340,11 +3348,11 @@ fn telemetry_starts_on_the_documents_worker_origin() {
         },
         ..Store::default()
     };
-    let state = State::with_store(store, store_path().to_path_buf(), Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>);
+    let state = State::with_store(store, store_path().to_path_buf(), memory_secrets() as Arc<dyn meshly_store::SecretStore>);
     assert_eq!(state.telemetry.base_url(), "https://staging.meshly.example");
 
     let store = Store::default();
-    let state = State::with_store(store, store_path().to_path_buf(), Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>);
+    let state = State::with_store(store, store_path().to_path_buf(), memory_secrets() as Arc<dyn meshly_store::SecretStore>);
     assert_eq!(
         state.telemetry.base_url(),
         meshly_net::Endpoint::default().normalized(),
@@ -5417,7 +5425,7 @@ fn an_old_settings_document_migrates_into_self_hosted_mode() {
     let state = State::with_store(
         store,
         path.clone(),
-        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+        memory_secrets() as Arc<dyn meshly_store::SecretStore>,
     );
     assert_eq!(
         state.connection_mode(),
@@ -5633,7 +5641,7 @@ fn a_self_hosted_launch_starts_with_diagnostics_off() {
     let mut state = State::with_store(
         store,
         store_path().to_path_buf(),
-        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+        memory_secrets() as Arc<dyn meshly_store::SecretStore>,
     );
     assert!(!state.telemetry.is_enabled());
     assert!(!state.effective_diagnostics());
@@ -5735,7 +5743,7 @@ fn isolated_state(tag: &str) -> (State, PathBuf) {
     let mut state = State::with_store(
         Store::default(),
         path.clone(),
-        Arc::clone(secrets()) as Arc<dyn meshly_store::SecretStore>,
+        memory_secrets() as Arc<dyn meshly_store::SecretStore>,
     );
     state.engine.configure(EngineConfig {
         identity_path: Some(identity_path().to_path_buf()),
