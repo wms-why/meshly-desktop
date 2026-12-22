@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "embed-resource",
  "meshly-engine",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-engine"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "image",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-net"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "getrandom 0.3.4",
  "reqwest",
@@ -2113,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "dirs",
  "ed25519-dalek",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-telemetry"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "reqwest",
  "rune",
@@ -2141,7 +2141,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-theme"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rune",
  "rune-kit",
@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "meshly-updater"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ed25519-dalek",
  "flate2",

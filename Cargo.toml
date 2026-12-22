@@ -16,7 +16,7 @@ resolver = "3"
 members = ["crates/app", "crates/engine", "crates/net", "crates/store", "crates/telemetry", "crates/theme", "crates/updater"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 # Dual-licensed, exactly like meshly-core: `MIT OR Apache-2.0` (LICENSE-MIT /
 # LICENSE-APACHE). Kept in sync with meshly-core so one answer covers both halves
