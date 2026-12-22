@@ -184,8 +184,12 @@ fn push_bounded(queued: &mut Vec<Event>, event: Event) {
                     | (Event::ReadyToRelaunch { .. }, Event::ReadyToRelaunch { .. })
             )
         };
-        if let Some(slot) = queued.iter_mut().find(|existing| same(existing)) {
-            *slot = event;
+        if let Some(index) = queued.iter().position(same) {
+            // The newest snapshot goes to the back: replacing the old slot in place would
+            // leave it ahead of events that followed it, and applying the queue would then
+            // let a later `Phase(Checking)` overwrite a `CheckFailed` that came after it.
+            queued.remove(index);
+            queued.push(event);
             return;
         }
     }
@@ -542,6 +546,35 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_check_failure_takes_its_place_after_a_later_phase() {
+        let mut queued = Vec::new();
+        push_bounded(
+            &mut queued,
+            Event::CheckFailed {
+                error: UpdateError::Status(503),
+                silent: true,
+            },
+        );
+        push_bounded(&mut queued, Event::Phase(UpdatePhase::Checking));
+        push_bounded(
+            &mut queued,
+            Event::CheckFailed {
+                error: UpdateError::Status(503),
+                silent: false,
+            },
+        );
+        assert_eq!(queued.len(), 2, "the two failures coalesce into one");
+        assert!(
+            matches!(queued[0], Event::Phase(UpdatePhase::Checking)),
+            "the later Phase(Checking) stays first: {queued:?}"
+        );
+        assert!(
+            matches!(queued[1], Event::CheckFailed { silent: false, .. }),
+            "the newest failure is applied last so the phase ends Failed: {queued:?}"
+        );
+    }
 
     #[test]
     fn disabling_retires_the_worker_generation_and_clears_a_pending_relaunch() {
