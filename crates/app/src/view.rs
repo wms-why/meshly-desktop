@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use rune::{
     Align, ClipboardImage, ClipboardOffer, Color, Cx, El, FileDialogOptions, GrowthSpec, Icon,
-    ImageFilter, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
+    ImageFilter, IntoMemoKey, ScrollSpec, TextEdit, Tx, col, el, icon, row, text,
 };
 use rune_kit::shell::{Sidebar, SidebarToggle, SplitView};
 use rune_kit::{
@@ -1624,7 +1624,7 @@ fn static_form(s: &State, k: &Kit) -> El {
                 .child(
                     Button::new(t!("services.publish.static.browse"))
                         .variant(ButtonVariant::Neutral)
-                        .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                        .on_press(|_: &mut State, tx: &mut Tx| {
                             // The dialog opens after this frame and answers on a later one; no
                             // directory walk ever happens on the frame thread.
                             tx.open_folder(
@@ -1903,7 +1903,7 @@ fn pair_body(s: &State, k: &Kit) -> El {
             .child(
                 Button::new(t!("services.pair.choose"))
                     .variant(ButtonVariant::Neutral)
-                    .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                    .on_press(|_: &mut State, tx: &mut Tx| {
                         // The picker answers on a later frame, with a path: the engine reads it.
                         tx.open_file(
                             FileDialogOptions {
@@ -1927,7 +1927,7 @@ fn pair_body(s: &State, k: &Kit) -> El {
             .child(
                 Button::new(t!("services.pair.paste"))
                     .variant(ButtonVariant::Neutral)
-                    .on_press_tx(|_: &mut State, tx: &mut Tx| {
+                    .on_press(|_: &mut State, tx: &mut Tx| {
                         tx.read_clipboard(|s: &mut State, content, _| {
                             // A picture is the code as a screenshot; text is the code itself; a file
                             // copied from Finder is a path. Whichever it is, the engine decodes it.
@@ -2315,7 +2315,7 @@ fn consume_row(s: &State, index: usize, candidate: &Candidate, k: &Kit) -> El {
                 Button::new(t!("services.consume.copy_ssh"))
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+                    .on_press(move |_: &mut State, tx: &mut Tx| {
                         // A host, a port and a login hint: not a credential, so an ordinary copy
                         // (no 30-second clipboard clear) is what a user expects.
                         tx.copy(command.clone())
@@ -2498,7 +2498,7 @@ fn secret_controls(s: &State, reference: &str, key: &str, k: &Kit) -> El {
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
                 .disabled(known.is_none())
-                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
                     if let Some(secret) = s.secret(&copy_reference) {
                         let _ = tx.copy_secret(secret.to_owned(), SECRET_CLIPBOARD_TTL);
                     }
@@ -2676,7 +2676,7 @@ fn share_panel(panel: &SharePanel, k: &Kit) -> El {
         Button::new(t!("services.share.copy_code"))
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            .on_press(move |_: &mut State, tx: &mut Tx| {
                 tx.copy_secret(code.clone(), SECRET_CLIPBOARD_TTL);
             })
             .build(k)
@@ -2684,7 +2684,7 @@ fn share_panel(panel: &SharePanel, k: &Kit) -> El {
         Button::new(t!("services.share.copy_cli"))
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            .on_press(move |_: &mut State, tx: &mut Tx| {
                 tx.copy_secret(command.clone(), SECRET_CLIPBOARD_TTL);
             })
             .build(k)
@@ -2692,7 +2692,7 @@ fn share_panel(panel: &SharePanel, k: &Kit) -> El {
         Button::new(t!("services.share.copy_image"))
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            .on_press(move |_: &mut State, tx: &mut Tx| {
                 if let Some(image) = ClipboardImage::from_png(png.clone()) {
                     tx.copy_formats(ClipboardOffer::new().image(&image));
                 }
@@ -2702,7 +2702,7 @@ fn share_panel(panel: &SharePanel, k: &Kit) -> El {
         Button::new(t!("services.share.save"))
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
-            .on_press_tx(move |_: &mut State, tx: &mut Tx| {
+            .on_press(move |_: &mut State, tx: &mut Tx| {
                 let tag = saved.clone();
                 let png = save_png.clone();
                 tx.save_file(
@@ -2833,7 +2833,7 @@ fn open_url_button(label: &str, key: String, url: String, k: &Kit) -> El {
     Button::new(label.to_owned())
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        .on_press(move |s: &mut State, tx: &mut Tx| {
             if !is_web_url(&url) {
                 s.notice = Some(t!("services.open.refused").to_owned());
                 return;
@@ -2986,7 +2986,7 @@ fn account_state(s: &State, k: &Kit, key: &str) -> Vec<El> {
                         Button::new(t!("devices.account.copy"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone()))
+                            .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(copy.clone()))
                             .build(k)
                             .key(format!("{key}-copy-link")),
                     )
@@ -3076,7 +3076,7 @@ fn register_surface(s: &State, k: &Kit) -> El {
                     Button::new(t!("devices.row.copy"))
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
-                        .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(node.clone()))
+                        .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(node.clone()))
                         .build(k)
                         .key("register-copy"),
                 ),
@@ -3204,7 +3204,7 @@ fn device_list(s: &State, k: &Kit) -> El {
                                 Button::new(t!("devices.row.copy"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
-                                    .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(node.clone()))
+                                    .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(node.clone()))
                                     .build(k)
                                     .key(format!("device-copy-{index}")),
                             )
@@ -3794,7 +3794,7 @@ fn log_dialog_footer(s: &State, k: &Kit) -> El {
             Button::new(t!("logs.copy"))
                 .variant(ButtonVariant::Neutral)
                 .disabled(s.logs.is_empty())
-                .on_press_tx(|s: &mut State, tx: &mut Tx| tx.copy(s.logs_text()))
+                .on_press(|s: &mut State, tx: &mut Tx| tx.copy(s.logs_text()))
                 .build(k)
                 .key("logs-copy"),
         )
@@ -4248,7 +4248,7 @@ fn page_header(s: &State, tab: Tab, subtitle: &str, k: &Kit) -> El {
 
 /// A status indicator: a dot and a word on a wash. Every state in the app is one of these, so a
 /// phase never reads as plain grey text the user has to interpret.
-fn status_pill(tone: Tone, label: impl Into<String>, key: impl Into<String>, k: &Kit) -> El {
+fn status_pill(tone: Tone, label: impl Into<String>, key: impl IntoMemoKey, k: &Kit) -> El {
     let (dot, ink, wash) = tone.colors(k);
     row()
         .h(24.0)
@@ -4267,7 +4267,7 @@ fn status_pill(tone: Tone, label: impl Into<String>, key: impl Into<String>, k: 
 }
 
 /// The same wash without the dot: a fact about a row rather than a state that changes.
-fn chip(tone: Tone, label: impl Into<String>, key: impl Into<String>, k: &Kit) -> El {
+fn chip(tone: Tone, label: impl Into<String>, key: impl IntoMemoKey, k: &Kit) -> El {
     let (_, ink, wash) = tone.colors(k);
     row()
         .h(24.0)
@@ -4336,7 +4336,7 @@ fn card_header(
 }
 
 /// A note on a band of its own: what a card has instead of the rows it has none of.
-fn note(key: impl Into<String>, body: &str, k: &Kit) -> El {
+fn note(key: impl IntoMemoKey, body: &str, k: &Kit) -> El {
     row()
         .w_full()
         .gap(8.0)
@@ -4356,7 +4356,7 @@ fn note(key: impl Into<String>, body: &str, k: &Kit) -> El {
 }
 
 /// A chip and the sentence that explains it, on one line.
-fn fact_row(lead: El, help: &str, key: impl Into<String>, k: &Kit) -> El {
+fn fact_row(lead: El, help: &str, key: impl IntoMemoKey, k: &Kit) -> El {
     row()
         .w_full()
         .gap(12.0)

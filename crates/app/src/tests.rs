@@ -26,7 +26,7 @@
 //! identity in `std::env::temp_dir()` (`identity_path`).
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
-use serde_json::Value;
+use rune::rune_json::Value;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -217,11 +217,7 @@ fn flatten(value: &Value, out: &mut Vec<Node>) {
         label: value["name"].as_str().map(str::to_owned),
         key: value["key"].as_str().map(str::to_owned),
     });
-    for child in value["children"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
+    for child in value["children"].as_array().unwrap_or_default() {
         flatten(child, out);
     }
 }
@@ -2872,9 +2868,16 @@ fn cloud_rows_merge_ahead_of_direct_rows_and_keep_their_secret() {
     });
     rt.frame(1.0 / 60.0);
     let tree = nodes(&mut rt);
+    assert!(
+        node(&tree, "consume-cloud-0").is_some(),
+        "a cloud row carries a via-cloud badge"
+    );
     assert_eq!(
-        node(&tree, "consume-cloud-0").and_then(|n| n.label.as_deref()),
-        Some("via cloud")
+        tree.iter()
+            .filter(|n| n.label.as_deref() == Some("via cloud"))
+            .count(),
+        2,
+        "one badge per cloud row, and none on the typed row"
     );
     assert!(
         node(&tree, "consume-row-2").is_some(),

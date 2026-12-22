@@ -273,7 +273,7 @@ design, and the bundle is signed for Developer ID distribution.
 |---|---|
 | Repository | `https://github.com/anomalyco/rune` |
 | Branch | `dev` |
-| **Pinned rev** | **`af7e2ae2b4fa560a7aa05356e74c32f0a46aabb6`** (2026-12-05) |
+| **Pinned rev** | **`a970c2bb441da824481bcef1c7b738a0b6bc6eea`** (2026-12-22) |
 | Toolchain | Rust `1.99.1` (`rust-toolchain.toml`), edition 2024 |
 
 Every Rune dependency **and every `[patch.crates-io]` entry** in `Cargo.toml` carries that same

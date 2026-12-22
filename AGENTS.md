@@ -36,9 +36,13 @@ Bumping:
 
 1. Pick a `dev` commit. `git -C <rune-clone> log --oneline origin/dev | head`.
 2. `git -C <rune-clone> show <rev>:Cargo.toml > /tmp/rune-Cargo.toml`.
-3. Update **all** Rune lines in `Cargo.toml` to the new `rev`: `rune`, `rune-kit`, `rune-i18n` and
-   the nine `[patch.crates-io]` entries. Copy the patch *list* from the new manifest — a crate Rune
-   stops patching must be removed from ours, or Cargo warns and the build drifts.
+3. Update **all** Rune lines in `Cargo.toml` (and any workspace member manifest, e.g.
+   `crates/app/Cargo.toml`'s `rune-notify` / `rune-mac`) to the new `rev`: `rune`, `rune-kit`,
+   `rune-i18n`. Copy the patch *list* from the new manifest — a crate Rune stops patching must be
+   removed from ours, or Cargo warns and the build drifts. At the 2026-12-22 rev Rune's root
+   manifest lists no `[patch.crates-io]` (it retired the vendored wgpu-hal/winit/… patches;
+   windowing and GPU backends are its own workspace crates), so this manifest carries none
+   either.
 4. Update the `RUNE_PIN` comment at the top of `Cargo.toml`, the **Pinned rev** row in `README.md`
    and `RUNE_REV` in `crates/app/src/main.rs` (10 characters; the About block shows it).
 5. `python3.12 scripts/check_rune_pins.py --rune-manifest /tmp/rune-Cargo.toml` → must print

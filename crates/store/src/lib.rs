@@ -2253,8 +2253,10 @@ impl SecretStore for KeychainSecrets {
     }
 
     fn delete(&self, reference: &str) -> Result<(), SecretError> {
+        // Rune reports whether an entry existed; an idempotent delete is not an error here.
         self.credentials
             .delete(&keychain_service(reference))
+            .map(|_existed| ())
             .map_err(|error| SecretError(format!("keychain delete {reference}: {error}")))
     }
 }

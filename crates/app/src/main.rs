@@ -48,7 +48,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The Rune revision this build is pinned to — the same `rev` as every dependency and
 /// `[patch.crates-io]` entry in the workspace `Cargo.toml`, shortened to 10 characters so it fits
 /// an About row. `scripts/check_rune_pins.py` is what keeps it honest.
-pub const RUNE_REV: &str = "af7e2ae2b4";
+pub const RUNE_REV: &str = "a970c2bb44";
 
 fn main() {
     // One process per app: a second launch (a Dock click, `open`, a login item firing while the
